@@ -54,7 +54,7 @@ internal sealed class DriveState
     public bool NoaOn;
 }
 
-internal enum Chime { None, Engage, Disengage, TakeOver, LaneChange, NoaEnding, Arrived, NoaEngage, SpeedSet }
+internal enum Chime { None, Engage, Disengage, TakeOver, NoaEnding, Arrived, NoaEngage, SpeedSet }
 
 /// <summary>
 /// The control loop: reads the truck's state from the game plugin 100 times a second, runs lane keeping and speed
@@ -483,7 +483,7 @@ internal sealed class Autopilot : IDisposable
             // In towns the driver changes lanes (blinker as always); TruckPilot only says which lane the route needs.
             if (due && _out.Lane is Lane cur && (!RoutePlan.IsHighway(cur) || !Settings.Current.RouteLaneChanges))
             {
-                if (_cityLaneHint != want) { _cityLaneHint = want; Say($"Route: change to the {(want < 0 ? "left" : "right")} lane (blinker)", false, Chime.LaneChange); }
+                if (_cityLaneHint != want) { _cityLaneHint = want; Say($"Route: change to the {(want < 0 ? "left" : "right")} lane (blinker)", false, Chime.None); }
                 due = false;
             }
             else if (want == 0) _cityLaneHint = 0;
@@ -492,7 +492,7 @@ internal sealed class Autopilot : IDisposable
                 if (_noaSignal == 0 && due && _signal == 0)
                 {
                     _noaSignal = want; NoaPress(want, now);
-                    Say($"Moving {(want < 0 ? "left" : "right")} for the route", false, Chime.LaneChange);
+                    Say($"Moving {(want < 0 ? "left" : "right")} for the route", false, Chime.None);
                     _log.Note($"route: lane change {(want < 0 ? "left" : "right")}, {_advice.Deadline:0} m left");
                 }
                 else if (_noaSignal != 0 && _signal == _noaSignal && want != _noaSignal) { NoaPress(_noaSignal, now); _noaSignal = 0; }    // no longer needed

@@ -12,7 +12,7 @@ namespace TruckPilot.App;
 /// <summary>Everything TruckPilot can make a sound for.</summary>
 internal enum SoundEvent
 {
-    Engage, Disengage, OverrideDisengage, TakeOver, LaneChangeStart, LaneChangeAbort,
+    Engage, Disengage, OverrideDisengage, TakeOver,
     NoaEngage, NoaEnding, Arrived, SpeedSet,
 }
 
@@ -40,8 +40,6 @@ internal static class Sounds
         (SoundEvent.Disengage, "disengage", "TruckPilot stops steering (switched off by the driver)"),
         (SoundEvent.OverrideDisengage, "override_disengage", "TruckPilot lets go because the driver steered or braked"),
         (SoundEvent.TakeOver, "takeover_alarm", "urgent: take over the truck now (should be about 1.5 s)"),
-        (SoundEvent.LaneChangeStart, "lane_change_start", "a lane change begins"),
-        (SoundEvent.LaneChangeAbort, "lane_change_abort", "a lane change is cancelled or refused"),
         (SoundEvent.NoaEngage, "noa_engage", "navigation (route following) starts"),
         (SoundEvent.NoaEnding, "noa_ending", "navigation is about to end"),
         (SoundEvent.Arrived, "arrived", "arrived at the destination"),
@@ -77,7 +75,6 @@ internal static class Sounds
             case Chime.Engage: Play(SoundEvent.Engage); break;
             case Chime.Disengage: Play(SoundEvent.Disengage); break;
             case Chime.TakeOver: Play(SoundEvent.TakeOver); break;
-            case Chime.LaneChange: Play(SoundEvent.LaneChangeStart); break;
             case Chime.NoaEnding: Play(SoundEvent.NoaEnding); break;
             case Chime.Arrived: Play(SoundEvent.Arrived); break;
             case Chime.NoaEngage: Play(SoundEvent.NoaEngage); break;
@@ -346,8 +343,6 @@ internal static class Sounds
         Set(SoundEvent.Disengage, Bell(new(0, A5, 0.35), new(0.11, D5, 0.6)), 0.5);
         Set(SoundEvent.OverrideDisengage, Bell(new(0, A5, 0.25, 1, 0.12), new(0.08, Fs5, 0.25, 1, 0.12), new(0.16, D5, 0.55, 1, 0.2)), 0.5);
         Set(SoundEvent.TakeOver, Alarm(), 0.62);
-        Set(SoundEvent.LaneChangeStart, Bell(new(0, E6, 0.09, 0.8, 0.03), new(0.075, A6, 0.14, 0.6, 0.04)), 0.3);
-        Set(SoundEvent.LaneChangeAbort, Bell(new(0, B4, 0.13, 1, 0.05), new(0.15, B4, 0.25, 1, 0.07)), 0.42);
         Set(SoundEvent.NoaEngage, Bell(new(0, D5, 0.4), new(0.09, Fs5, 0.4), new(0.18, A5, 0.4), new(0.27, D6, 0.8, 1, 0.3)), 0.5);
         Set(SoundEvent.NoaEnding, Bell(new(0, E6, 0.25, 1, 0.1), new(0.16, C6, 0.3, 1, 0.12), new(0.42, E6, 0.25, 1, 0.1), new(0.58, C6, 0.5, 1, 0.18)), 0.42);
         Set(SoundEvent.Arrived, Bell(new(0, C5, 1.3, 0.6, 0.5), new(0.12, E5, 1.2, 0.6, 0.5), new(0.24, G5, 1.1, 0.6, 0.45), new(0.36, C6, 1.3, 0.8, 0.45)), 0.5);
@@ -445,7 +440,7 @@ internal static class Sounds
         s.Append("    {\r\n      \"name\": \"My pack\",\r\n      \"volume\": 0.9,\r\n      \"sounds\": {\r\n");
         s.Append("        \"engage\": \"my_engage.mp3\",\r\n");
         s.Append("        \"disengage\": { \"file\": \"bye.ogg\", \"volume\": 0.6 },\r\n");
-        s.Append("        \"lane_change_start\": { \"file\": \"tick.wav\", \"delay_ms\": 150 },\r\n");
+        s.Append("        \"arrived\": { \"file\": \"done.wav\", \"delay_ms\": 150 },\r\n");
         s.Append("        \"speed_set\": \"\"\r\n      }\r\n    }\r\n\r\n");
         s.Append("   - \"volume\" at the top (optional) is for the whole pack, 0 to 1.\r\n");
         s.Append("   - Per event, either just the file name, or { \"file\": ..., \"volume\": 0 to 1, \"delay_ms\": wait before playing }.\r\n");

@@ -339,7 +339,7 @@ internal sealed class SoundPage : Page
         card.Add(new Row("Volume", null, volume));
         var play = new UiButton("Play");
         int next = 0;
-        SoundEvent[] samples = [SoundEvent.Engage, SoundEvent.NoaEngage, SoundEvent.Disengage, SoundEvent.OverrideDisengage, SoundEvent.TakeOver];
+        SoundEvent[] samples = [SoundEvent.Engage, SoundEvent.NoaEngage, SoundEvent.Disengage, SoundEvent.TakeOver];
         play.Click += (_, _) => { Sounds.Play(samples[next]); next = (next + 1) % samples.Length; };
         card.Add(new Row("Try the sounds", "Plays them one after another.", play));
         var open = new UiButton("Open folder");

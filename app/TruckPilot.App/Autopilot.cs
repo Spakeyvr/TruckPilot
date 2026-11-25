@@ -54,7 +54,7 @@ internal sealed class DriveState
     public bool NoaOn;
 }
 
-internal enum Chime { None, Engage, Disengage, Override, TakeOver, NoaEnding, Arrived, NoaEngage }
+internal enum Chime { None, Engage, Disengage, TakeOver, NoaEnding, Arrived, NoaEngage }
 
 /// <summary>
 /// The control loop: reads the truck's state from the game plugin 100 times a second, runs lane keeping and speed
@@ -403,8 +403,8 @@ internal sealed class Autopilot : IDisposable
             if (kill) { _keeper.Disengage("F8"); Say("TruckPilot off", false, Chime.Disengage); }
             else if (toggle) { _keeper.Disengage("F5"); Say("TruckPilot off", false, Chime.Disengage); }
             else if (!live) { _keeper.Disengage("paused"); Say("TruckPilot off: game paused", false, Chime.Disengage); }
-            else if (braking) { _keeper.Disengage("brake"); Say("TruckPilot off: brake pressed", false, Chime.Override); }
-            else if (_overrideCount >= OverrideTicks) { _keeper.Disengage("wheel"); Say("TruckPilot off: you turned the wheel", false, Chime.Override); }
+            else if (braking) { _keeper.Disengage("brake"); Say("TruckPilot off: brake pressed", false, Chime.Disengage); }
+            else if (_overrideCount >= OverrideTicks) { _keeper.Disengage("wheel"); Say("TruckPilot off: you turned the wheel", false, Chime.Disengage); }
             else if (t.Speed < -0.5f) { _keeper.Disengage("reverse"); Say("TruckPilot off: reversing", false, Chime.Disengage); }
         }
 

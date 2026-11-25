@@ -12,7 +12,7 @@ namespace TruckPilot.App;
 /// <summary>Everything TruckPilot can make a sound for.</summary>
 internal enum SoundEvent
 {
-    Engage, Disengage, OverrideDisengage, TakeOver,
+    Engage, Disengage, TakeOver,
     NoaEngage, NoaEnding, Arrived,
 }
 
@@ -37,8 +37,7 @@ internal static class Sounds
     public static readonly (SoundEvent Event, string Key, string About)[] Events =
     [
         (SoundEvent.Engage, "engage", "TruckPilot starts steering"),
-        (SoundEvent.Disengage, "disengage", "TruckPilot stops steering (switched off by the driver)"),
-        (SoundEvent.OverrideDisengage, "override_disengage", "TruckPilot lets go because the driver steered or braked"),
+        (SoundEvent.Disengage, "disengage", "TruckPilot stops steering (switched off, braked or steered by the driver)"),
         (SoundEvent.TakeOver, "takeover_alarm", "urgent: take over the truck now (should be about 1.5 s)"),
         (SoundEvent.NoaEngage, "noa_engage", "navigation (route following) starts"),
         (SoundEvent.NoaEnding, "noa_ending", "navigation is about to end"),
@@ -77,7 +76,6 @@ internal static class Sounds
             case Chime.NoaEnding: Play(SoundEvent.NoaEnding); break;
             case Chime.Arrived: Play(SoundEvent.Arrived); break;
             case Chime.NoaEngage: Play(SoundEvent.NoaEngage); break;
-            case Chime.Override: Play(SoundEvent.OverrideDisengage); break;
             default:
                 if (_clips == null && Interlocked.Exchange(ref _warming, 1) == 0)
                     ThreadPool.QueueUserWorkItem(_ => { try { Load(); Output(); } catch (Exception ex) { Log($"start: {ex.Message}"); } });
@@ -340,7 +338,6 @@ internal static class Sounds
         void Set(SoundEvent e, float[] mono, double peak) => clips[(int)e] = new Clip(Stereo(mono, peak), 1, 0, "built-in");
         Set(SoundEvent.Engage, Bell(new(0, D5, 0.35), new(0.11, A5, 0.6)), 0.5);
         Set(SoundEvent.Disengage, Bell(new(0, A5, 0.35), new(0.11, D5, 0.6)), 0.5);
-        Set(SoundEvent.OverrideDisengage, Bell(new(0, A5, 0.25, 1, 0.12), new(0.08, Fs5, 0.25, 1, 0.12), new(0.16, D5, 0.55, 1, 0.2)), 0.5);
         Set(SoundEvent.TakeOver, Alarm(), 0.62);
         Set(SoundEvent.NoaEngage, Bell(new(0, D5, 0.4), new(0.09, Fs5, 0.4), new(0.18, A5, 0.4), new(0.27, D6, 0.8, 1, 0.3)), 0.5);
         Set(SoundEvent.NoaEnding, Bell(new(0, E6, 0.25, 1, 0.1), new(0.16, C6, 0.3, 1, 0.12), new(0.42, E6, 0.25, 1, 0.1), new(0.58, C6, 0.5, 1, 0.18)), 0.42);

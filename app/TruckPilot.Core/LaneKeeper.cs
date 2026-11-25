@@ -22,7 +22,7 @@ public readonly record struct LaneKeepOutput(
     public float S { get; init; }
 }
 
-public enum LaneChangeResult { Started, NotEngaged, Busy, TooSlow, InJunction, NoLaneThere, LaneEndsSoon }
+public enum LaneChangeResult { Started, NotEngaged, Busy, TooSlow, InJunction, NoLaneThere, LaneEndsSoon, BendAhead }
 
 /// <summary>
 /// Keeps the truck on the center of its lane.
@@ -58,6 +58,15 @@ public sealed class LaneKeeper(LaneMap map)
     public const float MaxOffset = 2.6f, MaxAngle = 0.35f;
 
     public LaneRoute? Route { get; private set; }
+    /// <summary>Navigation: picks which way the route goes where lanes part (null = straight on).</summary>
+    public Func<Lane, Lane?>? RouteChooser
+    {
+        get => _chooser;
+        set { _chooser = value; if (Route != null) { Route.Choose = value; Route.Rechoose(_pose.S); } }
+    }
+    private Func<Lane, Lane?>? _chooser;
+    /// <summary>True while a lane change is under way.</summary>
+    public bool ChangingLanes => _changeDirection != 0;
     public bool Engaged { get; private set; }
     public string? DisengageReason { get; private set; }
     private float _steering, _integral, _xFiltered, _yFiltered;
@@ -114,11 +123,14 @@ public sealed class LaneKeeper(LaneMap map)
         if (_speed < 8f) return LaneChangeResult.TooSlow;
         if (_pose.Lane?.Road == null) return LaneChangeResult.InJunction;
         if (AdjacentLane(direction) is not Lane target) return LaneChangeResult.NoLaneThere;
-        var route = new LaneRoute(map, target);
+        var route = new LaneRoute(map, target) { Choose = _chooser };
         if (route.Track(position, forward, 7f) is not RoutePose pose) return LaneChangeResult.NoLaneThere;
         float needed = _speed * LaneChangeSeconds + 60f;
         route.Extend(pose.S, needed);
         if (route.Length - pose.S < needed) return LaneChangeResult.LaneEndsSoon;
+        // Not into a sharp bend (a junction right behind the end of the road): the change would still be under way there.
+        for (float d = 0; d <= needed; d += 5f)
+            if (MathF.Abs(route.CurvatureAt(pose.S + d, 8f)) * _speed * _speed > 2.0f) return LaneChangeResult.BendAhead;
         Route = route;
         _pose = pose;
         _changeDirection = direction;
@@ -166,7 +178,7 @@ public sealed class LaneKeeper(LaneMap map)
             if (Engaged && pose == null) Disengage("lost the lane");
             if (!Engaged)
             {
-                Route = map.Locate(position.X, position.Y, forward, height) is LaneMatch m ? new LaneRoute(map, m.Lane) : null;
+                Route = map.Locate(position.X, position.Y, forward, height) is LaneMatch m ? new LaneRoute(map, m.Lane) { Choose = _chooser } : null;
                 pose = Route?.Track(position, forward);
             }
         }

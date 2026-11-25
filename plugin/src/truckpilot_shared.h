@@ -6,9 +6,13 @@
 
 #define TP_TELEMETRY_MAPPING_NAME "Local\\TruckPilot.Telemetry.v1"
 #define TP_CONTROL_MAPPING_NAME   "Local\\TruckPilot.Control.v1"
+// Added later as its own block, so an app and a plugin of different ages still work together for everything else.
+#define TP_JOB_MAPPING_NAME       "Local\\TruckPilot.Job.v1"
 
 #define TP_TELEMETRY_MAGIC 0x4C545054u  // 'TPTL'
 #define TP_CONTROL_MAGIC   0x54435054u  // 'TPCT'
+#define TP_JOB_MAGIC       0x424A5054u  // 'TPJB'
+#define TP_JOB_LAYOUT_VERSION 1u
 #define TP_LAYOUT_VERSION  1u
 
 // If the app's heartbeat stops changing for this long, the plugin zeroes all outputs.
@@ -104,7 +108,28 @@ struct tp_control_t
 	uint32_t buttons;            // tp_button_bits, held while the bit is set
 };
 
+// Written by the plugin: the current job (from the game's configuration events) and the trailer's position.
+// Same seqlock as the telemetry block.
+struct tp_job_t
+{
+	uint32_t magic;
+	uint32_t layout_version;
+	volatile uint32_t sequence;
+	uint32_t job_serial;            // changes every time the job configuration arrives (new job, job ended, load)
+	uint8_t job_active;             // 1 = a job with a destination is running
+	uint8_t special_job;            // special transport (no destination company)
+	uint8_t trailer_connected;
+	uint8_t _pad0;
+	char destination_city_id[64];   // game ids, e.g. "berlin", "posped"; empty when unknown
+	char destination_company_id[64];
+	char source_city_id[64];
+	char source_company_id[64];
+	uint32_t planned_distance_km;
+	double trailer_x, trailer_y, trailer_z;
+	float trailer_heading, trailer_pitch, trailer_roll;
+};
 #pragma pack(pop)
 
 static_assert(sizeof(tp_telemetry_t) == 216, "tp_telemetry_t layout changed: update C# mirror");
 static_assert(sizeof(tp_control_t) == 36, "tp_control_t layout changed: update C# mirror");
+static_assert(sizeof(tp_job_t) == 316, "tp_job_t layout changed: update C# mirror");

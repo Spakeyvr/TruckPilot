@@ -47,6 +47,16 @@ public sealed class PrefabItem
     public bool NoAiVehicles => (Flags & (1u << 27)) != 0;
 }
 
+/// <summary>A company depot: where jobs start and end. Its prefab is the depot itself, attached to the road network.</summary>
+public sealed class CompanyItem
+{
+    public ulong Uid;
+    public ulong Company;                          // token: company id as in jobs, e.g. "posped"
+    public ulong City;                             // token: city id, e.g. "berlin"
+    public ulong PrefabUid;
+    public ulong NodeUid;
+}
+
 public sealed class Sector
 {
     public required string Name;
@@ -55,5 +65,6 @@ public sealed class Sector
     public readonly Dictionary<int, int> ItemTypeCounts = new();
     public readonly List<RoadItem> Roads = new();
     public readonly List<PrefabItem> Prefabs = new();
+    public readonly List<CompanyItem> Companies = new();
     public readonly List<MapNode> Nodes = new();
 }

@@ -1,0 +1,378 @@
+using System.Numerics;
+using TruckPilot.Map.Scs;
+using TruckPilot.Map.Sectors;
+
+namespace TruckPilot.Map;
+
+/// <summary>
+/// The lanes as a road graph for route planning: which lanes continue which (the same rule lane keeping uses), and
+/// for road lanes the lane next to them on either side going the same way. Building it takes a few seconds for the
+/// whole map, so it is made once and shared.
+/// </summary>
+public sealed class LaneGraph
+{
+    /// <summary>Time a lane change costs in a route: a little, so routes do not weave between lanes for nothing.</summary>
+    public const float LaneChangeSeconds = 4f;
+
+    public readonly LaneMap Map;
+    public readonly int[][] Next, Prev;
+    /// <summary>The lane to the left / right in the direction of travel (same road, same direction), or -1.</summary>
+    public readonly int[] Left, Right;
+    /// <summary>Seconds to drive the lane, and its length in meters.</summary>
+    public readonly float[] Cost, Length;
+
+    public LaneGraph(LaneMap map)
+    {
+        Map = map;
+        int n = map.Lanes.Count;
+        Next = new int[n][]; Prev = new int[n][];
+        Left = new int[n]; Right = new int[n];
+        Cost = new float[n]; Length = new float[n];
+        Array.Fill(Left, -1); Array.Fill(Right, -1);
+        var prev = new List<int>[n];
+        var buffer = new List<int>(8);
+        for (int i = 0; i < n; i++)
+        {
+            var lane = map.Lanes[i];
+            float len = 0;
+            for (int k = 1; k < lane.Points.Length; k++) len += Vector2.Distance(lane.Points[k - 1], lane.Points[k]);
+            Length[i] = len;
+            Cost[i] = len / Speed(lane, len);
+            buffer.Clear();
+            if (lane.Drivable && lane.Points.Length >= 2) foreach (var c in Successors(map, lane)) buffer.Add(c.Index);
+            Next[i] = buffer.Count == 0 ? [] : buffer.ToArray();
+            foreach (int s in Next[i]) (prev[s] ??= new List<int>(2)).Add(i);
+        }
+        for (int i = 0; i < n; i++) Prev[i] = prev[i]?.ToArray() ?? [];
+
+        // Lanes side by side on one road item.
+        var byRoad = new Dictionary<RoadShape, List<Lane>>(ReferenceEqualityComparer.Instance);
+        foreach (var lane in map.Lanes)
+            if (lane.Road != null && lane.Drivable)
+            {
+                if (!byRoad.TryGetValue(lane.Road, out var list)) byRoad[lane.Road] = list = new List<Lane>(4);
+                list.Add(lane);
+            }
+        foreach (var list in byRoad.Values)
+            foreach (var a in list)
+            {
+                float bestL = float.MaxValue, bestR = float.MaxValue;
+                foreach (var b in list)
+                {
+                    if (ReferenceEquals(a, b) || b.Slot.WithItem != a.Slot.WithItem) continue;
+                    float d = b.Slot.Offset - a.Slot.Offset;
+                    if (!a.Slot.WithItem) d = -d;                 // positive = b is to the right in a's direction of travel
+                    float ad = MathF.Abs(d);
+                    if (ad < 2.5f || ad > 6.5f) continue;
+                    if (d > 0 && ad < bestR) { bestR = ad; Right[a.Index] = b.Index; }
+                    if (d < 0 && ad < bestL) { bestL = ad; Left[a.Index] = b.Index; }
+                }
+            }
+    }
+
+    /// <summary>The lanes that continue <paramref name="lane"/>: start where it ends, at the same height, pointing the same way.</summary>
+    public static IEnumerable<Lane> Successors(LaneMap map, Lane lane)
+    {
+        var end = lane.Points[^1];
+        var endDir = Vector2.Normalize(end - lane.Points[^2]);
+        float endHeight = lane.Heights[^1];
+        foreach (var c in map.LanesNear(end.X, end.Y, 2f))
+        {
+            if (ReferenceEquals(c, lane) || !c.Drivable || c.Points.Length < 2) continue;
+            if (Vector2.Distance(c.Points[0], end) > 0.75f || MathF.Abs(c.Heights[0] - endHeight) > 3f) continue;
+            if (Vector2.Dot(Vector2.Normalize(c.Points[1] - c.Points[0]), endDir) < 0.85f) continue;
+            yield return c;
+        }
+    }
+
+    /// <summary>
+    /// The speed a truck can be expected to drive on a lane (m/s), for travel times: from the lane type on roads,
+    /// from how sharply the path turns in junctions.
+    /// </summary>
+    private static float Speed(Lane lane, float length)
+    {
+        if (lane.Road != null)
+        {
+            string t = lane.Slot.Type;
+            if (t.Contains("motorway")) return 24f;
+            if (t.Contains("expressway")) return 21f;
+            if (t.Contains("city")) return 12f;
+            if (t.Contains("slow")) return 7f;
+            if (t.Contains("local")) return 17f;
+            return 15f;
+        }
+        if (lane.Points.Length < 2 || length < 1f) return 15f;
+        var d0 = Vector2.Normalize(lane.Points[1] - lane.Points[0]);
+        var d1 = Vector2.Normalize(lane.Points[^1] - lane.Points[^2]);
+        float turn = MathF.Acos(Math.Clamp(Vector2.Dot(d0, d1), -1, 1));
+        if (turn < 0.05f) return 20f;
+        float radius = length / turn;
+        return Math.Clamp(MathF.Sqrt(2.5f * radius), 5f, 22f);
+    }
+
+    /// <summary>How far along <paramref name="lane"/> a point is, meters from its start.</summary>
+    public static float Along(Lane lane, Vector2 p)
+    {
+        float best = float.MaxValue, at = 0, s = 0;
+        var pts = lane.Points;
+        for (int i = 0; i + 1 < pts.Length; i++)
+        {
+            var ab = pts[i + 1] - pts[i];
+            float len = ab.Length();
+            if (len < 1e-4f) continue;
+            float t = Math.Clamp(Vector2.Dot(p - pts[i], ab) / (len * len), 0, 1);
+            float d = Vector2.DistanceSquared(p, pts[i] + ab * t);
+            if (d < best) { best = d; at = s + t * len; }
+            s += len;
+        }
+        return at;
+    }
+}
+
+/// <summary>Where a job ends: the depot of a company in a city.</summary>
+public sealed record Destination(string Company, string City, Vector2 Position, int[] TargetLanes);
+
+/// <summary>How a lane's best way to the destination begins.</summary>
+public enum Via : byte { None, Follow, Left, Right }
+
+/// <summary>What the route asks of the truck from where it is now.</summary>
+/// <param name="LaneChange">Lanes to move: negative = to the left, positive = to the right, 0 = stay.</param>
+/// <param name="Deadline">Meters from the truck to the last place where that lane change can happen.</param>
+/// <param name="ChangeHere">The lane change can be done on the road the truck is on now (it may only be possible further on, e.g. on the exit ramp after a fork).</param>
+/// <param name="ToGoMeters">Meters to the destination along the route.</param>
+/// <param name="Maneuver">The next point where the route leaves the straight-on way ("Exit right", "Turn left", ...), or null.</param>
+/// <param name="ManeuverIn">Meters to that point.</param>
+public readonly record struct NavAdvice(bool OnRoute, int LaneChange, float Deadline, float ToGoMeters, float ToGoSeconds, string? Maneuver, float ManeuverIn, bool ChangeHere = false);
+
+/// <summary>
+/// The fastest way from every lane of the map to one destination: a backwards Dijkstra from the depot's entrance
+/// over the lane graph (travel times, lane changes cost a few seconds). Because every lane gets its time to go,
+/// a missed exit or a detour by the driver needs no new planning: the route from wherever the truck is follows
+/// from the same table.
+/// </summary>
+public sealed class RoutePlan
+{
+    /// <summary>A lane change is asked for only when staying in the lane costs at least this much more time.</summary>
+    public const float LaneChangeWorth = 20f;
+    /// <summary>
+    /// With less road than this left after the current piece on which the change could still be made, a lane change
+    /// is made even if the route moves back later.
+    /// </summary>
+    public const float UrgentRoom = 250f;
+
+    public readonly LaneGraph Graph;
+    public readonly Destination Destination;
+    public readonly float[] ToGo;          // seconds from the lane's start to the destination
+    public readonly Via[] How;
+    public readonly int[] Step;            // the lane the best way continues on (successor or neighbor)
+    private readonly bool[] _target;
+
+    public RoutePlan(LaneGraph graph, Destination destination)
+    {
+        Graph = graph;
+        Destination = destination;
+        int n = graph.Cost.Length;
+        ToGo = new float[n]; How = new Via[n]; Step = new int[n]; _target = new bool[n];
+        Array.Fill(ToGo, float.PositiveInfinity); Array.Fill(Step, -1);
+        var queue = new PriorityQueue<int, float>();
+        foreach (int t in destination.TargetLanes) { _target[t] = true; ToGo[t] = graph.Cost[t]; queue.Enqueue(t, ToGo[t]); }
+        while (queue.TryDequeue(out int l, out float g))
+        {
+            if (g > ToGo[l]) continue;
+            foreach (int p in graph.Prev[l])
+            {
+                float c = graph.Cost[p] + g;
+                if (c < ToGo[p]) { ToGo[p] = c; How[p] = Via.Follow; Step[p] = l; queue.Enqueue(p, c); }
+            }
+            // A lane next to this one can change into it.
+            int fromLeft = graph.Left[l], fromRight = graph.Right[l];
+            if (fromLeft >= 0 && graph.Right[fromLeft] == l) Relax(fromLeft, Via.Right);
+            if (fromRight >= 0 && graph.Left[fromRight] == l) Relax(fromRight, Via.Left);
+            void Relax(int k, Via via)
+            {
+                float c = LaneGraph.LaneChangeSeconds + g;
+                if (c < ToGo[k]) { ToGo[k] = c; How[k] = via; Step[k] = l; queue.Enqueue(k, c); }
+            }
+        }
+    }
+
+    public bool Reachable(Lane lane) => float.IsFinite(ToGo[lane.Index]);
+
+    /// <summary>Motorway or expressway lane: where Navigate on Autopilot changes lanes by itself (in towns it asks the driver).</summary>
+    public static bool IsHighway(Lane lane) => lane.Road != null && (lane.Slot.Type.Contains("motorway") || lane.Slot.Type.Contains("expressway"));
+    public bool IsTarget(Lane lane) => _target[lane.Index];
+
+    /// <summary>The successor of a lane that is best for the route (no lane change), or null if none leads there.</summary>
+    public Lane? BestSuccessor(Lane lane)
+    {
+        int best = BestNext(lane.Index);
+        return best < 0 ? null : Graph.Map.Lanes[best];
+    }
+
+    private int BestNext(int i)
+    {
+        int best = -1; float bestG = float.PositiveInfinity;
+        foreach (int s in Graph.Next[i]) if (ToGo[s] < bestG) { bestG = ToGo[s]; best = s; }
+        return best;
+    }
+
+    /// <summary>
+    /// What to do from a point <paramref name="along"/> meters into <paramref name="lane"/>: walks the way ahead,
+    /// staying in lane, to the first place where staying would cost real time (an exit or a turn that only another
+    /// lane leads to). Lane changes that save only a little are not asked for.
+    /// </summary>
+    public NavAdvice Advise(Lane lane, float along, float horizon = 5000f)
+    {
+        if (!float.IsFinite(ToGo[lane.Index])) return new NavAdvice(false, 0, 0, 0, 0, null, 0);
+        var w = Walk(lane.Index, along, horizon, stopAtChange: false);
+        // Changing now is right only if, from the lane next to this one, the route does not ask to come back (it may
+        // need the change only further on, e.g. on an exit ramp after a fork, and both lanes lead there equally well).
+        bool here = false;
+        if (w.Change != 0)
+        {
+            int nb = w.Change < 0 ? Graph.Left[lane.Index] : Graph.Right[lane.Index];
+            if (nb >= 0 && float.IsFinite(ToGo[nb]))
+            {
+                var after = Walk(nb, along, horizon, stopAtChange: true);
+                // (close to the last place the change is made anyway: a left-then-right sequence is real too)
+                here = ToGo[nb] + LaneGraph.LaneChangeSeconds <= ToGo[lane.Index] + 2f && (Math.Sign(after.Change) != -Math.Sign(w.Change) || w.Room < UrgentRoom);
+            }
+        }
+        return new NavAdvice(true, w.Change, w.Deadline, MathF.Max(0, w.Dist), ToGo[lane.Index], w.Maneuver, w.ManeuverIn, here);
+    }
+
+    private (int Change, float Deadline, float Dist, string? Maneuver, float ManeuverIn, float Room) Walk(int cur, float along, float horizon, bool stopAtChange)
+    {
+        float dist = -along;
+        float roomL = 0, roomR = 0, room = 0; bool first = true;     // road ahead (after this piece) where a change to either side is possible
+        int change = 0; float deadline = 0;
+        string? maneuver = null; float maneuverIn = 0;
+        int guard = 0;
+        while (guard++ < 200000)
+        {
+            float len = Graph.Length[cur];
+            if (_target[cur]) { dist += len; break; }
+            if (!first && change == 0) { if (Graph.Left[cur] >= 0) roomL += len; if (Graph.Right[cur] >= 0) roomR += len; }
+            first = false;
+            int next = BestNext(cur);
+            float stay = next >= 0 ? Graph.Cost[cur] + ToGo[next] : float.PositiveInfinity;
+            if (How[cur] is Via.Left or Via.Right && stay - ToGo[cur] > LaneChangeWorth)
+            {
+                if (change == 0 && dist + len < horizon)
+                {
+                    // the lanes to move, and the last place: the end of this lane (where the ways part)
+                    var via = How[cur]; int k = cur; int count = 0;
+                    while (k >= 0 && How[k] == via && count < 6) { count++; k = Step[k]; }
+                    change = via == Via.Left ? -count : count;
+                    deadline = MathF.Max(0, dist + len);
+                    room = via == Via.Left ? roomL : roomR;
+                    if (stopAtChange) break;
+                }
+                // carry on along the lane the route really uses
+                int k2 = cur;
+                while (How[k2] is Via.Left or Via.Right && Step[k2] >= 0) k2 = Step[k2];
+                next = How[k2] == Via.Follow ? Step[k2] : BestNext(k2);
+                cur = k2;
+                len = Graph.Length[cur];
+                if (_target[cur]) { dist += len; break; }
+            }
+            if (next < 0) { dist += len; break; }
+            if (stopAtChange && dist > horizon) break;
+            if (maneuver == null && !stopAtChange && Graph.Next[cur].Length > 1)
+            {
+                var m = Describe(cur, next);
+                if (m != null) { maneuver = m; maneuverIn = MathF.Max(0, dist + len); }
+            }
+            dist += len;
+            cur = next;
+        }
+        return (change, deadline, dist, maneuver, maneuverIn, room);
+    }
+
+    /// <summary>Words for leaving the straight-on way at the end of lane <paramref name="from"/>, or null if the route goes straight on.</summary>
+    private string? Describe(int from, int chosen)
+    {
+        var lanes = Graph.Map.Lanes;
+        var a = lanes[from];
+        var dir = Vector2.Normalize(a.Points[^1] - a.Points[^2]);
+        float Heading(Lane l) { var d = Vector2.Normalize(l.Points[^1] - l.Points[^2]); return MathF.Atan2(dir.X * d.Y - dir.Y * d.X, Vector2.Dot(dir, d)); }
+        int straight = Graph.Next[from].OrderBy(s => MathF.Abs(Heading(lanes[s]))).First();
+        if (straight == chosen) return null;
+        float turn = Heading(lanes[chosen]);                 // positive = to the right (y is south)
+        string side = turn > 0 ? "right" : "left";
+        static bool Motorway(Lane l) => l.Road != null && l.Slot.Type.Contains("motorway");
+        bool fromMotorway = Motorway(a) || Motorway(lanes[straight]) || (a.Road == null && Graph.Prev[from].Any(p => Motorway(lanes[p])));
+        if (MathF.Abs(turn) > 1.0f) return $"Turn {side}";
+        return fromMotorway ? $"Exit {side}" : $"Keep {side}";
+    }
+
+    /// <summary>
+    /// The depot of a company in a city: the lanes that lead into its prefab (they end at one of its nodes), and
+    /// any lane paths of the prefab itself.
+    /// </summary>
+    public static Destination? Find(LaneGraph graph, string company, string city)
+    {
+        var map = graph.Map;
+        ulong c, t;
+        try { c = Token.FromString(company); t = Token.FromString(city); } catch (ArgumentException) { return null; }
+        var targets = new HashSet<int>();
+        var where = Vector2.Zero; int found = 0;
+        foreach (var item in map.Source.Companies)
+        {
+            if (item.Company != c || item.City != t) continue;
+            if (map.Source.Nodes.TryGetValue(item.NodeUid, out var node)) { where += new Vector2(node.Position.X, node.Position.Z); found++; }
+            if (!map.PrefabsByUid.TryGetValue(item.PrefabUid, out var prefab)) continue;
+            foreach (var l in map.LanesOf(prefab)) if (l.Drivable) targets.Add(l.Index);
+            foreach (ulong nu in prefab.NodeUids)
+            {
+                if (!map.Source.Nodes.TryGetValue(nu, out var pn)) continue;
+                var np = new Vector2(pn.Position.X, pn.Position.Z);
+                foreach (var l in map.LanesNear(np.X, np.Y, 3f))
+                    if (l.Drivable && l.Prefab != prefab && Vector2.Distance(l.Points[^1], np) < 8f && MathF.Abs(l.Heights[^1] - pn.Position.Y) < 3f)
+                        targets.Add(l.Index);
+            }
+        }
+        if (found == 0) return null;
+        if (targets.Count == 0)
+        {
+            // Many depot prefabs are not joined to the road network by their nodes: then the destination is the road
+            // in front of the depot, the through lanes passing closest to its entrance.
+            foreach (var item in map.Source.Companies)
+            {
+                if (item.Company != c || item.City != t) continue;
+                var spots = new List<Vector3>();
+                if (map.Source.Nodes.TryGetValue(item.NodeUid, out var cn)) spots.Add(cn.Position);
+                if (map.PrefabsByUid.TryGetValue(item.PrefabUid, out var pf))
+                    foreach (ulong nu in pf.NodeUids) if (map.Source.Nodes.TryGetValue(nu, out var pn)) spots.Add(pn.Position);
+                foreach (var spot in spots)
+                {
+                    var sp = new Vector2(spot.X, spot.Z);
+                    var near = new List<(int Lane, float D)>();
+                    foreach (var l in map.LanesNear(sp.X, sp.Y, 120f))
+                    {
+                        if (!l.Drivable || graph.Next[l.Index].Length == 0 || graph.Prev[l.Index].Length == 0) continue;
+                        float d = float.MaxValue;
+                        for (int k = 0; k + 1 < l.Points.Length; k++)
+                        {
+                            var ab = l.Points[k + 1] - l.Points[k]; float len2 = ab.LengthSquared(); if (len2 < 1e-6f) continue;
+                            float u = Math.Clamp(Vector2.Dot(sp - l.Points[k], ab) / len2, 0, 1);
+                            d = MathF.Min(d, Vector2.Distance(sp, l.Points[k] + ab * u));
+                        }
+                        if (d < 120f && MathF.Abs(l.Heights[0] - spot.Y) < 8f) near.Add((l.Index, d));
+                    }
+                    if (near.Count == 0) continue;
+                    float best = near.Min(x => x.D);
+                    foreach (var (ln, d) in near) if (d < best + 12f) targets.Add(ln);
+                }
+            }
+            if (targets.Count == 0) return null;
+            // every lane of that road going the same way counts (arriving in the "wrong" lane is still arriving)
+            foreach (int ln in targets.ToArray())
+            {
+                for (int k = graph.Left[ln]; k >= 0 && targets.Add(k); k = graph.Left[k]) { }
+                for (int k = graph.Right[ln]; k >= 0 && targets.Add(k); k = graph.Right[k]) { }
+            }
+        }
+        return new Destination(company, city, where / found, targets.ToArray());
+    }
+}

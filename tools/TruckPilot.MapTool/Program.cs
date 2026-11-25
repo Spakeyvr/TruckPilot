@@ -19,6 +19,12 @@ internal static class Program
             case "lanes-check": return LanesCheckCommand.Run(gameDir, args);
             case "drive-stats": return DriveStatsCommand.Run(args);
             case "lane-sim": return LaneSimCommand.Run(gameDir, args);
+            case "nav":
+            case "nav-check":
+            case "nav-sim":
+            case "nav-lane":
+            case "nav-stats":
+            case "nav-depots": return NavCommand.Run(gameDir, args);
             case "cat":
             {
                 // cat <archive> <path> [out file]

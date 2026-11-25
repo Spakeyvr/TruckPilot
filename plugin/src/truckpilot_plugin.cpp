@@ -25,6 +25,8 @@
 #include "amtrucks/scssdk_input_ats.h"
 #include "common/scssdk_telemetry_common_channels.h"
 #include "common/scssdk_telemetry_truck_common_channels.h"
+#include "common/scssdk_telemetry_trailer_common_channels.h"
+#include "common/scssdk_telemetry_common_configs.h"
 
 #include "truckpilot_shared.h"
 
@@ -57,6 +59,8 @@ struct mapping_t
 
 static mapping_t g_telemetry_map;
 static mapping_t g_control_map;
+static mapping_t g_job_map;
+static tp_job_t *g_shared_job = nullptr;          // in shared memory
 static tp_telemetry_t *g_shared_telemetry = nullptr;  // in shared memory
 static tp_control_t *g_shared_control = nullptr;      // in shared memory
 
@@ -92,14 +96,17 @@ static bool shared_acquire()
 {
 	if (g_shared_refcount++ > 0) return true;
 	if (!open_mapping(g_telemetry_map, TP_TELEMETRY_MAPPING_NAME, sizeof(tp_telemetry_t)) ||
-	    !open_mapping(g_control_map, TP_CONTROL_MAPPING_NAME, sizeof(tp_control_t))) {
+	    !open_mapping(g_control_map, TP_CONTROL_MAPPING_NAME, sizeof(tp_control_t)) ||
+	    !open_mapping(g_job_map, TP_JOB_MAPPING_NAME, sizeof(tp_job_t))) {
 		close_mapping(g_telemetry_map);
 		close_mapping(g_control_map);
+		close_mapping(g_job_map);
 		g_shared_refcount = 0;
 		return false;
 	}
 	g_shared_telemetry = static_cast<tp_telemetry_t *>(g_telemetry_map.view);
 	g_shared_control = static_cast<tp_control_t *>(g_control_map.view);
+	g_shared_job = static_cast<tp_job_t *>(g_job_map.view);
 	return true;
 }
 
@@ -114,8 +121,10 @@ static void shared_release()
 	}
 	g_shared_telemetry = nullptr;
 	g_shared_control = nullptr;
+	g_shared_job = nullptr;
 	close_mapping(g_telemetry_map);
 	close_mapping(g_control_map);
+	close_mapping(g_job_map);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -142,6 +151,24 @@ static void publish_staging()
 	memcpy(reinterpret_cast<char *>(dst) + body, reinterpret_cast<const char *>(&g_staging) + body, sizeof(tp_telemetry_t) - body);
 	MemoryBarrier();
 	dst->sequence = seq + 2u;     // even: done
+}
+
+static tp_job_t g_job_staging = {};
+
+static void publish_job()
+{
+	if (!g_shared_job) return;
+	tp_job_t *dst = g_shared_job;
+	const size_t body = offsetof(tp_job_t, job_serial);
+	uint32_t seq = dst->sequence;
+	if (seq & 1u) ++seq;
+	dst->sequence = seq + 1u;
+	MemoryBarrier();
+	dst->magic = TP_JOB_MAGIC;
+	dst->layout_version = TP_JOB_LAYOUT_VERSION;
+	memcpy(reinterpret_cast<char *>(dst) + body, reinterpret_cast<const char *>(&g_job_staging) + body, sizeof(tp_job_t) - body);
+	MemoryBarrier();
+	dst->sequence = seq + 2u;
 }
 
 #define UNUSED(x)
@@ -180,6 +207,57 @@ static SCSAPI_VOID store_placement(const scs_string_t UNUSED(name), const scs_u3
 	}
 }
 
+static SCSAPI_VOID store_trailer_placement(const scs_string_t UNUSED(name), const scs_u32_t UNUSED(index), const scs_value_t *const value, const scs_context_t UNUSED(context))
+{
+	if (value && value->type == SCS_VALUE_TYPE_dplacement) {
+		const scs_value_dplacement_t &p = value->value_dplacement;
+		g_job_staging.trailer_x = p.position.x; g_job_staging.trailer_y = p.position.y; g_job_staging.trailer_z = p.position.z;
+		g_job_staging.trailer_heading = p.orientation.heading; g_job_staging.trailer_pitch = p.orientation.pitch; g_job_staging.trailer_roll = p.orientation.roll;
+	}
+}
+
+static void copy_id(char (&dst)[64], const scs_value_t &v)
+{
+	dst[0] = 0;
+	if (v.type == SCS_VALUE_TYPE_string && v.value_string.value) strncpy_s(dst, sizeof(dst), v.value_string.value, _TRUNCATE);
+}
+
+// The job configuration: sent when a job starts, when it ends (no attributes) and after loading a game.
+static SCSAPI_VOID on_configuration(const scs_event_t UNUSED(event), const void *const event_info, const scs_context_t UNUSED(context))
+{
+	const scs_telemetry_configuration_t *info = static_cast<const scs_telemetry_configuration_t *>(event_info);
+	if (!info || !info->id || strcmp(info->id, SCS_TELEMETRY_CONFIG_job) != 0) return;
+	g_job_staging.destination_city_id[0] = g_job_staging.destination_company_id[0] = 0;
+	g_job_staging.source_city_id[0] = g_job_staging.source_company_id[0] = 0;
+	g_job_staging.special_job = 0;
+	g_job_staging.planned_distance_km = 0;
+	for (const scs_named_value_t *a = info->attributes; a && a->name; ++a) {
+		if (strcmp(a->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_destination_city_id) == 0) copy_id(g_job_staging.destination_city_id, a->value);
+		else if (strcmp(a->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_destination_company_id) == 0) copy_id(g_job_staging.destination_company_id, a->value);
+		else if (strcmp(a->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_source_city_id) == 0) copy_id(g_job_staging.source_city_id, a->value);
+		else if (strcmp(a->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_source_company_id) == 0) copy_id(g_job_staging.source_company_id, a->value);
+		else if (strcmp(a->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_special_job) == 0 && a->value.type == SCS_VALUE_TYPE_bool) g_job_staging.special_job = a->value.value_bool.value ? 1 : 0;
+		else if (strcmp(a->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_planned_distance_km) == 0 && a->value.type == SCS_VALUE_TYPE_u32) g_job_staging.planned_distance_km = a->value.value_u32.value;
+	}
+	g_job_staging.job_active = g_job_staging.destination_city_id[0] ? 1 : 0;
+	++g_job_staging.job_serial;
+	tp_log(SCS_LOG_TYPE_message, "Job: %s / %s -> %s / %s", g_job_staging.source_company_id, g_job_staging.source_city_id,
+		g_job_staging.destination_company_id, g_job_staging.destination_city_id);
+	publish_job();
+}
+
+// A delivered or cancelled job ends the route even before the next configuration event.
+static SCSAPI_VOID on_gameplay(const scs_event_t UNUSED(event), const void *const event_info, const scs_context_t UNUSED(context))
+{
+	const scs_telemetry_gameplay_event_t *info = static_cast<const scs_telemetry_gameplay_event_t *>(event_info);
+	if (!info || !info->id) return;
+	if (strcmp(info->id, SCS_TELEMETRY_GAMEPLAY_EVENT_job_delivered) == 0 || strcmp(info->id, SCS_TELEMETRY_GAMEPLAY_EVENT_job_cancelled) == 0) {
+		g_job_staging.job_active = 0;
+		++g_job_staging.job_serial;
+		publish_job();
+	}
+}
+
 static SCSAPI_VOID on_frame_start(const scs_event_t UNUSED(event), const void *const event_info, const scs_context_t UNUSED(context))
 {
 	const scs_telemetry_frame_start_t *info = static_cast<const scs_telemetry_frame_start_t *>(event_info);
@@ -192,6 +270,7 @@ static SCSAPI_VOID on_frame_end(const scs_event_t UNUSED(event), const void *con
 {
 	++g_staging.frame_counter;
 	publish_staging();
+	publish_job();
 }
 
 static SCSAPI_VOID on_pause(const scs_event_t event, const void *const UNUSED(event_info), const scs_context_t UNUSED(context))
@@ -221,6 +300,9 @@ SCSAPI_RESULT scs_telemetry_init(const scs_u32_t version, const scs_telemetry_in
 	if (!shared_acquire()) return SCS_RESULT_generic_error;
 
 	memset(&g_staging, 0, sizeof(g_staging));
+	memset(&g_job_staging, 0, sizeof(g_job_staging));
+	g_job_staging.magic = TP_JOB_MAGIC;
+	g_job_staging.layout_version = TP_JOB_LAYOUT_VERSION;
 	g_staging.magic = TP_TELEMETRY_MAGIC;
 	g_staging.layout_version = TP_LAYOUT_VERSION;
 	g_staging.telemetry_game_version = p->common.game_version;
@@ -230,7 +312,11 @@ SCSAPI_RESULT scs_telemetry_init(const scs_u32_t version, const scs_telemetry_in
 		p->register_for_event(SCS_TELEMETRY_EVENT_frame_start, on_frame_start, nullptr) == SCS_RESULT_ok &&
 		p->register_for_event(SCS_TELEMETRY_EVENT_frame_end, on_frame_end, nullptr) == SCS_RESULT_ok &&
 		p->register_for_event(SCS_TELEMETRY_EVENT_paused, on_pause, nullptr) == SCS_RESULT_ok &&
-		p->register_for_event(SCS_TELEMETRY_EVENT_started, on_pause, nullptr) == SCS_RESULT_ok;
+		p->register_for_event(SCS_TELEMETRY_EVENT_started, on_pause, nullptr) == SCS_RESULT_ok &&
+		p->register_for_event(SCS_TELEMETRY_EVENT_configuration, on_configuration, nullptr) == SCS_RESULT_ok;
+	// Gameplay events exist since telemetry 1.01 of the game; optional.
+	if (p->register_for_event(SCS_TELEMETRY_EVENT_gameplay, on_gameplay, nullptr) != SCS_RESULT_ok)
+		tp_log(SCS_LOG_TYPE_warning, "Gameplay events not available");
 	if (!events_ok) {
 		tp_log(SCS_LOG_TYPE_error, "Unable to register telemetry events");
 		shared_release();
@@ -272,6 +358,8 @@ SCSAPI_RESULT scs_telemetry_init(const scs_u32_t version, const scs_telemetry_in
 	REG(SCS_TELEMETRY_TRUCK_CHANNEL_navigation_time,         float,   store_float,   &g_staging.navigation_time);
 	REG(SCS_TELEMETRY_TRUCK_CHANNEL_navigation_speed_limit,  float,   store_float,   &g_staging.navigation_speed_limit);
 	REG(SCS_TELEMETRY_CHANNEL_local_scale,                   float,   store_float,   &g_staging.local_scale);
+	REG(SCS_TELEMETRY_TRAILER_CHANNEL_connected,             bool,    store_bool,    &g_job_staging.trailer_connected);
+	REG(SCS_TELEMETRY_TRAILER_CHANNEL_world_placement,       dplacement, store_trailer_placement, nullptr);
 #undef REG
 
 	g_telemetry_initialized = true;

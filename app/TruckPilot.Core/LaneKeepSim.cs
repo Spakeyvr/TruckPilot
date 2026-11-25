@@ -15,6 +15,10 @@ public sealed class LaneKeepSimResult
     public float MinGap = float.MaxValue, EndGap;     // free road to the vehicle ahead, when there is one
     public float SecondsFollowing;
     public List<string> LaneChanges = new();
+    /// <summary>With a route: reached the destination, seconds spent off the route, and the lanes driven (for checking the route was followed).</summary>
+    public bool Arrived;
+    public float SecondsOffRoute;
+    public List<string> RouteEvents = new();
     public string? Ended;                             // why the drive stopped early, if it did
     public Vector2 EndPosition;
     public List<Vector2> Trace = new();
@@ -29,9 +33,11 @@ public sealed class LaneKeepSimResult
 /// </summary>
 public static class LaneKeepSim
 {
+    private static string Where(Lane l) => l.Road is RoadShape r ? $"{r.Look?.Token} {l.Slot.Type} {l.Slot.Number}/{l.Slot.Count} off {l.Slot.Offset:0.0} with {l.Slot.WithItem}" : $"junction {TruckPilot.Map.Scs.Token.ToString(l.Prefab!.Model)} path {l.CurveIndex}";
+
     public static LaneKeepSimResult Run(LaneMap map, Vector2 start, float height, float headingUnit, float speed, float seconds,
         float startOffset = 0f, float truckGain = 0.188f, float delay = 0.045f, float lag = 0.20f, float settle = 12f,
-        (float Time, int Direction)[]? laneChanges = null, float setSpeed = 0, (float Gap, Func<float, float> Speed)? lead = null, Action<string>? trace = null)
+        (float Time, int Direction)[]? laneChanges = null, float setSpeed = 0, (float Gap, Func<float, float> Speed)? lead = null, Action<string>? trace = null, RoutePlan? plan = null)
     {
         const float dt = 0.01f;
         var result = new LaneKeepSimResult();
@@ -55,6 +61,8 @@ public static class LaneKeepSim
         const float leadLength = 4.6f, leadWidth = 1.85f;
         float leadS = float.NaN;
 
+        if (plan != null) keeper.RouteChooser = plan.BestSuccessor;
+        NavAdvice advice = default; float adviceAt = -1; int routeChange = 0; float routeChangeSince = 0; string lastManeuver = "", lastAdviceKey = "";
         var o = keeper.Update(pos, height, Forward(), speed, dt);
         if (!keeper.TryEngage(o)) { result.Ended = "could not engage at the start position"; result.EndPosition = pos; return result; }
 
@@ -71,12 +79,44 @@ public static class LaneKeepSim
             {
                 var (time, direction) = laneChanges[pending];
                 var answer = keeper.RequestLaneChange(direction, pos, Forward());
-                bool wait = answer is LaneChangeResult.InJunction or LaneChangeResult.Busy or LaneChangeResult.TooSlow or LaneChangeResult.LaneEndsSoon && t < time + 20f;
+                bool wait = answer is LaneChangeResult.InJunction or LaneChangeResult.Busy or LaneChangeResult.TooSlow or LaneChangeResult.LaneEndsSoon or LaneChangeResult.BendAhead && t < time + 20f;
                 if (!wait)
                 {
                     result.LaneChanges.Add($"{time:0}s {(direction < 0 ? "left" : "right")} from lane {o.Lane?.Slot.Number}/{o.Lane?.Slot.Count}: {answer} at {t:0.0}s");
                     pending++;
                 }
+            }
+            // With a route: the lane changes it needs, as Navigate on Autopilot does them (see Autopilot), and arriving.
+            if (plan != null && t - adviceAt >= 0.2f && o.Lane is Lane here)
+            {
+                adviceAt = t;
+                advice = plan.Advise(here, LaneGraph.Along(here, pos));
+                if (!advice.OnRoute) result.SecondsOffRoute += 0.2f;
+                if (advice.Maneuver != null && advice.ManeuverIn < 60f && advice.Maneuver + here.Index != lastManeuver)
+                {
+                    lastManeuver = advice.Maneuver + here.Index;
+                    result.RouteEvents.Add(FormattableString.Invariant($"{t,6:0.0}s {result.Meters / 1000,6:0.00} km  {advice.Maneuver} ahead, {advice.ToGoMeters / 1000:0.00} km to go"));
+                }
+                if (advice.OnRoute && advice.ToGoMeters < 40f) { result.Arrived = true; result.Ended = "arrived"; break; }
+                string key = $"{here.Index} {advice.LaneChange} {advice.ChangeHere}";
+                if (key != lastAdviceKey)
+                {
+                    lastAdviceKey = key;
+                    result.RouteEvents.Add(FormattableString.Invariant($"{t,6:0.0}s {result.Meters / 1000,6:0.00} km    on {Where(here)} #{here.Index} [{plan.How[here.Index]}->#{plan.Step[here.Index]} togo {plan.ToGo[here.Index]:0}s] change {advice.LaneChange} here {advice.ChangeHere} deadline {advice.Deadline:0} m, {advice.ToGoMeters:0} m to go"));
+                }
+                int want = advice.OnRoute ? Math.Sign(advice.LaneChange) : 0;
+                float leadDistance = Math.Clamp(speed * 45f, 250f, 1500f) * Math.Max(1, Math.Abs(advice.LaneChange));
+                if (want != 0 && advice.ChangeHere && advice.Deadline < leadDistance && !keeper.ChangingLanes && RoutePlan.IsHighway(here))
+                {
+                    if (routeChange != want) { routeChange = want; routeChangeSince = t; }
+                    var answer = keeper.RequestLaneChange(want, pos, Forward());
+                    if (answer == LaneChangeResult.Started || t - routeChangeSince > 30f)
+                    {
+                        result.RouteEvents.Add(FormattableString.Invariant($"{t,6:0.0}s {result.Meters / 1000,6:0.00} km  route lane change {(want < 0 ? "left" : "right")}: {answer} ({advice.Deadline:0} m before the last place) from {Where(here)} #{here.Index} [{plan.How[here.Index]} -> #{plan.Step[here.Index]}]"));
+                        routeChange = 0;
+                    }
+                }
+                else routeChange = 0;
             }
             if (keeper.TakeCompletedLaneChange() != 0) result.LaneChanges.Add($"   done at {t:0.0}s in lane {o.Lane?.Slot.Number}/{o.Lane?.Slot.Count}, {MathF.Abs(o.Offset):0.00} m from its center");
 

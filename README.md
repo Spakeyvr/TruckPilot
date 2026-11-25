@@ -29,8 +29,8 @@ TruckPilot shows the truck from behind and above on a dark background with only 
 driver-assistance display; pictures in `out/driving_view*.png`). The steering wheel icon is grey when lane keeping can
 be switched on (truck roughly centered in a lane, moving forward) and white on a blue disc while it is on; a blue band
 from the truck's nose shows the path it is going to drive. `F5` switches it on and off (steering and speed together),
-`F8` always switches everything off at once; braking or turning the wheel hands control back. At a fork the
-straightest lane is followed; exits by navigation come later.
+`F8` always switches everything off at once; braking or turning the wheel hands control back. Without a job (or with
+`F10` navigation off) the straightest lane is followed at a fork; with a job, the route (see Navigate on Autopilot).
 
 Speed (`SpeedKeeper`): the set speed is the speed limit when switching on (or the current speed if that is higher or
 no limit is known), follows the limit as it changes, and `F6` / `F7` move it down / up by 5 km/h (shown in the SET
@@ -96,7 +96,57 @@ and stopping behind a standing car first seen 160 m ahead.
 Pictures without the game: `TruckPilot.exe --snapshot out.png <x> <y> <z> <heading> [0|1|L|R] [T]` (T = made-up
 traffic); `--snapshot-live out.png` draws what the running game shows right now, without sending anything to it.
 
+Keys: `F5` on/off, `F6` / `F7` set speed, `F8` all off, `F9` wheel motor, `F10` navigation.
+
 Every drive with TruckPilot is logged at 20 Hz to `%LOCALAPPDATA%\TruckPilot\logs\autopilot_*.csv`.
+
+## Navigate on Autopilot (route to the job's destination)
+
+The game plugin reports the current job (destination city and company, from the SDK's job configuration event) in its
+own shared-memory block `TruckPilot.Job.v1`, next to the old blocks, so an older plugin still works for everything else
+(the screen then asks for the plugin update). TruckPilot finds the destination depot in the map (company items: city,
+depot prefab, company, node; 479 of 483 depots of the base map are found: where the depot prefab is not joined to the
+road network, the destination is the road in front of it) and plans in the background (`NavigationService`):
+
+- `LaneGraph`: every lane with the lanes that continue it (the same rule lane keeping uses) and, on roads, the lane
+  beside it going the same way. Travel time per lane from its type (motorway 24 m/s, expressway 21, local 17, city 12)
+  and, in junctions, from how sharply the path turns. 0.5 s to build for the whole map.
+- `RoutePlan`: a backwards Dijkstra from the depot gives every lane its time to go (lane changes cost 4 s), in about
+  50 ms. So a missed exit needs no replanning: the way from wherever the truck is follows from the same table.
+- Where lanes part, the route takes the continuation with the least time to go (`LaneRoute.Choose`).
+- Lane changes for the route (`RoutePlan.Advise`): along the way ahead, the first place where staying in the lane costs
+  20 s or more (an exit or turn only another lane leads to), and the last place to change. On motorways and
+  expressways TruckPilot changes lanes by itself when that place is within about 45 s of driving per lane (at least
+  250 m, at most 1.5 km): it switches the blinker on, so the usual traffic checks apply and the game shows the blinker.
+  A change is only made on the road where it helps: if the lane next door is no better yet, or the route would ask to
+  come back (an exit-only lane before the fork that is wanted), it waits; with less than 250 m of road left where the
+  change is possible it is made anyway. Lane changes never start into a sharp bend. In towns TruckPilot says which lane
+  the route needs and the driver changes with the blinker (as on the real thing: navigating lane changes is for highways).
+- Top left: the next maneuver ("Exit right in 1.2 km", "Get in the left lane within 800 m", "Destination in 900 m") and
+  the route with the distance left. 400 m before the destination it says to get ready to take over; at the destination
+  it switches off. `F10` switches navigation off and on.
+
+Checks without the game (map tool): `nav <x> <y> <z> <heading> <company> <city>` prints the route and its maneuvers;
+`nav-sim ...` drives it with the lane keeping simulation (speed control at 85 km/h, route lane changes as above):
+from a motorway near Nuremberg it arrives at DFH Berlin (47.7 km), Kathode and BCP Munich, Posped Linz and CNP
+Nuremberg (2026-11-25). Two routes do not arrive: Rotterdam (needs a lane change on town streets, which is the
+driver's) and Strasbourg (an urban expressway with a junction every 60 - 100 m leaves no room for the change at the
+simulated speed). `nav-check` compares route lengths with the game's own navigation distance (needs a route in the
+game). `nav-depots` lists depots that cannot be found, `nav-lane` prints the way ahead lane by lane. The drive log has
+`game_nav_m` (the game's navigation distance) next to `route_nav_m` (ours) for checking against the game's routing.
+
+Not yet: traffic lights and stop signs (the route turns at town junctions, but does not stop for lights), routes to a
+destination set on the game's map without a job, ferries.
+
+## Sounds
+
+Built-in sounds are our own synthesized chimes (`Sounds.cs`, played with NAudio, MIT): engage, Navigate on Autopilot
+engaged, disengage, take-over alarm, lane change, route ending, arrived, set speed. Sound packs replace any of them:
+folders in `Documents\TruckPilot\SoundPacks\<name>\` with a `pack.json` mapping events to .wav / .mp3 / .ogg files
+(volume and delay per event); missing or broken files fall back to the built-in sound. The chosen pack and the volume
+are in `%LOCALAPPDATA%\TruckPilot\sounds.txt`. `default-export` in that folder holds the built-in sounds as a template,
+and `README.txt` there explains the format. `TruckPilot.exe --sounds [pack]` plays every sound of a pack once.
+No Tesla audio is included or linked anywhere.
 
 ## Traffic from the game's memory
 

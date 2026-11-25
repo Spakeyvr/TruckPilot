@@ -49,8 +49,13 @@ public static class SectorReader
                     sector.Prefabs.Add(ReadPrefab(ref r, uid, flags)); break;
                 case 5:  // Model
                     r.Skip(0x18); r.Skip(r.Count() * 8); r.Skip(0x24); break;
-                case 6:  // Company
-                    r.Skip(8 + 8 + 8 + 8); r.Skip(r.Count() * 12); break;
+                case 6:  // Company: city token, prefab uid, company token, node uid (order checked on the 1.62 map), then spots
+                {
+                    var company = new CompanyItem { Uid = uid, City = r.U64(), PrefabUid = r.U64() };
+                    company.Company = r.U64(); company.NodeUid = r.U64();
+                    sector.Companies.Add(company);
+                    r.Skip(r.Count() * 12); break;
+                }
                 case 7:  // Service
                 case 35: // Fuel pump
                     r.Skip(0x10); r.Skip(r.Count() * 8); break;

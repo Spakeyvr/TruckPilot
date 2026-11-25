@@ -628,7 +628,20 @@ internal sealed class DriveView(LaneMap map) : IDisposable
             g.FillPath(back, path);
             g.DrawString(message, mid, white, width / 2f, box.Y + 8, center);
         }
-        g.DrawString("F5 on/off    F6 / F7 set speed - / +    blinker = change lane    F8 off    F9 wheel motor    brake or turn the wheel to take over", small, dim, width / 2f, height - 26, center);
+        // Navigation, top left: the next thing the route does, and the route itself
+        {
+            float navWidth = MathF.Max(160, width / 2f - 175), y = 16;
+            if (s.Maneuver.Length > 0)
+            {
+                using var navFont = new Font("Segoe UI", 15, FontStyle.Bold);
+                using var navInk = new SolidBrush(s.NoaOn ? Blue : white.Color);
+                var box = new RectangleF(16, y, navWidth, 60);
+                g.DrawString(s.Maneuver, navFont, navInk, box);
+                y += g.MeasureString(s.Maneuver, navFont, (int)navWidth).Height + 2;
+            }
+            if (s.NavStatus.Length > 0) g.DrawString((s.NoaOn ? "Navigate on Autopilot  ·  " : "") + s.NavStatus, small, dim, new RectangleF(18, y, navWidth, 60));
+        }
+        g.DrawString("F5 on/off    F6 / F7 set speed - / +    blinker = change lane    F8 off    F9 wheel motor    F10 navigation    brake or turn the wheel to take over", small, dim, width / 2f, height - 26, center);
         if (s.WheelStatus.Length > 0) g.DrawString(s.WheelStatus, small, dim, 12, height - 26);
         if (s.TrafficStatus.Length > 0) g.DrawString(s.TrafficStatus, small, dim, 12, height - 46);
     }

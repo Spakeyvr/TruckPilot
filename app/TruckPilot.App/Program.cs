@@ -1,7 +1,6 @@
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Globalization;
-using System.Media;
 using System.Numerics;
 using System.Windows.Forms;
 using TruckPilot.Core;
@@ -17,6 +16,9 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        // --sounds [pack | export]: lists the sound packs and plays every event once (export: writes the template again)
+        if (args.Length >= 1 && args[0] == "--sounds") return Sounds.RunTest(args);
+
         string gameDir = Environment.GetEnvironmentVariable("ETS2_DIR") ?? DefaultGameDir;
         var gameMap = new GameMap();
         gameMap.LoadArchive(Path.Combine(gameDir, "base_map.scs"));
@@ -51,6 +53,7 @@ internal static class Program
             state.RoutePoints = keeper.Route?.Points.ToArray() ?? [];
             state.RouteHeights = keeper.Route?.Heights.ToArray() ?? [];
             Autopilot.FillPath(state, keeper);
+            if (args.Any(a => a == "N")) { state.NoaOn = state.Engaged; state.Maneuver = "Exit right in 1.2 km"; state.NavStatus = "Route to Dfh, Berlin  ·  47.8 km"; }
             if (args.Length >= 8 && args[7] == "T" && keeper.Route is LaneRoute route)
             {
                 var list = new List<ShownVehicle>();
@@ -191,7 +194,7 @@ internal sealed class DriveForm : Form
         StartPosition = FormStartPosition.CenterScreen;
         _timer.Tick += (_, _) =>
         {
-            Chimes.Play(_autopilot.TakeChime());
+            Sounds.Play(_autopilot.TakeChime());
             Invalidate();
         };
         _timer.Start();
@@ -205,51 +208,5 @@ internal sealed class DriveForm : Form
     {
         if (disposing) { _timer.Dispose(); _autopilot.Dispose(); }
         base.Dispose(disposing);
-    }
-}
-
-/// <summary>
-/// Built-in sounds, generated as plain sine tones (no third-party audio). A sound pack folder can replace them
-/// later: engage.wav, disengage.wav, takeover.wav.
-/// </summary>
-internal static class Chimes
-{
-    private static readonly Dictionary<Chime, SoundPlayer> Players = new()
-    {
-        [Chime.Engage] = Tone((660, 0.09f), (990, 0.14f)),
-        [Chime.Disengage] = Tone((990, 0.09f), (660, 0.14f)),
-        [Chime.TakeOver] = Tone((880, 0.12f), (0, 0.06f), (880, 0.12f), (0, 0.06f), (880, 0.12f)),
-    };
-
-    public static void Play(Chime chime)
-    {
-        if (chime != Chime.None && Players.TryGetValue(chime, out var p)) p.Play();
-    }
-
-    private static SoundPlayer Tone(params (int Hz, float Seconds)[] notes)
-    {
-        const int rate = 22050;
-        var samples = new List<short>();
-        foreach (var (hz, seconds) in notes)
-        {
-            int n = (int)(rate * seconds);
-            for (int i = 0; i < n; i++)
-            {
-                float envelope = MathF.Min(1, MathF.Min(i, n - i) / (rate * 0.008f));       // 8 ms fade in and out: no clicks
-                samples.Add((short)(hz == 0 ? 0 : MathF.Sin(2 * MathF.PI * hz * i / rate) * envelope * 9000));
-            }
-        }
-        var ms = new MemoryStream();
-        using (var w = new BinaryWriter(ms, System.Text.Encoding.ASCII, leaveOpen: true))
-        {
-            int bytes = samples.Count * 2;
-            w.Write("RIFF"u8); w.Write(36 + bytes); w.Write("WAVEfmt "u8); w.Write(16); w.Write((short)1); w.Write((short)1);
-            w.Write(rate); w.Write(rate * 2); w.Write((short)2); w.Write((short)16); w.Write("data"u8); w.Write(bytes);
-            foreach (short s in samples) w.Write(s);
-        }
-        ms.Position = 0;
-        var player = new SoundPlayer(ms);
-        player.Load();
-        return player;
     }
 }

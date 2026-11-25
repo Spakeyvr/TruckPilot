@@ -11,8 +11,8 @@ public readonly record struct RoutePose(float Offset, float Angle, float S, Vect
 
 /// <summary>
 /// The lane centers the truck is going to follow: the lane it is in, then lane after lane as they connect
-/// (road lane, junction path, road lane, ...). Where a lane has several continuations the straightest is taken;
-/// picking exits by navigation comes later.
+/// (road lane, junction path, road lane, ...). Where a lane has several continuations, <see cref="Choose"/> picks
+/// one (navigation: the way to the destination); without it, or when it has no answer, the straightest is taken.
 /// </summary>
 public sealed class LaneRoute
 {
@@ -31,6 +31,8 @@ public sealed class LaneRoute
     public float Length => _s.Count > 0 ? _s[^1] : 0;
     /// <summary>True if the last lane has no continuation in the map data (end of the road, or a gap).</summary>
     public bool DeadEnd { get; private set; }
+    /// <summary>Picks the continuation of a lane (navigation), or returns null to leave it to the straightest-on rule.</summary>
+    public Func<Lane, Lane?>? Choose;
 
     public LaneRoute(LaneMap map, Lane start)
     {
@@ -73,6 +75,7 @@ public sealed class LaneRoute
     /// <summary>The lane that continues <paramref name="lane"/>: starts where it ends, points the same way; the straightest if there are several.</summary>
     public Lane? Successor(Lane lane)
     {
+        if (Choose?.Invoke(lane) is Lane chosen) return chosen;
         var end = lane.Points[^1];
         var endDir = Vector2.Normalize(end - lane.Points[^2]);
         float endHeight = lane.Heights[^1];
@@ -90,6 +93,27 @@ public sealed class LaneRoute
             if (score < bestScore) { bestScore = score; best = c; }
         }
         return best;
+    }
+
+    /// <summary>
+    /// Forgets the route beyond the lane at distance <paramref name="s"/>, so it is picked again from there (after the
+    /// destination changed). The lane the vehicle is in, and the one after it, stay.
+    /// </summary>
+    public void Rechoose(float s)
+    {
+        int i = _s.BinarySearch(s);
+        if (i < 0) i = ~i;
+        i = Math.Clamp(i, 0, _points.Count - 1);
+        var lane = _laneOfPoint[i];
+        int keep = i;
+        while (keep + 1 < _points.Count && ReferenceEquals(_laneOfPoint[keep + 1], lane)) keep++;
+        // and the next lane too: it may already be under the truck's nose
+        if (keep + 1 < _points.Count) { var next = _laneOfPoint[keep + 1]; keep++; while (keep + 1 < _points.Count && ReferenceEquals(_laneOfPoint[keep + 1], next)) keep++; }
+        int remove = _points.Count - keep - 1;
+        if (remove <= 0) return;
+        _points.RemoveRange(keep + 1, remove); _s.RemoveRange(keep + 1, remove); _heights.RemoveRange(keep + 1, remove); _laneOfPoint.RemoveRange(keep + 1, remove);
+        DeadEnd = false;
+        _cursor = Math.Min(_cursor, Math.Max(0, _points.Count - 2));
     }
 
     /// <summary>Point on the route at distance s (clamped to the route).</summary>

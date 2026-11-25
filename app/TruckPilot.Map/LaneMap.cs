@@ -36,6 +36,8 @@ public sealed class Lane
     public RoadLaneSlot Slot;
     public PrefabItem? Prefab;             // set for prefab lane paths
     public int CurveIndex = -1;
+    /// <summary>Position in <see cref="LaneMap.Lanes"/>.</summary>
+    public int Index;
 }
 
 /// <param name="SignedOffset">Meters from the lane center; positive = the position is to the right, seen in the lane's direction of travel.</param>
@@ -51,9 +53,14 @@ public sealed class LaneMap
     public readonly List<RoadShape> Roads = new();
     public readonly List<Lane> Lanes = new();
     public int PrefabsWithoutLanes;
+    /// <summary>The map the lanes were made from (nodes, companies).</summary>
+    public readonly GameMap Source;
+    public readonly Dictionary<ulong, PrefabItem> PrefabsByUid = new();
 
     public LaneMap(GameMap map, GameDefs defs, float metersPerPoint = 5f)
     {
+        Source = map;
+        foreach (var p in map.Prefabs) PrefabsByUid[p.Uid] = p;
         var layouts = new Dictionary<(ulong, bool), RoadLaneSlot[]>();
         foreach (var road in map.Roads)
         {
@@ -115,6 +122,7 @@ public sealed class LaneMap
     private void AddLane(Lane lane)
     {
         (lane.Min, lane.Max) = Bounds(lane.Points);
+        lane.Index = Lanes.Count;
         Lanes.Add(lane);
         AddToGrid(_laneCells, lane, lane.Min, lane.Max);
         if (lane.Prefab != null)

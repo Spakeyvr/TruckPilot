@@ -13,6 +13,7 @@ public sealed class GameMap
     public readonly Dictionary<ulong, MapNode> Nodes = new();
     public readonly List<RoadItem> Roads = new();
     public readonly List<PrefabItem> Prefabs = new();
+    public readonly List<CompanyItem> Companies = new();
     public readonly List<(string Sector, string Error)> Failures = new();
 
     /// <summary>Loads every sector of the Europe map from an archive (base_map.scs, or a map DLC).</summary>
@@ -30,6 +31,7 @@ public sealed class GameMap
                 Sectors.Add(sector);
                 Roads.AddRange(sector.Roads);
                 Prefabs.AddRange(sector.Prefabs);
+                Companies.AddRange(sector.Companies);
                 foreach (var n in sector.Nodes) Nodes[n.Uid] = n;
             }
             catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or IndexOutOfRangeException or ArgumentOutOfRangeException or OverflowException)

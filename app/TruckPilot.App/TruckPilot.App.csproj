@@ -19,6 +19,9 @@
 
   <ItemGroup>
     <PackageReference Include="Vortice.DirectInput" Version="3.8.3" />
+    <!-- sound playback (MIT): wav/mp3 decoding and mixing; .ogg via NVorbis -->
+    <PackageReference Include="NAudio" Version="2.2.1" />
+    <PackageReference Include="NAudio.Vorbis" Version="1.5.0" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\TruckPilot.Traffic\TruckPilot.Traffic.csproj" />

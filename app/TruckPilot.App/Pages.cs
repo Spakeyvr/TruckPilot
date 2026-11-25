@@ -335,11 +335,11 @@ internal sealed class SoundPage : Page
         _pack.Changed += i => { Settings.Update(x => x.SoundPack = i == 0 ? "default" : _packs[i - 1]); Sounds.Reload(); Sounds.Play(SoundEvent.Engage); };
         card.Add(new Row("Sound pack", "Packs are folders in Documents\\TruckPilot\\SoundPacks.", _pack));
         var volume = new Slider(s.Volume);
-        volume.Committed += v => { Settings.Update(x => x.Volume = v); Sounds.Reload(); Sounds.Play(SoundEvent.SpeedSet); };
+        volume.Committed += v => { Settings.Update(x => x.Volume = v); Sounds.Reload(); Sounds.Play(SoundEvent.Engage); };
         card.Add(new Row("Volume", null, volume));
         var play = new UiButton("Play");
         int next = 0;
-        SoundEvent[] samples = [SoundEvent.Engage, SoundEvent.NoaEngage, SoundEvent.SpeedSet, SoundEvent.Disengage, SoundEvent.TakeOver];
+        SoundEvent[] samples = [SoundEvent.Engage, SoundEvent.NoaEngage, SoundEvent.Disengage, SoundEvent.OverrideDisengage, SoundEvent.TakeOver];
         play.Click += (_, _) => { Sounds.Play(samples[next]); next = (next + 1) % samples.Length; };
         card.Add(new Row("Try the sounds", "Plays them one after another.", play));
         var open = new UiButton("Open folder");

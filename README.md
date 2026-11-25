@@ -191,7 +191,8 @@ Not yet: routes to a destination set on the game's map without a job, ferries.
 ## Sounds
 
 Built-in sounds are our own synthesized chimes (`Sounds.cs`, played with NAudio, MIT): engage, Navigate on Autopilot
-engaged, disengage, take-over alarm, route ending, arrived, set speed (lane changes are silent). Sound packs replace any of them:
+engaged, disengage, taken over (brake or wheel), take-over alarm, route ending, arrived (lane changes and set speed
+changes are silent). Sound packs replace any of them:
 folders in `Documents\TruckPilot\SoundPacks\<name>\` with a `pack.json` mapping events to .wav / .mp3 / .ogg files
 (volume and delay per event); missing or broken files fall back to the built-in sound. The pack and the volume are chosen
 on the Sound page. `default-export` in `%LOCALAPPDATA%\TruckPilot` holds the built-in sounds as a template,

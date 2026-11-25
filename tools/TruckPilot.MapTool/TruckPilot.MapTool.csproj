@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <RootNamespace>TruckPilot.MapTool</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\app\TruckPilot.Map\TruckPilot.Map.csproj" />
+    <ProjectReference Include="..\..\app\TruckPilot.Ipc\TruckPilot.Ipc.csproj" />
+    <ProjectReference Include="..\..\app\TruckPilot.Core\TruckPilot.Core.csproj" />
+  </ItemGroup>
+
+</Project>

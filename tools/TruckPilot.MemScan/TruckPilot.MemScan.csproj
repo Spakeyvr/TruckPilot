@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <RootNamespace>TruckPilot.MemScan</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\app\TruckPilot.Ipc\TruckPilot.Ipc.csproj" />
+    <ProjectReference Include="..\..\app\TruckPilot.Traffic\TruckPilot.Traffic.csproj" />
+    <!-- only for the lanecheck command: compares traffic positions with our own lane map -->
+    <ProjectReference Include="..\..\app\TruckPilot.Map\TruckPilot.Map.csproj" />
+  </ItemGroup>
+
+</Project>

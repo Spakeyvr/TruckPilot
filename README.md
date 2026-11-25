@@ -1,0 +1,194 @@
+# TruckPilot
+
+Tesla-style driver assist for Euro Truck Simulator 2 (singleplayer). Project plan: `ETS2-ADAS-Project-Plan.md` (in Downloads).
+
+```
+plugin/                  C++ SDK plugin (truckpilot.dll): telemetry -> shared memory, semantical input device
+app/TruckPilot.Ipc       shared-memory layout + readers/writers used by every C# tool
+app/TruckPilot.Map       own reader for the game's map: .scs archives, sector files, road looks, junction lane paths, lane map
+app/TruckPilot.Core      driving logic: route along connected lanes, steering, speed control, traffic logic, offline simulation
+app/TruckPilot.Traffic   reads the other vehicles from the running game's memory (read-only)
+app/TruckPilot.App       TruckPilot itself: 3D driving view + the control loop + the steering wheel's motor
+app/TruckPilot.Spike     Phase 0 console test tool (telemetry, step test, heading hold)
+tools/TruckPilot.MapTool map tool: live map window, drive recorder, archive/sector/lane checks, PNG rendering
+tools/TruckPilot.MemScan traffic reader test tool: `live`, `list`, `track`, `lanecheck`, `selftest`
+tools/install-plugin.ps1 copies the built DLL into the game (quit ETS2 first)
+tools/drive.ps1          builds TruckPilot and starts it from a private copy
+tools/live-map.ps1       builds the map tool and starts the live map from a private copy
+third_party/             SCS SDK 1.17 (MIT-style license, see third_party/scs_sdk_1_17/sdk_license.txt)
+```
+
+## Driving: steering, speed, traffic
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\drive.ps1                 # build + start TruckPilot
+powershell -ExecutionPolicy Bypass -File tools\live-map.ps1 lane-sim     # offline simulation of lane keeping on the real map
+```
+
+TruckPilot shows the truck from behind and above on a dark background with only the lane lines (the look of a car's
+driver-assistance display; pictures in `out/driving_view*.png`). The steering wheel icon is grey when lane keeping can
+be switched on (truck roughly centered in a lane, moving forward) and white on a blue disc while it is on; a blue band
+from the truck's nose shows the path it is going to drive. `F5` switches it on and off (steering and speed together),
+`F8` always switches everything off at once; braking or turning the wheel hands control back. At a fork the
+straightest lane is followed; exits by navigation come later.
+
+Speed (`SpeedKeeper`): the set speed is the speed limit when switching on (or the current speed if that is higher or
+no limit is known), follows the limit as it changes, and `F6` / `F7` move it down / up by 5 km/h (shown in the SET
+box). The truck slows down for bends only where they need it: 3.4 m/s2 sideways at most (the driver's own typical
+value in the recordings, so 90 km/h in any bend wider than 185 m), 2.8 in tight junction bends; braking for a bend
+ahead starts when 1.1 m/s2 is needed to arrive at its speed. It keeps a 2.2 s gap to a vehicle ahead, down to a
+standstill. The pedals are worked like a driver does: a holding throttle that it learns (and that grows with speed),
+small overshoots coasted off, the brake only when clearly more is needed than lifting off gives, never both pedals.
+The numbers come from the drive of 2026-11-25 (about 1.5 m/s2 per unit of throttle, -0.4 m/s2 lifting off, 15 m/s2
+per unit of brake). `speed-replay <csv>` shows what it would aim for along a recorded drive. Pressing the accelerator overrides the speed without switching anything off.
+The driver's pedals are taken as what the game reports minus what TruckPilot sent (assumed to work as it does for
+steering; not yet confirmed in the game).
+
+Other traffic (`TruckPilot.Traffic`, `TrafficLogic`): the vehicles around are read from the game's memory 30 times a
+second (see below) and drawn as plain grey models by type (sedan, hatchback, SUV, pick-up, van, bus, truck, box truck,
+trailer). The nearest one ahead in the truck's way is followed. A lane change only starts when the next lane is free:
+nobody alongside, enough room ahead, nobody coming up fast from behind; otherwise it waits with the blinker on and the
+vehicle in the way is drawn red. A change already under way is not broken off. If the traffic cannot be read (another
+game version) the status line at the bottom left says so and the truck drives as if alone.
+
+The steering wheel (`WheelFeedback`): while TruckPilot steers, the wheel's own motor (DirectInput constant force) turns
+the wheel to the truck's steering, so it no longer drifts the other way. Using the motor takes the wheel from the game,
+and the game does not set its own force feedback up again afterwards (the wheel was left stiff, 2026-11-25). So from
+the first time TruckPilot steers until it is closed (or `F9`), TruckPilot keeps the wheel and gives it a plain driving
+feel while not steering: a centering spring that firms up with speed plus some damping (`feel_strength` in
+`wheel.txt`, 0.2 - 2.5). The wheel's own auto-centering is switched off while TruckPilot holds it. After giving the
+wheel back, the game's own feel returns after moving its force feedback strength slider once, or a restart
+(reported by other players, not checked here). It learns the wheel by itself and keeps what
+it learned in `%LOCALAPPDATA%\TruckPilot\wheel.txt`: how wheel position maps to the game's steering value (while you
+drive yourself and steer a little), and which way the motor turns (one short light push the first time it is used).
+Force is limited to about a third of what the wheel can do. Taking over is holding the wheel against the motor (about
+18 degrees for a tenth of a second). `F9` switches the motor off and on; if the game stops seeing the wheel while
+TruckPilot holds it, the motor is given up by itself. While it holds the wheel, TruckPilot reads the wheel directly
+(250 Hz) and gives the truck exactly the steering wanted.
+
+Lane changes: with lane keeping on, setting a blinker moves the truck one lane to that side (5.5 s, a smooth S-curve;
+one lane per blinker use, the blinker is switched off again afterwards). If it cannot start yet (inside a junction, the
+lane ends soon, below 30 km/h) it waits while the blinker stays on. The screen tints the lane the truck is moving into,
+draws the truck's outline where it will end up, and shows a green arrow on that side.
+
+Taking over with the wheel when the motor is not in use: a force feedback wheel left alone is turned by the game's own feedback, against the
+truck's steering (about 0.9 times the steering, opposite sign, measured 2026-11-25). A takeover is therefore a quick
+wheel movement (0.02 within about 0.3 s) or a large one (0.07 from where it was when engaging), each plus however much
+the truck's own steering changed meanwhile.
+
+How it steers (`LaneKeeper`): wanted curvature = curvature of the lane 0.3 s ahead + spring/damper feedback on the
+offset from the lane center and the heading error + a slow term that removes a steady offset. The lane's direction is
+taken as turning smoothly between its points: using the direction of each straight piece made the heading error jump
+about 1 degree at every point in a bend, which showed as jittery steering (0.73 deg per step on the drive of
+2026-11-25, 0.07 now; `angle-replay <csv>` measures it); steering = curvature /
+steering gain. The gain (0.188 1/m per unit of steering, measured with the user's truck) is corrected while driving
+from the turn rate the game reports. The driver's own wheel position is subtracted, so a wheel resting slightly off
+center doesn't pull the truck.
+
+`lane-sim` drives a simple truck model 11 km along real motorway lanes and junctions; it must stay within 0.6 m of the
+lane center also when the truck turns 30% more or less than assumed, or reacts slowly (currently: 0.19 - 0.44 m).
+A sixth case requests seven lane changes in 150 s and must stay within 0.6 m of the planned path (currently 0.26 m).
+Four more run speed control with a simple truck model: taking an exit ramp (slows from 85 to 22 km/h for its
+junction bend, at most 3.6 m/s2 sideways),
+reaching and then holding the set speed exactly without touching the brake, following a car that brakes to a stop and drives off again (smallest gap 5.4 m),
+and stopping behind a standing car first seen 160 m ahead.
+
+Pictures without the game: `TruckPilot.exe --snapshot out.png <x> <y> <z> <heading> [0|1|L|R] [T]` (T = made-up
+traffic); `--snapshot-live out.png` draws what the running game shows right now, without sending anything to it.
+
+Every drive with TruckPilot is logged at 20 Hz to `%LOCALAPPDATA%\TruckPilot\logs\autopilot_*.csv`.
+
+## Traffic from the game's memory
+
+The SDK has no traffic data, so `TrafficReader` reads it from the running game, strictly read-only (OpenProcess with
+read rights, ReadProcessMemory; nothing is written or injected). Found and checked on ETS2 1.62.3.3:
+
+- a code signature in `eurotrucks2.exe` (`48 8B D9 48 8B 0D ?? ?? ?? ?? 48 85 C9 74 ?? 48 8B 83 ?? ?? ?? ?? 48 85 C0`,
+  one match) gives the static pointer to the traffic manager; the same root is used by the ETS2LA plugin, whose
+  headers were read for facts only, no code copied;
+- manager + 0xF0: array of vehicles (16-byte entries); vehicle: position at +0x28 (local x, y, z, then sector x, z as
+  int16; world = sector * 512 + local), rotation quaternion at +0x38, box at +0x48, physics pointer at +0x238 (speed
+  at +0x70), first trailer at +0x418, name at +0x520; trailers chain at +0x2F8.
+
+Checked against our own lane map (762 samples): vehicle centers are a median 0.04 m from a lane center (99%: 0.5 m),
+headings within 0.1 degree, heights within 4 cm. The player's own truck is not in the list. Other game versions are
+refused by default (`AllowUnverifiedVersion`). Not read yet: parked vehicles. Vehicle type is a guess from the name
+and the size. `tools/TruckPilot.MemScan` shows the list live.
+
+## Map data (Phase 0 spike 2)
+
+The map is read straight from the installed game (`base_map.scs`, `def.scs`, `base.scs`), nothing is redistributed.
+Map format version 907 (game 1.59 - 1.62). References: the community map-docs wiki and the MIT-licensed ts-map
+project; no GPL code is used.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\live-map.ps1                # build + open the live map window
+powershell -ExecutionPolicy Bypass -File tools\live-map.ps1 lanes-check    # lane data consistency checks
+powershell -ExecutionPolicy Bypass -File tools\live-map.ps1 drive-stats    # summary of the latest drive recording
+powershell -ExecutionPolicy Bypass -File tools\live-map.ps1 sectors        # parse every sector + consistency checks
+```
+
+`live-map.ps1` runs the tool from a private copy, so the build output is never locked by an open window.
+
+What the map library (`app/TruckPilot.Map`) provides:
+
+- `GameMap`: nodes, road items and prefab (junction) items of all 282 sectors.
+- `GameDefs`: road looks (lanes per side, median offset, per-lane offsets) and prefab descriptors (`.ppd`: connection
+  nodes and lane paths), read from the game's definition files.
+- `LaneLayout`: where the lanes of a road look are. Lanes are 4.5 m wide; two-way looks put lane i at
+  `road_offset + 2.25 + 4.5 i` from the centerline on each side; one-way looks pack n lanes from `-4.5 * ceil(n / 2)`;
+  left-hand traffic mirrors everything.
+- `LaneMap`: every lane of roads and junctions as a polyline (427,069 lanes), with `Locate(x, z, heading, height)` that
+  returns the lane a vehicle is in, its offset from the lane center and the lane's direction. This is the input for
+  lane keeping.
+
+Checks that pass on ETS2 1.62: every archive entry resolves by path hash (base_map 2196/2196, def 68372/68372); all 282
+sectors parse to the exact end of file; every road/prefab node reference resolves; road splines match the game's cached
+lengths within 2% for 99.6% of 74,824 roads; all 20,606 prefabs place onto their map nodes (median error 1 mm, 99%
+under 3.2 cm); at 99.24% of 46,045 places where a road meets a prefab, the road's computed lanes line up with the
+prefab's lane ends within 0.3 m (the rest are invisible helper roads, rail tracks and a few legacy UK exit roads).
+
+The live window records every drive (10 Hz while moving) to `%LOCALAPPDATA%\TruckPilot\logs\drive_*.csv`:
+position, matched lane, offset from the lane center. `drive-stats` summarizes a recording, so lane positions can be
+checked from real driving instead of by eye.
+
+Not done yet: map DLC archives, lane connectivity (which lane continues into which), traffic lights and speed limits
+per road, checking turning paths inside junctions against a drive recording.
+
+## Key Phase 0 finding
+
+ETS2's controls mixes accept SDK "semantical" input for `steering`, `aforward` (throttle), `abackward` (brake),
+blinkers, cruise control, `accmode` and `laneassist`. Your `controls.sii` contains for example:
+
+```
+mix steering `dsteering - memory(j_steer...) - semantical.steering?0`
+```
+
+The plugin's values are **added on top of** the player's wheel/pedals. So the wheel stays bound normally, the
+game's own force feedback keeps working, and no vJoy or pass-through layer is needed. (This replaces §3 of the plan.)
+
+## Build
+
+```powershell
+cmake -S plugin -B plugin/build -A x64
+cmake --build plugin/build --config Release
+dotnet build app/TruckPilot.Spike -c Release
+```
+
+Install: copy `plugin/build/Release/truckpilot.dll` to
+`<Steam>\steamapps\common\Euro Truck Simulator 2\bin\win_x64\plugins\`.
+The game then shows an "advanced SDK features" notice at startup. That's expected; click OK.
+
+## Phase 0 in-game test
+
+1. Start ETS2, load your profile, sit in the truck. Run `app\TruckPilot.Spike\bin\Release\net10.0-windows\TruckPilot.Spike.exe`.
+2. **Telemetry:** the console should say `Plugin: connected`, `state: LIVE`, and numbers should change when you drive.
+3. **Step test (parked, engine on, hands off the wheel):** focus the console, press `Space` (enable), then `T`.
+   Switch to the game within 5 s. The steering wheel should twitch left, then right. The console prints the
+   result (works / sign / latency), and a CSV lands in `logs\`.
+4. **Buttons:** with enable on, press `1`/`2` (blinkers), `3` (cruise), `4` (ACC mode), `5` (lane assist), and check the game reacts.
+5. **Heading hold demo (straight highway, 60-80 km/h):** press `F5` in-game. The truck holds its heading by itself.
+   Brake pedal, `F5` again, or `F8` (kill switch) turns it off. It doesn't follow the lane yet (no map), so it drifts slowly sideways.
+6. Check `Documents\Euro Truck Simulator 2\game.log.txt` for lines starting with `[TruckPilot]`.
+
+Report back: the step test output, whether the physical wheel moved with the in-game wheel, and anything odd.

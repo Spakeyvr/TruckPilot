@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <AssemblyName>TruckPilot</AssemblyName>
+    <RootNamespace>TruckPilot.App</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\TruckPilot.Ipc\TruckPilot.Ipc.csproj" />
+    <ProjectReference Include="..\TruckPilot.Map\TruckPilot.Map.csproj" />
+    <ProjectReference Include="..\TruckPilot.Core\TruckPilot.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Vortice.DirectInput" Version="3.8.3" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\TruckPilot.Traffic\TruckPilot.Traffic.csproj" />
+  </ItemGroup>
+</Project>

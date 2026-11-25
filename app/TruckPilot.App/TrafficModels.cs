@@ -173,6 +173,87 @@ internal sealed class VehicleModel
 
     // ---- the models -----------------------------------------------------------------------------------------
 
+    private static readonly Dictionary<string, VehicleModel> OwnTrailers = new();
+
+    /// <summary>One of the truck's own trailers, built to its real size (see <see cref="TrailerShape"/>).</summary>
+    public static VehicleModel ForTrailer(TrailerShape t)
+    {
+        lock (OwnTrailers)
+        {
+            if (OwnTrailers.TryGetValue(t.Key, out var cached)) return cached;
+            if (OwnTrailers.Count > 32) OwnTrailers.Clear();
+            var m = new VehicleModel();
+            float r = t.WheelRadius, top = MathF.Max(t.Deck, 2 * r + 0.08f);
+            float frameW = MathF.Min(1.05f, t.HalfWidth - 0.15f);
+            // the running gear: a frame over the wheels, from the last axle to the front of the wheel group
+            float wheelFront = t.Axles.Length > 0 ? t.Axles[0] + r + 0.25f : t.Rear + 3f;
+            switch (t.Body)
+            {
+                case TrailerBody.Dolly:
+                {
+                    var frame = m.Box(1, Tone.Trim, frameW, t.Rear, t.Front - 0.4f, top - 0.35f, top);
+                    m.Box(1, Tone.Trim, 0.12f, t.Front - 0.4f, t.Front, top - 0.5f, top - 0.3f);              // drawbar
+                    AcrossPair(frame, Tone.TailLight, t.Rear, 0.55f, 0.95f, top - 0.3f, top - 0.08f);
+                    break;
+                }
+                case TrailerBody.Box:
+                {
+                    float floor = MathF.Max(t.Deck, top);
+                    var body = m.Box(2, Tone.Body, t.HalfWidth, t.Rear, t.Front, floor, t.Tall);
+                    AcrossPair(body, Tone.TailLight, t.Rear, 0.65f, 1.1f, floor + 0.05f, floor + 0.3f);
+                    break;
+                }
+                case TrailerBody.Flat:
+                case TrailerBody.LowBed:
+                {
+                    float deck = MathF.Max(t.Deck, t.Body == TrailerBody.Flat ? top : 0.6f);
+                    float rise = t.Body == TrailerBody.LowBed ? MathF.Max(deck, top) : deck;    // a low bed is raised over the wheels and at the gooseneck
+                    var bed = m.Box(2, Tone.Body, t.HalfWidth, t.Body == TrailerBody.LowBed ? MathF.Max(t.Rear, wheelFront) : t.Rear,
+                        t.Body == TrailerBody.LowBed ? t.Hook - 2.0f : t.Front, deck - 0.22f, deck);
+                    if (t.Body == TrailerBody.LowBed)
+                    {
+                        m.Box(2, Tone.Body, t.HalfWidth, t.Hook - 2.0f, t.Front, 1.15f, 1.5f);                     // gooseneck over the truck
+                        if (t.Axles.Length > 0) m.Box(2, Tone.Body, t.HalfWidth, t.Rear, wheelFront, rise - 0.25f, rise);
+                    }
+                    AcrossPair(bed, Tone.TailLight, t.Rear, 0.7f, 1.15f, deck - 0.2f, deck - 0.04f);
+                    // stakes along the sides, so the bed reads as a flatbed and not a slab
+                    if (t.Body == TrailerBody.Flat)
+                        for (float y = t.Front - 1.0f; y > t.Rear + 0.5f; y -= 2.6f)
+                            foreach (float sx in (ReadOnlySpan<float>)[-1f, 1f])
+                                m.Prism(2, Tone.Trim, sx * t.HalfWidth - (sx > 0 ? 0.07f : 0f), sx * t.HalfWidth + (sx < 0 ? 0.07f : 0f), (y - 0.05f, deck), (y - 0.05f, deck + 0.9f), (y + 0.05f, deck + 0.9f), (y + 0.05f, deck));
+                    break;
+                }
+                case TrailerBody.Tank:
+                {
+                    var frame = m.Box(1, Tone.Trim, frameW, t.Rear + 0.2f, t.Front - 0.2f, top - 0.4f, top);
+                    float radius = (t.Tall - top) / 2, mid = top + radius;
+                    float hw = MathF.Min(t.HalfWidth, radius * 1.1f);
+                    const int n = 10;
+                    // the tank lies along the trailer: a ring of flat sides, pushed out from the back to the front
+                    var faces = new List<(Tone, Vector3[])>();
+                    var ring = new (float X, float Z)[n];
+                    for (int i = 0; i < n; i++) ring[i] = (hw * MathF.Cos(i * MathF.Tau / n), mid + radius * MathF.Sin(i * MathF.Tau / n));
+                    faces.Add((Tone.Body, ring.Select(q => new Vector3(q.X, t.Rear, q.Z)).ToArray()));
+                    faces.Add((Tone.Body, ring.Select(q => new Vector3(q.X, t.Front, q.Z)).ToArray()));
+                    for (int i = 0; i < n; i++)
+                    {
+                        var a = ring[i]; var b = ring[(i + 1) % n];
+                        faces.Add((Tone.Body, [new Vector3(a.X, t.Rear, a.Z), new Vector3(b.X, t.Rear, b.Z), new Vector3(b.X, t.Front, b.Z), new Vector3(a.X, t.Front, a.Z)]));
+                    }
+                    m.Solid(2, faces.ToArray());
+                    AcrossPair(frame, Tone.TailLight, t.Rear + 0.2f, 0.55f, 0.95f, top - 0.35f, top - 0.1f);
+                    break;
+                }
+            }
+            foreach (float y in t.Axles) m.Wheels(y, r, MathF.Max(0.55f, t.HalfWidth - 0.6f), t.HalfWidth);
+            var min = new Vector3(float.MaxValue); var max = new Vector3(float.MinValue);
+            foreach (var part in m.Parts) foreach (var face in part.Faces) foreach (var q in face.Corners) { min = Vector3.Min(min, q); max = Vector3.Max(max, q); }
+            m.Width = max.X - min.X; m.Length = max.Y - min.Y; m.Tall = max.Z;
+            OwnTrailers[t.Key] = m;
+            return m;
+        }
+    }
+
     private static VehicleModel Build(VehicleKind kind)
     {
         var m = new VehicleModel();
@@ -290,8 +371,9 @@ internal static class VehiclePainter
     /// <param name="strength">1 = fully shown, towards 0 = fading into the background.</param>
     /// <param name="detail">Near enough to be worth drawing wheels, windows and lamps.</param>
     public static void Draw(Graphics g, VehicleModel model, Vector3 origin, Vector2 forward, Vector3 scale, Vector3 camera,
-        Func<Vector3, PointF?> toScreen, bool red, float strength, Color back, bool detail)
+        Func<Vector3, PointF?> toScreen, bool red, float strength, Color back, bool detail, Color? body = null, float opacity = 1f)
     {
+        var paint = red ? Red : body ?? Grey;
         var right = new Vector2(forward.Y, -forward.X);
         Vector3 Place(Vector3 p) => new(
             origin.X + right.X * p.X * scale.X + forward.X * p.Y * scale.Y,
@@ -334,7 +416,7 @@ internal static class VehiclePainter
             float shade = 0.40f + 0.2f * (0.5f + 0.5f * n.Z) + 0.45f * MathF.Max(0, Vector3.Dot(n, Light));
             Color color = face.Tone switch
             {
-                Tone.Body => Scale(red ? Red : Grey, shade),
+                Tone.Body => Scale(paint, shade),
                 Tone.Glass => Scale(red ? Color.FromArgb(120, 34, 32) : Color.FromArgb(78, 82, 92), 0.6f + 0.4f * shade),
                 Tone.Tire => Scale(Color.FromArgb(40, 41, 45), 0.7f + 0.3f * shade),
                 Tone.Rim => Color.FromArgb(104, 108, 116),
@@ -345,6 +427,14 @@ internal static class VehiclePainter
             if (strength < 0.995f)
                 color = Color.FromArgb((int)(back.R + (color.R - back.R) * strength), (int)(back.G + (color.G - back.G) * strength), (int)(back.B + (color.B - back.B) * strength));
             brush.Color = color;
+            if (opacity < 0.999f && face.Tone is Tone.Body or Tone.Trim or Tone.Glass)
+            {
+                // see-through: the face lets what is behind it show, its edges stay crisp
+                brush.Color = Color.FromArgb((int)(255 * opacity), color);
+                g.FillPolygon(brush, pts);
+                if (seal) { pen.Color = Color.FromArgb((int)(255 * MathF.Min(1, opacity + 0.3f)), Scale(color, 1.08f)); g.DrawPolygon(pen, pts); }
+                return;
+            }
             g.FillPolygon(brush, pts);
             if (seal) { pen.Color = color; g.DrawPolygon(pen, pts); }           // closes the hairline gaps between neighbouring surfaces
         }

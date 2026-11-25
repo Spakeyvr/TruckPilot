@@ -14,6 +14,7 @@
 #include "eurotrucks2/scssdk_telemetry_eut2.h"
 #include "eurotrucks2/scssdk_input_eut2.h"
 #include "common/scssdk_telemetry_truck_common_channels.h"
+#include "common/scssdk_telemetry_common_configs.h"
 #include "truckpilot_shared.h"
 
 static int g_failures = 0;
@@ -83,6 +84,17 @@ static std::vector<float> poll_input()
 		out[e.input_index] = g_device_inputs[e.input_index].value_type == SCS_VALUE_TYPE_float ? e.value_float.value : (float)e.value_bool.value;
 	}
 	return out;
+}
+
+static bool read_trailers(tp_trailers_t &t)
+{
+	HANDLE h = OpenFileMappingA(FILE_MAP_READ, FALSE, TP_TRAILERS_MAPPING_NAME);
+	if (!h) return false;
+	void *p = MapViewOfFile(h, FILE_MAP_READ, 0, 0, sizeof(tp_trailers_t));
+	bool ok = false;
+	if (p) { memcpy(&t, p, sizeof(t)); ok = (t.sequence & 1u) == 0; UnmapViewOfFile(p); }
+	CloseHandle(h);
+	return ok;
 }
 
 static bool read_telemetry(tp_telemetry_t &t)
@@ -187,6 +199,42 @@ static int run_cycle(const char *dll_path, int cycle)
 	CHECK(fabsf(t.speed - 22.2f) < 1e-5f && t.lblinker == 1, "speed + lblinker");
 	CHECK(fabsf(t.sent_steering - 0.25f) < 1e-6f && t.control_link_ok == 1 && t.input_device_active == 1, "sent_steering/link/device reported");
 	CHECK((t.sequence & 1u) == 0, "sequence even after publish");
+
+	// 1b) truck and trailer configuration, trailer placement
+	{
+		scs_named_value_t truck_attrs[2] = {};
+		truck_attrs[0].name = SCS_TELEMETRY_CONFIG_ATTRIBUTE_hook_position; truck_attrs[0].index = SCS_U32_NIL;
+		truck_attrs[0].value.type = SCS_VALUE_TYPE_fvector; truck_attrs[0].value.value_fvector.z = 1.56f;
+		scs_telemetry_configuration_t truck_cfg = {SCS_TELEMETRY_CONFIG_truck, truck_attrs};
+		fire_event(SCS_TELEMETRY_EVENT_configuration, &truck_cfg);
+		scs_named_value_t a[6] = {};
+		a[0].name = SCS_TELEMETRY_CONFIG_ATTRIBUTE_hook_position; a[0].index = SCS_U32_NIL; a[0].value.type = SCS_VALUE_TYPE_fvector; a[0].value.value_fvector.z = -5.51f;
+		a[1].name = SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_count; a[1].index = SCS_U32_NIL; a[1].value.type = SCS_VALUE_TYPE_u32; a[1].value.value_u32.value = 2;
+		a[2].name = SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_position; a[2].index = 1; a[2].value.type = SCS_VALUE_TYPE_fvector; a[2].value.value_fvector.x = 1.0f; a[2].value.value_fvector.z = 3.2f;
+		a[3].name = SCS_TELEMETRY_CONFIG_ATTRIBUTE_body_type; a[3].index = SCS_U32_NIL; a[3].value.type = SCS_VALUE_TYPE_string; a[3].value.value_string.value = "curtainside";
+		a[4].name = SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_position; a[4].index = 99; a[4].value.type = SCS_VALUE_TYPE_fvector;   // out of range: ignored
+		scs_telemetry_configuration_t cfg = {"trailer.0", a};
+		fire_event(SCS_TELEMETRY_EVENT_configuration, &cfg);
+		scs_telemetry_configuration_t bad = {"trailer.17", a};
+		fire_event(SCS_TELEMETRY_EVENT_configuration, &bad);                                         // beyond the slots: ignored
+		scs_value_t v = {}; v.type = SCS_VALUE_TYPE_dplacement;
+		v.value_dplacement.position.x = -31230.0; v.value_dplacement.position.z = 18770.0; v.value_dplacement.orientation.heading = 0.2f;
+		push_channel("trailer.0.world.placement", v);
+		v = {}; v.type = SCS_VALUE_TYPE_bool; v.value_bool.value = 1;
+		push_channel("trailer.0.connected", v);
+		fire_event(SCS_TELEMETRY_EVENT_frame_end, nullptr);
+		tp_trailers_t tr = {};
+		CHECK(read_trailers(tr) && tr.magic == TP_TRAILERS_MAGIC && tr.layout_version == TP_TRAILERS_LAYOUT_VERSION, "trailers block readable");
+		CHECK(tr.truck_hook[2] == 1.56f, "truck hook %.2f", tr.truck_hook[2]);
+		const tp_trailer_t &t0 = tr.trailers[0];
+		CHECK(t0.has_config == 1 && t0.connected == 1 && t0.hook[2] == -5.51f && t0.wheel_count == 2, "trailer 0 config (hook %.2f, %u wheels)", t0.hook[2], t0.wheel_count);
+		CHECK(t0.wheels[1][0] == 1.0f && t0.wheels[1][2] == 3.2f && strcmp(t0.body_type, "curtainside") == 0, "trailer 0 wheel and body '%s'", t0.body_type);
+		CHECK(t0.x == -31230.0 && t0.z == 18770.0 && t0.heading == 0.2f, "trailer 0 placement");
+		CHECK(tr.trailers[1].has_config == 0 && tr.trailers[1].connected == 0, "trailer 1 empty");
+		scs_telemetry_configuration_t none = {"trailer.0", nullptr};
+		fire_event(SCS_TELEMETRY_EVENT_configuration, &none);
+		CHECK(read_trailers(tr) && tr.trailers[0].has_config == 0, "trailer 0 gone after an empty configuration");
+	}
 
 	// 2) clamping and NaN
 	cw.write(true, 5.0f, -1.0f, 2.0f, 0);

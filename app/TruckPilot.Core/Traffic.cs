@@ -28,7 +28,7 @@ public static class TrafficLogic
 {
     /// <summary>From the truck's reference point (about the middle of the tractor) to its front bumper.</summary>
     public const float FrontOverhang = 3.0f;
-    /// <summary>... and back to the end of a trailer. Whether one is attached is not known, so one is assumed.</summary>
+    /// <summary>... and back to the end of a trailer: the least that is assumed, trailer or not. A longer rig (doubles) passes its own length.</summary>
     public const float RearOverhang = 15.5f;
     /// <summary>Half the width of the strip the truck needs: half a truck plus some air.</summary>
     public const float Corridor = 1.6f;
@@ -36,8 +36,10 @@ public static class TrafficLogic
     /// <param name="s">Where the truck is along the route.</param>
     /// <param name="offset">How far the truck is from the route's lane center right now (+ = right).</param>
     /// <param name="speed">The truck's speed, m/s.</param>
-    public static TrafficPicture Assess(LaneRoute route, float s, float offset, float speed, IReadOnlyList<RoadUser> users, float laneWidth = 4.5f)
+    /// <param name="rearOverhang">From the truck's reference point back to the end of its last trailer (at least <see cref="RearOverhang"/>).</param>
+    public static TrafficPicture Assess(LaneRoute route, float s, float offset, float speed, IReadOnlyList<RoadUser> users, float laneWidth = 4.5f, float rearOverhang = RearOverhang)
     {
+        rearOverhang = MathF.Max(rearOverhang, RearOverhang);
         LeadVehicle? lead = null;
         int leadIndex = -1;
         Span<int> blocker = [-1, -1];
@@ -51,7 +53,7 @@ public static class TrafficLogic
             float v = u.Speed * along;                                              // its speed along our route
             float half = MathF.Max(u.Length, 2f) / 2, halfWidth = MathF.Max(u.Width, 1f) / 2;
             float gapAhead = us - half - (s + FrontOverhang);                       // free road between our front and its rear
-            float gapBehind = s - RearOverhang - (us + half);                       // ... between its front and our rear
+            float gapBehind = s - rearOverhang - (us + half);                       // ... between its front and our rear
 
             // In the way: its body reaches into the strip the truck is going to drive along (the middle of the
             // route's lane), or, close by, the strip straight ahead of where the truck is now.

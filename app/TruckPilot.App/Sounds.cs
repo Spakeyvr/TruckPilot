@@ -13,7 +13,7 @@ namespace TruckPilot.App;
 internal enum SoundEvent
 {
     Engage, Disengage, OverrideDisengage, TakeOver, LaneChangeStart, LaneChangeAbort,
-    NoaEngage, NoaEnding, Arrived, TrafficControlStop, Proceed, SpeedSet,
+    NoaEngage, NoaEnding, Arrived, SpeedSet,
 }
 
 /// <summary>
@@ -45,8 +45,6 @@ internal static class Sounds
         (SoundEvent.NoaEngage, "noa_engage", "navigation (route following) starts"),
         (SoundEvent.NoaEnding, "noa_ending", "navigation is about to end"),
         (SoundEvent.Arrived, "arrived", "arrived at the destination"),
-        (SoundEvent.TrafficControlStop, "traffic_control_stop", "stopping for a traffic light or stop sign"),
-        (SoundEvent.Proceed, "proceed", "going again after a stop"),
         (SoundEvent.SpeedSet, "speed_set", "set speed changed"),
     ];
 
@@ -355,8 +353,6 @@ internal static class Sounds
         Set(SoundEvent.NoaEngage, Bell(new(0, D5, 0.4), new(0.09, Fs5, 0.4), new(0.18, A5, 0.4), new(0.27, D6, 0.8, 1, 0.3)), 0.5);
         Set(SoundEvent.NoaEnding, Bell(new(0, E6, 0.25, 1, 0.1), new(0.16, C6, 0.3, 1, 0.12), new(0.42, E6, 0.25, 1, 0.1), new(0.58, C6, 0.5, 1, 0.18)), 0.42);
         Set(SoundEvent.Arrived, Bell(new(0, C5, 1.3, 0.6, 0.5), new(0.12, E5, 1.2, 0.6, 0.5), new(0.24, G5, 1.1, 0.6, 0.45), new(0.36, C6, 1.3, 0.8, 0.45)), 0.5);
-        Set(SoundEvent.TrafficControlStop, Bell(new(0, G4, 0.6, 1, 0.22), new(0, D5, 0.6, 0.5, 0.2)), 0.45);
-        Set(SoundEvent.Proceed, Bell(new(0, G5, 0.16, 1, 0.07), new(0.07, D6, 0.4, 1, 0.15)), 0.42);
         Set(SoundEvent.SpeedSet, Bell(new Note(0, E6, 0.18, 1, 0.05)), 0.3);
         return clips;
     }

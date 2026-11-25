@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
+#include <stdlib.h>
 
 #include "scssdk_telemetry.h"
 #include "scssdk_input.h"
@@ -60,6 +61,8 @@ struct mapping_t
 static mapping_t g_telemetry_map;
 static mapping_t g_control_map;
 static mapping_t g_job_map;
+static mapping_t g_trailers_map;
+static tp_trailers_t *g_shared_trailers = nullptr;  // in shared memory (null if it could not be made)
 static tp_job_t *g_shared_job = nullptr;          // in shared memory
 static tp_telemetry_t *g_shared_telemetry = nullptr;  // in shared memory
 static tp_control_t *g_shared_control = nullptr;      // in shared memory
@@ -107,6 +110,8 @@ static bool shared_acquire()
 	g_shared_telemetry = static_cast<tp_telemetry_t *>(g_telemetry_map.view);
 	g_shared_control = static_cast<tp_control_t *>(g_control_map.view);
 	g_shared_job = static_cast<tp_job_t *>(g_job_map.view);
+	// Optional: without it everything else still works.
+	if (open_mapping(g_trailers_map, TP_TRAILERS_MAPPING_NAME, sizeof(tp_trailers_t))) g_shared_trailers = static_cast<tp_trailers_t *>(g_trailers_map.view);
 	return true;
 }
 
@@ -122,6 +127,8 @@ static void shared_release()
 	g_shared_telemetry = nullptr;
 	g_shared_control = nullptr;
 	g_shared_job = nullptr;
+	g_shared_trailers = nullptr;
+	close_mapping(g_trailers_map);
 	close_mapping(g_telemetry_map);
 	close_mapping(g_control_map);
 	close_mapping(g_job_map);
@@ -171,6 +178,24 @@ static void publish_job()
 	dst->sequence = seq + 2u;
 }
 
+static tp_trailers_t g_trailers_staging = {};
+
+static void publish_trailers()
+{
+	if (!g_shared_trailers) return;
+	tp_trailers_t *dst = g_shared_trailers;
+	const size_t body = offsetof(tp_trailers_t, config_serial);
+	uint32_t seq = dst->sequence;
+	if (seq & 1u) ++seq;
+	dst->sequence = seq + 1u;
+	MemoryBarrier();
+	dst->magic = TP_TRAILERS_MAGIC;
+	dst->layout_version = TP_TRAILERS_LAYOUT_VERSION;
+	memcpy(reinterpret_cast<char *>(dst) + body, reinterpret_cast<const char *>(&g_trailers_staging) + body, sizeof(tp_trailers_t) - body);
+	MemoryBarrier();
+	dst->sequence = seq + 2u;
+}
+
 #define UNUSED(x)
 
 static SCSAPI_VOID store_float(const scs_string_t UNUSED(name), const scs_u32_t UNUSED(index), const scs_value_t *const value, const scs_context_t context)
@@ -216,17 +241,73 @@ static SCSAPI_VOID store_trailer_placement(const scs_string_t UNUSED(name), cons
 	}
 }
 
-static void copy_id(char (&dst)[64], const scs_value_t &v)
+static SCSAPI_VOID store_trailer_n_placement(const scs_string_t UNUSED(name), const scs_u32_t UNUSED(index), const scs_value_t *const value, const scs_context_t context)
+{
+	tp_trailer_t *t = static_cast<tp_trailer_t *>(context);
+	if (value && value->type == SCS_VALUE_TYPE_dplacement) {
+		const scs_value_dplacement_t &p = value->value_dplacement;
+		t->x = p.position.x; t->y = p.position.y; t->z = p.position.z;
+		t->heading = p.orientation.heading; t->pitch = p.orientation.pitch; t->roll = p.orientation.roll;
+	}
+}
+
+template <size_t N>
+static void copy_id(char (&dst)[N], const scs_value_t &v)
 {
 	dst[0] = 0;
-	if (v.type == SCS_VALUE_TYPE_string && v.value_string.value) strncpy_s(dst, sizeof(dst), v.value_string.value, _TRUNCATE);
+	if (v.type == SCS_VALUE_TYPE_string && v.value_string.value) strncpy_s(dst, N, v.value_string.value, _TRUNCATE);
+}
+
+static void copy_fvector(float *dst, const scs_value_t &v)
+{
+	if (v.type == SCS_VALUE_TYPE_fvector) { dst[0] = v.value_fvector.x; dst[1] = v.value_fvector.y; dst[2] = v.value_fvector.z; }
+}
+
+// Truck and trailer configurations: where the hitches are, the trailer's wheels and body type.
+static void on_vehicle_configuration(const scs_telemetry_configuration_t *info)
+{
+	if (strcmp(info->id, SCS_TELEMETRY_CONFIG_truck) == 0) {
+		for (const scs_named_value_t *a = info->attributes; a && a->name; ++a)
+			if (strcmp(a->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_hook_position) == 0) copy_fvector(g_trailers_staging.truck_hook, a->value);
+		++g_trailers_staging.config_serial;
+		publish_trailers();
+		return;
+	}
+	// "trailer" (the old name for the first one) or "trailer.N"
+	const size_t prefix = strlen(SCS_TELEMETRY_CONFIG_trailer);
+	if (strncmp(info->id, SCS_TELEMETRY_CONFIG_trailer, prefix) != 0) return;
+	int n = 0;
+	if (info->id[prefix] == '.') n = atoi(info->id + prefix + 1);
+	else if (info->id[prefix] != 0) return;
+	if (n < 0 || n >= TP_MAX_TRAILERS) return;
+	tp_trailer_t &t = g_trailers_staging.trailers[n];
+	t.has_config = 0;
+	t.hook[0] = t.hook[1] = t.hook[2] = 0.0f;
+	t.wheel_count = 0;
+	memset(t.wheels, 0, sizeof(t.wheels));
+	t.body_type[0] = t.id[0] = 0;
+	if (n == 0) g_trailers_staging.chain_type[0] = 0;
+	for (const scs_named_value_t *a = info->attributes; a && a->name; ++a) {
+		t.has_config = 1;
+		if (strcmp(a->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_hook_position) == 0) copy_fvector(t.hook, a->value);
+		else if (strcmp(a->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_count) == 0 && a->value.type == SCS_VALUE_TYPE_u32) t.wheel_count = a->value.value_u32.value;
+		else if (strcmp(a->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_position) == 0 && a->index != SCS_U32_NIL && a->index < TP_MAX_TRAILER_WHEELS) copy_fvector(t.wheels[a->index], a->value);
+		else if (strcmp(a->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_body_type) == 0) copy_id(t.body_type, a->value);
+		else if (strcmp(a->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_id) == 0) copy_id(t.id, a->value);
+		else if (strcmp(a->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_chain_type) == 0 && n == 0) copy_id(g_trailers_staging.chain_type, a->value);
+	}
+	if (t.wheel_count > TP_MAX_TRAILER_WHEELS) t.wheel_count = TP_MAX_TRAILER_WHEELS;
+	++g_trailers_staging.config_serial;
+	tp_log(SCS_LOG_TYPE_message, "Trailer %d: %s, body %s, %u wheels, hook z %.2f", n, t.id, t.body_type, t.wheel_count, t.hook[2]);
+	publish_trailers();
 }
 
 // The job configuration: sent when a job starts, when it ends (no attributes) and after loading a game.
 static SCSAPI_VOID on_configuration(const scs_event_t UNUSED(event), const void *const event_info, const scs_context_t UNUSED(context))
 {
 	const scs_telemetry_configuration_t *info = static_cast<const scs_telemetry_configuration_t *>(event_info);
-	if (!info || !info->id || strcmp(info->id, SCS_TELEMETRY_CONFIG_job) != 0) return;
+	if (!info || !info->id) return;
+	if (strcmp(info->id, SCS_TELEMETRY_CONFIG_job) != 0) { on_vehicle_configuration(info); return; }
 	g_job_staging.destination_city_id[0] = g_job_staging.destination_company_id[0] = 0;
 	g_job_staging.source_city_id[0] = g_job_staging.source_company_id[0] = 0;
 	g_job_staging.special_job = 0;
@@ -271,6 +352,7 @@ static SCSAPI_VOID on_frame_end(const scs_event_t UNUSED(event), const void *con
 	++g_staging.frame_counter;
 	publish_staging();
 	publish_job();
+	publish_trailers();
 }
 
 static SCSAPI_VOID on_pause(const scs_event_t event, const void *const UNUSED(event_info), const scs_context_t UNUSED(context))
@@ -301,6 +383,7 @@ SCSAPI_RESULT scs_telemetry_init(const scs_u32_t version, const scs_telemetry_in
 
 	memset(&g_staging, 0, sizeof(g_staging));
 	memset(&g_job_staging, 0, sizeof(g_job_staging));
+	memset(&g_trailers_staging, 0, sizeof(g_trailers_staging));
 	g_job_staging.magic = TP_JOB_MAGIC;
 	g_job_staging.layout_version = TP_JOB_LAYOUT_VERSION;
 	g_staging.magic = TP_TELEMETRY_MAGIC;
@@ -360,6 +443,13 @@ SCSAPI_RESULT scs_telemetry_init(const scs_u32_t version, const scs_telemetry_in
 	REG(SCS_TELEMETRY_CHANNEL_local_scale,                   float,   store_float,   &g_staging.local_scale);
 	REG(SCS_TELEMETRY_TRAILER_CHANNEL_connected,             bool,    store_bool,    &g_job_staging.trailer_connected);
 	REG(SCS_TELEMETRY_TRAILER_CHANNEL_world_placement,       dplacement, store_trailer_placement, nullptr);
+	for (int n = 0; n < TP_MAX_TRAILERS; ++n) {
+		char channel[64];
+		_snprintf_s(channel, sizeof(channel), _TRUNCATE, "trailer.%d.connected", n);
+		if (p->register_for_channel(channel, SCS_U32_NIL, SCS_VALUE_TYPE_bool, SCS_TELEMETRY_CHANNEL_FLAG_no_value, store_bool, &g_trailers_staging.trailers[n].connected) != SCS_RESULT_ok) ++failed;
+		_snprintf_s(channel, sizeof(channel), _TRUNCATE, "trailer.%d.world.placement", n);
+		if (p->register_for_channel(channel, SCS_U32_NIL, SCS_VALUE_TYPE_dplacement, SCS_TELEMETRY_CHANNEL_FLAG_no_value, store_trailer_n_placement, &g_trailers_staging.trailers[n]) != SCS_RESULT_ok) ++failed;
+	}
 #undef REG
 
 	g_telemetry_initialized = true;

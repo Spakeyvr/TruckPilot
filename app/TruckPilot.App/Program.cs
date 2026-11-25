@@ -70,6 +70,23 @@ internal static class Program
                 Put(VehicleKind.Hatchback, -9, -1);
                 state.Vehicles = list.ToArray();
             }
+            // W[degrees] / W[degrees]:<body>: with a standard trailer (or one of the given body), bent that far to the right
+            if (args.Skip(6).FirstOrDefault(x => x.StartsWith('W')) is string w)
+            {
+                var parts = w[1..].Split(':');
+                float bend = parts[0].Length > 0 ? float.Parse(parts[0], CultureInfo.InvariantCulture) * MathF.PI / 180f : 0f;
+                var shape = TrailerShape.Standard;
+                if (parts.Length > 1)
+                {
+                    var wheels = TrailerShape.Standard.Axles.SelectMany(y => new[] { new Vector3(-0.95f, 0.5f, -y), new Vector3(0.95f, 0.5f, -y) }).ToArray();
+                    shape = TrailerShape.From(new TruckPilot.Ipc.TrailerInfo(true, true, 0, 0, 0, 0, 0, 0, new Vector3(0, 1.2f, -5.51f), wheels, parts[1], ""));
+                }
+                var kingpin = state.Position - state.Forward * 1.56f;
+                float c = MathF.Cos(bend), sn = MathF.Sin(bend);
+                var f = state.Forward;
+                var tf = new Vector2(f.X * c + f.Y * sn, -f.X * sn + f.Y * c);
+                state.Trailers = [new ShownTrailer(kingpin - tf * shape.Hook, state.Height, tf, shape)];
+            }
             using var bmp = new Bitmap(1280, 720, PixelFormat.Format24bppRgb);
             using (var g = Graphics.FromImage(bmp))
             using (var view = new DriveView(lanes) { Instant = true }) view.Draw(g, bmp.Width, bmp.Height, state);
@@ -142,7 +159,8 @@ internal static class Program
             using var watcher = new Autopilot(lanes, observeOnly: true);
             Thread.Sleep(1500);
             var state = watcher.Snapshot();
-            Console.WriteLine($"connected {state.Connected}, lane {state.Lane.HasLane}, {state.TrafficStatus}, position {state.Position.X:0.0} {state.Position.Y:0.0}");
+            Console.WriteLine($"connected {state.Connected}, lane {state.Lane.HasLane}, {state.TrafficStatus}, position {state.Position.X:0.0} {state.Position.Y:0.0}, {state.Trailers.Length} trailer(s)");
+            foreach (var t in state.Trailers) Console.WriteLine($"  trailer {t.Shape}");
             using var bmp = new Bitmap(1280, 720, PixelFormat.Format24bppRgb);
             using (var g = Graphics.FromImage(bmp))
             using (var view = new DriveView(lanes) { Instant = true }) view.Draw(g, bmp.Width, bmp.Height, state);

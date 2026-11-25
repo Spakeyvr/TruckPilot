@@ -14,7 +14,26 @@ namespace TruckPilot.App;
 /// </summary>
 internal sealed class DriveView(LaneMap map) : IDisposable
 {
-    private const float CameraBack = 23f, CameraHeight = 15f, CameraPitchDegrees = 25f;
+    // Where the picture is taken from: meters behind and above the truck, looking down this many degrees, and how
+    // large (focal length per window height) and where (share of the height) the truck is. With a trailer the camera
+    // goes further back and higher, so the whole rig is in the picture and the cab shows over the trailer.
+    private readonly record struct CameraSetup(float Back, float Up, float PitchDegrees, float Focal, float Center);
+    private static readonly CameraSetup Solo = new(23f, 15f, 25f, 1.42f, 0.52f), Towing = TowingCamera();
+
+    /// <summary>The camera with a trailer; TRUCKPILOT_TOWCAM="back,up,pitch,focal,center" tries another (for tuning).</summary>
+    private static CameraSetup TowingCamera()
+    {
+        var v = (Environment.GetEnvironmentVariable("TRUCKPILOT_TOWCAM") ?? "").Split(',');
+        if (v.Length == 5 && v.All(x => float.TryParse(x, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out _)))
+        {
+            float F(int i) => float.Parse(v[i], System.Globalization.CultureInfo.InvariantCulture);
+            return new CameraSetup(F(0), F(1), F(2), F(3), F(4));
+        }
+        return new CameraSetup(28f, 17f, 22f, 1.2f, 0.34f);
+    }
+    private static readonly Color TrailerPaint = Color.FromArgb(222, 226, 233);
+    // The trailer is a little see-through, so the cab in front of it (and the lane lines under it) still show.
+    private static readonly float TrailerOpacity = float.TryParse(Environment.GetEnvironmentVariable("TRUCKPILOT_TRAILER_ALPHA"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var a) ? a : 0.6f;
     private const float Near = 1.5f, Far = 200f;
     private static readonly Color Back = Color.FromArgb(27, 28, 30), Line = Color.FromArgb(106, 109, 116);
     private static readonly Color Blue = Color.FromArgb(34, 126, 255), Navy = Color.FromArgb(34, 60, 122), Outline = Color.FromArgb(184, 202, 236);
@@ -43,7 +62,7 @@ internal sealed class DriveView(LaneMap map) : IDisposable
 
     // lane change display, eased in and out
     private float _changeShown;
-    private readonly List<(ShownVehicle Vehicle, float Distance)> _vehicleOrder = new();
+    private readonly List<(int What, float Distance)> _vehicleOrder = new();        // -1 = the truck, -2 - i = trailer i, else a vehicle
 
     /// <summary>Show everything at full strength at once instead of easing it in (for single pictures).</summary>
     public bool Instant;
@@ -51,6 +70,7 @@ internal sealed class DriveView(LaneMap map) : IDisposable
     // per-frame camera
     private Vector2 _pos, _fwd, _right;
     private float _height, _focal, _cx, _cy, _sin, _cos;
+    private CameraSetup _camera = Solo, _spriteCamera;
 
     private Vector3 ToTruck(Vector2 world, float height)
     {
@@ -61,7 +81,7 @@ internal sealed class DriveView(LaneMap map) : IDisposable
     /// <summary>Truck coordinates to camera coordinates (x right, y up, z depth).</summary>
     private Vector3 ToCamera(Vector3 p)
     {
-        float y = p.Y + CameraBack, z = p.Z - CameraHeight;
+        float y = p.Y + _camera.Back, z = p.Z - _camera.Up;
         return new Vector3(p.X, y * _sin + z * _cos, y * _cos - z * _sin);
     }
 
@@ -95,10 +115,11 @@ internal sealed class DriveView(LaneMap map) : IDisposable
         // using the truck's own height would make it seem to float or sink a little on slopes.
         float ground = s.Lane.HasLane && s.RouteHeights.Length == s.RoutePoints.Length && s.RoutePoints.Length > 0 ? s.RouteHeights[NearestRouteIndex(s)] : s.Height;
         _height = MathF.Abs(ground - _height) > 4f ? ground : _height + (ground - _height) * 0.08f;
-        float pitch = CameraPitchDegrees * MathF.PI / 180f;
+        _camera = s.Connected && s.Trailers.Length > 0 ? Towing : Solo;
+        float pitch = _camera.PitchDegrees * MathF.PI / 180f;
         _sin = MathF.Sin(pitch); _cos = MathF.Cos(pitch);
-        _focal = height * 1.42f;                     // set by the height, so the truck sits at the same place in any window shape
-        _cx = width / 2f; _cy = height * 0.52f;
+        _focal = height * _camera.Focal;             // set by the height, so the truck sits at the same place in any window shape
+        _cx = width / 2f; _cy = height * _camera.Center;
         g.Clear(Back);
 
         if (s.Connected)
@@ -111,21 +132,27 @@ internal sealed class DriveView(LaneMap map) : IDisposable
             if (s.Engaged) DrawPath(g, s);
             if (_changeShown > 0.02f) DrawGhost(g, s);
         }
-        // The truck and the vehicles around it, farthest from the viewer first so nearer ones cover them.
-        var camera = new Vector3(0, -CameraBack, CameraHeight);
-        bool truckDrawn = false;
-        if (s.Connected && s.Vehicles.Length > 0)
+        // The truck, its trailers and the vehicles around it, farthest from the viewer first so nearer ones cover them.
+        var camera = new Vector3(0, -_camera.Back, _camera.Up);
+        _vehicleOrder.Clear();
+        _vehicleOrder.Add((-1, camera.LengthSquared()));
+        if (s.Connected)
         {
-            _vehicleOrder.Clear();
-            foreach (var v in s.Vehicles) _vehicleOrder.Add((v, Vector3.DistanceSquared(ToTruck(v.Position, v.Height), camera)));
-            _vehicleOrder.Sort(static (a, b) => b.Distance.CompareTo(a.Distance));
-            foreach (var (v, distance) in _vehicleOrder)
+            for (int i = 0; i < s.Trailers.Length; i++)
             {
-                if (!truckDrawn && distance < camera.LengthSquared()) { DrawTruck(g, s); truckDrawn = true; }
-                DrawVehicle(g, v, camera);
+                var t = s.Trailers[i];
+                var middle = t.Position + t.Forward * ((t.Shape.Front + t.Shape.Rear) / 2);
+                _vehicleOrder.Add((-2 - i, Vector3.DistanceSquared(ToTruck(middle, _height + t.Height - s.Height), camera)));
             }
+            for (int i = 0; i < s.Vehicles.Length; i++) _vehicleOrder.Add((i, Vector3.DistanceSquared(ToTruck(s.Vehicles[i].Position, s.Vehicles[i].Height), camera)));
         }
-        if (!truckDrawn) DrawTruck(g, s);
+        _vehicleOrder.Sort(static (a, b) => b.Distance.CompareTo(a.Distance));
+        foreach (var (what, _) in _vehicleOrder)
+        {
+            if (what == -1) DrawTruck(g, s);
+            else if (what <= -2) DrawTrailer(g, s, -2 - what, camera);
+            else DrawVehicle(g, s.Vehicles[what], camera);
+        }
         if (s.Connected && s.Engaged && s.Signal != 0 && (s.Lane.LaneChange != 0 || s.SignalWaiting)) DrawSignal(g, s);
         DrawHud(g, width, height, s);
     }
@@ -503,14 +530,63 @@ internal sealed class DriveView(LaneMap map) : IDisposable
             p => { var q = ToCamera(p); return q.Z < Near ? null : Project(q); }, v.Blocking, strength, Back, _focal / c.Z > 9f);
     }
 
+    /// <summary>
+    /// One of the truck's own trailers, in a lighter paint than traffic: its shadow, its model at its real size, and on
+    /// the last one of the chain the blinkers (the truck's own rear lamps are hidden behind it).
+    /// </summary>
+    private void DrawTrailer(Graphics g, DriveState s, int index, Vector3 camera)
+    {
+        var t = s.Trailers[index];
+        var shape = t.Shape;
+        var origin = ToTruck(t.Position, _height + t.Height - s.Height);
+        var forward = new Vector2(Vector2.Dot(t.Forward, _right), Vector2.Dot(t.Forward, _fwd));
+        if (forward.LengthSquared() < 0.5f) return;
+        forward = Vector2.Normalize(forward);
+        var right = new Vector2(forward.Y, -forward.X);
+        Vector3 At(float x, float y, float z) => new(origin.X + right.X * x + forward.X * y, origin.Y + right.Y * x + forward.Y * y, origin.Z + z);
+
+        var shadow = new PointF[4];
+        ReadOnlySpan<(float X, float Y)> corners = [(-shape.HalfWidth - 0.25f, shape.Rear - 0.3f), (shape.HalfWidth + 0.25f, shape.Rear - 0.3f), (shape.HalfWidth + 0.25f, shape.Front + 0.2f), (-shape.HalfWidth - 0.25f, shape.Front + 0.2f)];
+        bool shadowOk = true;
+        for (int i = 0; i < 4 && shadowOk; i++)
+        {
+            var q = ToCamera(At(corners[i].X, corners[i].Y, 0.015f));
+            if (q.Z < Near) shadowOk = false; else shadow[i] = Project(q);
+        }
+        if (shadowOk) { using var dark = new SolidBrush(Color.FromArgb(120, 0, 0, 0)); g.FillPolygon(dark, shadow); }
+
+        VehiclePainter.Draw(g, VehicleModel.ForTrailer(shape), origin, forward, Vector3.One, camera,
+            p => { var q = ToCamera(p); return q.Z < Near ? null : Project(q); }, false, 1f, Back, true, TrailerPaint, TrailerOpacity);
+
+        if (index != s.Trailers.Length - 1 || Environment.TickCount64 / 400 % 2 != 0) return;
+        float lamp = shape.Body switch
+        {
+            TrailerBody.Box => MathF.Max(shape.Deck, 2 * shape.WheelRadius + 0.08f) + 0.17f,
+            TrailerBody.Flat or TrailerBody.LowBed => shape.Deck - 0.12f,
+            _ => MathF.Max(shape.Deck, 2 * shape.WheelRadius + 0.08f) - 0.22f,
+        };
+        foreach (int side in (ReadOnlySpan<int>)[-1, 1])
+        {
+            if (!(side < 0 ? s.LeftBlinker : s.RightBlinker)) continue;
+            var c = ToCamera(At(side * (shape.HalfWidth - 0.4f), shape.Rear - 0.03f, lamp));
+            if (c.Z < Near) continue;
+            var mid = Project(c);
+            float glow = _focal * 0.32f / c.Z, core = glow * 0.45f;
+            using var halo = new SolidBrush(Color.FromArgb(80, Amber));
+            g.FillEllipse(halo, mid.X - glow, mid.Y - glow, 2 * glow, 2 * glow);
+            using var brush = new SolidBrush(Amber);
+            g.FillEllipse(brush, mid.X - core, mid.Y - core * 0.6f, 2 * core, 1.2f * core);
+        }
+    }
+
     /// <summary>The truck: a soft shadow on the ground, the picture of its 3D model, and its rear lamps.</summary>
     private void DrawTruck(Graphics g, DriveState s)
     {
-        if (_sprite == null || _spriteFocal != _focal || !ReferenceEquals(_spriteMesh, _mesh))
+        if (_sprite == null || _spriteFocal != _focal || !ReferenceEquals(_spriteMesh, _mesh) || _spriteCamera != _camera)
         {
             _sprite?.Dispose();
-            (_sprite, _spriteOffset) = TruckSprite.Render(_mesh, ToCamera, _focal, new Vector3(0, -CameraBack, CameraHeight));
-            _spriteFocal = _focal; _spriteMesh = _mesh;
+            (_sprite, _spriteOffset) = TruckSprite.Render(_mesh, ToCamera, _focal, new Vector3(0, -_camera.Back, _camera.Up));
+            _spriteFocal = _focal; _spriteMesh = _mesh; _spriteCamera = _camera;
         }
 
         var shape = Footprint(0.5f);

@@ -93,8 +93,22 @@ junction bend, at most 3.6 m/s2 sideways),
 reaching and then holding the set speed exactly without touching the brake, following a car that brakes to a stop and drives off again (smallest gap 5.4 m),
 and stopping behind a standing car first seen 160 m ahead.
 
-Pictures without the game: `TruckPilot.exe --snapshot out.png <x> <y> <z> <heading> [0|1|L|R] [T]` (T = made-up
-traffic); `--snapshot-live out.png` draws what the running game shows right now, without sending anything to it.
+Pictures without the game: `TruckPilot.exe --snapshot out.png <x> <y> <z> <heading> [0|1|L|R] [T] [W<degrees>[:<body>]]`
+(T = made-up traffic, W = with a trailer bent that far, e.g. `W15:flatbed`); `--snapshot-live out.png` draws what the
+running game shows right now, without sending anything to it.
+
+### The trailer in the driving view
+
+The truck's own trailers are drawn behind it at the place and angle the game reports, a little see-through (so the
+cab in front of the trailer and the lane lines under it still show), with the blinkers on the back of the last one.
+With a trailer the camera moves back and up so the whole rig fits. The plugin reports, in its own shared-memory block
+`TruckPilot.Trailers.v1` (up to 4 trailers), where each trailer is, where it is hitched and where its wheels are, and its
+body type; from that TruckPilot works out its length and shape (box, flatbed, low bed, tank, dolly). With an older
+plugin only the first trailer's position is known, and it is drawn as a standard 13.6 m box trailer (the kingpin is
+5.51 m ahead of the game's trailer reference point and 1.56 m behind the truck's: measured in the game while turning,
+within 3 mm). The lane-change check keeps room behind the end of the last trailer (at least 15.5 m behind the truck's
+reference point, more with doubles). The plugin's test (`fake_game.exe`) checks the trailer block too; never run it
+while the game is running, as it writes to the same shared memory.
 
 Keys: `F5` on/off, `F6` / `F7` set speed, `F8` all off, `F9` wheel motor, `F10` navigation.
 
@@ -135,8 +149,8 @@ simulated speed). `nav-check` compares route lengths with the game's own navigat
 game). `nav-depots` lists depots that cannot be found, `nav-lane` prints the way ahead lane by lane. The drive log has
 `game_nav_m` (the game's navigation distance) next to `route_nav_m` (ours) for checking against the game's routing.
 
-Not yet: traffic lights and stop signs (the route turns at town junctions, but does not stop for lights), routes to a
-destination set on the game's map without a job, ferries.
+It does not stop for traffic lights or stop signs (left out on purpose: in towns the driver watches the junctions).
+Not yet: routes to a destination set on the game's map without a job, ferries.
 
 ## Sounds
 
@@ -202,8 +216,7 @@ The live window records every drive (10 Hz while moving) to `%LOCALAPPDATA%\Truc
 position, matched lane, offset from the lane center. `drive-stats` summarizes a recording, so lane positions can be
 checked from real driving instead of by eye.
 
-Not done yet: map DLC archives, lane connectivity (which lane continues into which), traffic lights and speed limits
-per road, checking turning paths inside junctions against a drive recording.
+Not done yet: map DLC archives, speed limits per road, checking turning paths inside junctions against a drive recording.
 
 ## Key Phase 0 finding
 

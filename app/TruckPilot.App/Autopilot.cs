@@ -45,6 +45,8 @@ internal sealed class DriveState
 
     /// <summary>Other vehicles near the truck.</summary>
     public ShownVehicle[] Vehicles = [];
+    /// <summary>The truck's own trailers, the one hitched to the truck first.</summary>
+    public ShownTrailer[] Trailers = [];
     public string TrafficStatus = "";
 
     /// <summary>Navigation: a line about the route, the next maneuver ("Exit right in 1.2 km"), and whether TruckPilot follows the route.</summary>
@@ -128,6 +130,9 @@ internal sealed class Autopilot : IDisposable
     private double _throttleOverrideUntil;
     // other traffic
     private readonly TrafficFeed _traffic = new();
+    private readonly TrailerFeed _trailers = new();
+    private float _rigRear;                      // end of the last trailer, meters behind the truck's reference point
+    private double _rigReadAt;
     private TrafficFeed.Snapshot _feed;
     private TrafficPicture _picture = TrafficPicture.Empty;
     private uint _blockerId;                     // the vehicle a wanted lane change is waiting for
@@ -194,7 +199,7 @@ internal sealed class Autopilot : IDisposable
                 Signal = _signal, SignalWaiting = _signalWaiting,
                 SetSpeed = _cruise.SetSpeed, TargetSpeed = _speedOut.Target, Limiter = _speedOut.Limiter, ThrottleOverride = _throttleOverride,
                 WheelStatus = _wheel?.Status ?? "",
-                Vehicles = _feed.Shown, TrafficStatus = _feed.Status,
+                Vehicles = _feed.Shown, TrafficStatus = _feed.Status, Trailers = _valid ? _trailers.Read() : [],
                 NavStatus = NavLine(), Maneuver = ManeuverLine(), NoaOn = _keeper.Engaged && _planUsed != null,
             };
             if (_blockerId != 0)
@@ -420,7 +425,12 @@ internal sealed class Autopilot : IDisposable
         // read within the last half second; without one the truck drives as if alone and the driver has to look.
         _feed = _traffic.Latest;
         bool trafficKnown = _feed.Ok && Environment.TickCount64 - _feed.AtMs < 500;
-        _picture = trafficKnown && _out.HasLane && _keeper.Route is LaneRoute lanes ? TrafficLogic.Assess(lanes, _out.S, _out.Offset, t.Speed, _feed.Users) : TrafficPicture.Empty;
+        if (_clock.Elapsed.TotalSeconds - _rigReadAt > 0.5)
+        {
+            _rigReadAt = _clock.Elapsed.TotalSeconds;
+            _rigRear = TrailerFeed.RearBehind(_trailers.Read(), position, forward);
+        }
+        _picture = trafficKnown && _out.HasLane && _keeper.Route is LaneRoute lanes ? TrafficLogic.Assess(lanes, _out.S, _out.Offset, t.Speed, _feed.Users, rearOverhang: _rigRear + 1.5f) : TrafficPicture.Empty;
         _blockerId = 0;
 
         // Blinker = lane change, one lane per blinker use, as on the real thing. If it cannot start yet (junction,
@@ -576,6 +586,7 @@ internal sealed class Autopilot : IDisposable
         _nav.Dispose();
         _wheel?.Dispose();
         _traffic.Dispose();
+        _trailers.Dispose();
         _link.Dispose();
         _log.Dispose();
     }

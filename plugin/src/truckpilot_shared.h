@@ -8,11 +8,16 @@
 #define TP_CONTROL_MAPPING_NAME   "Local\\TruckPilot.Control.v1"
 // Added later as its own block, so an app and a plugin of different ages still work together for everything else.
 #define TP_JOB_MAPPING_NAME       "Local\\TruckPilot.Job.v1"
+#define TP_TRAILERS_MAPPING_NAME  "Local\\TruckPilot.Trailers.v1"
 
 #define TP_TELEMETRY_MAGIC 0x4C545054u  // 'TPTL'
 #define TP_CONTROL_MAGIC   0x54435054u  // 'TPCT'
 #define TP_JOB_MAGIC       0x424A5054u  // 'TPJB'
 #define TP_JOB_LAYOUT_VERSION 1u
+#define TP_TRAILERS_MAGIC  0x52545054u  // 'TPTR'
+#define TP_TRAILERS_LAYOUT_VERSION 1u
+#define TP_MAX_TRAILERS 4
+#define TP_MAX_TRAILER_WHEELS 16
 #define TP_LAYOUT_VERSION  1u
 
 // If the app's heartbeat stops changing for this long, the plugin zeroes all outputs.
@@ -128,8 +133,37 @@ struct tp_job_t
 	double trailer_x, trailer_y, trailer_z;
 	float trailer_heading, trailer_pitch, trailer_roll;
 };
+// One trailer of the chain (index 0 is hitched to the truck). Positions in the trailer's own space as the SDK gives
+// them: x right, y up, z backward (meters, from the trailer's reference point).
+struct tp_trailer_t
+{
+	uint8_t connected;
+	uint8_t has_config;              // the game sent this trailer's configuration (it exists)
+	uint8_t _pad[2];
+	double x, y, z;                  // world placement of the trailer's reference point
+	float heading, pitch, roll;
+	float hook[3];                   // where it is hitched (kingpin or drawbar eye)
+	uint32_t wheel_count;
+	float wheels[TP_MAX_TRAILER_WHEELS][3];
+	char body_type[32];              // e.g. "dryvan", "flatbed" (the SDK reports it for the first trailer only)
+	char id[64];                     // trailer definition, e.g. "scs.box.curtain..."
+};
+
+// Written by the plugin: the trailers (their configuration and where they are). Same seqlock as the other blocks.
+struct tp_trailers_t
+{
+	uint32_t magic;
+	uint32_t layout_version;
+	volatile uint32_t sequence;
+	uint32_t config_serial;          // changes whenever a truck or trailer configuration arrives
+	float truck_hook[3];             // the truck's fifth wheel, truck space (x right, y up, z backward)
+	char chain_type[32];             // e.g. "single", "double", "b_double"
+	tp_trailer_t trailers[TP_MAX_TRAILERS];
+};
 #pragma pack(pop)
 
 static_assert(sizeof(tp_telemetry_t) == 216, "tp_telemetry_t layout changed: update C# mirror");
 static_assert(sizeof(tp_control_t) == 36, "tp_control_t layout changed: update C# mirror");
 static_assert(sizeof(tp_job_t) == 316, "tp_job_t layout changed: update C# mirror");
+static_assert(sizeof(tp_trailer_t) == 344, "tp_trailer_t layout changed: update C# mirror");
+static_assert(sizeof(tp_trailers_t) == 1436, "tp_trailers_t layout changed: update C# mirror");

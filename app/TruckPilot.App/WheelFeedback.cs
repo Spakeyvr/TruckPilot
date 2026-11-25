@@ -80,6 +80,11 @@ internal sealed class WheelFeedback : IDisposable
     /// <summary>Stops using the motor until TruckPilot is restarted, with the reason shown as status.</summary>
     public void Fault(string why) => _fault = why;
     public string DeviceName { get; private set; } = "";
+    private volatile bool[] _buttons = [];
+    /// <summary>Whether a button on the wheel is held right now (false while the wheel is not being read).</summary>
+    public bool Button(int index) { var b = _buttons; return index >= 0 && index < b.Length && b[index]; }
+    /// <summary>The first button held right now, or -1.</summary>
+    public int AnyButton() { var b = _buttons; return Array.IndexOf(b, true); }
 
     public WheelFeedback(IntPtr window)
     {
@@ -183,6 +188,7 @@ internal sealed class WheelFeedback : IDisposable
                 }
                 reader.Poll();
                 reader.GetCurrentJoystickState(ref state);
+                _buttons = (bool[])state.Buttons.Clone();
                 float x = (state.X - 32767.5f) / 32767.5f;
                 if (!float.IsNaN(lastX)) velocity += ((x - lastX) / dt - velocity) * (1 - MathF.Exp(-dt / 0.02f));
                 lastX = x;
@@ -200,7 +206,7 @@ internal sealed class WheelFeedback : IDisposable
                 {
                     if (motor != null) ReleaseMotor();
                     string back = _hadMotor ? " (if the wheel feels stiff now: move the game's force feedback strength slider once, or restart the game)" : "";
-                    Status = _fault is string fault ? $"{DeviceName}: motor off, {fault}{back}" : !_enabled ? $"{DeviceName}: motor off (F9){back}" : calibrated ? $"{DeviceName}: ready{back}" : $"{DeviceName}: learning the wheel (steer a little while driving yourself)";
+                    Status = _fault is string fault ? $"{DeviceName}: motor off, {fault}{back}" : !_enabled ? $"{DeviceName}: motor off{back}" : calibrated ? $"{DeviceName}: ready{back}" : $"{DeviceName}: learning the wheel (steer a little while driving yourself)";
                     continue;
                 }
 

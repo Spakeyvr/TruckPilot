@@ -8,15 +8,50 @@ app/TruckPilot.Ipc       shared-memory layout + readers/writers used by every C#
 app/TruckPilot.Map       own reader for the game's map: .scs archives, sector files, road looks, junction lane paths, lane map
 app/TruckPilot.Core      driving logic: route along connected lanes, steering, speed control, traffic logic, offline simulation
 app/TruckPilot.Traffic   reads the other vehicles from the running game's memory (read-only)
-app/TruckPilot.App       TruckPilot itself: 3D driving view + the control loop + the steering wheel's motor
+app/TruckPilot.App       TruckPilot itself: the app window (sidebar, settings, setup), 3D driving view, control loop,
+                         the steering wheel's motor, and the installer
 app/TruckPilot.Spike     Phase 0 console test tool (telemetry, step test, heading hold)
 tools/TruckPilot.MapTool map tool: live map window, drive recorder, archive/sector/lane checks, PNG rendering
 tools/TruckPilot.MemScan traffic reader test tool: `live`, `list`, `track`, `lanecheck`, `selftest`
 tools/install-plugin.ps1 copies the built DLL into the game (quit ETS2 first)
+tools/build-installer.ps1 builds dist\TruckPilot-Setup.exe
 tools/drive.ps1          builds TruckPilot and starts it from a private copy
 tools/live-map.ps1       builds the map tool and starts the live map from a private copy
 third_party/             SCS SDK 1.17 (MIT-style license, see third_party/scs_sdk_1_17/sdk_license.txt)
 ```
+
+## The app, setup and installer
+
+TruckPilot is one window with a sidebar:
+
+- **Drive**: the driving view (below). `F11`, a double-click or the button at the bottom right shows it full screen inside
+  the window; `Esc` or `F11` goes back.
+- **Controls**: a keyboard key and a wheel button for each action (on/off, set speed down/up, all off, navigation, wheel
+  motor). Click a box and press the key or wheel button; `Esc` cancels, `Backspace` clears. Reset to defaults.
+- **Driving**: navigation on at start, automatic lane changes for the route, speed offset over the limit (-20 to +20
+  km/h), following distance.
+- **Sound**: sound pack, volume, play a test sound, open the packs folder.
+- **General**: light / dark / system theme, the game folder, the game plugin (installed, outdated or missing, with an
+  install button), the steering wheel and its motor, version, and running the setup again.
+
+Settings are kept in `%LOCALAPPDATA%\TruckPilot\settings.json` (it replaces `sounds.txt`, whose pack and volume are
+taken over once). The bottom of the sidebar shows whether the game is connected.
+
+On the first start a short setup runs: find the game (Steam libraries are searched; a folder can be picked), put the
+plugin into the game (TruckPilot carries it; Windows asks for administrator rights only if the game folder needs them;
+the game must be closed), choose the on/off and all-off keys (and see the wheel), choose light or dark.
+
+Installer: `powershell -ExecutionPolicy Bypass -File tools\build-installer.ps1` builds the plugin and makes
+`dist\TruckPilot-Setup.exe` (one self-contained file, about 50 MB, no .NET needed). It is TruckPilot.exe under another
+name: started as `...Setup.exe` it shows a small install window and copies itself to
+`%LOCALAPPDATA%\Programs\TruckPilot` (no administrator rights) with a Start menu entry, an optional desktop shortcut and
+an entry in Windows' installed apps. `TruckPilot-Setup.exe --quiet [--desktop]` installs without a window.
+Uninstalling (from installed apps, or `TruckPilot.exe --uninstall [--quiet] [--remove-settings]`) removes the plugin
+from the game, the shortcuts and the program folder; settings and logs stay unless asked. No Steam Workshop item.
+
+Pictures of every page and setup step without clicking through: `TruckPilot.exe --ui-snapshot <folder> [dark|light]`
+(uses a scratch settings folder). `TRUCKPILOT_SANDBOX=1` plus `TRUCKPILOT_INSTALL_DIR` let the installer be tested
+without touching the Start menu or installed apps.
 
 ## Driving: steering, speed, traffic
 
@@ -110,7 +145,8 @@ within 3 mm). The lane-change check keeps room behind the end of the last traile
 reference point, more with doubles). The plugin's test (`fake_game.exe`) checks the trailer block too; never run it
 while the game is running, as it writes to the same shared memory.
 
-Keys: `F5` on/off, `F6` / `F7` set speed, `F8` all off, `F9` wheel motor, `F10` navigation.
+Keys (defaults, changeable on the Controls page, also as wheel buttons): `F5` on/off, `F6` / `F7` set speed, `F8` all
+off, `F9` wheel motor, `F10` navigation.
 
 Every drive with TruckPilot is logged at 20 Hz to `%LOCALAPPDATA%\TruckPilot\logs\autopilot_*.csv`.
 
@@ -157,8 +193,8 @@ Not yet: routes to a destination set on the game's map without a job, ferries.
 Built-in sounds are our own synthesized chimes (`Sounds.cs`, played with NAudio, MIT): engage, Navigate on Autopilot
 engaged, disengage, take-over alarm, lane change, route ending, arrived, set speed. Sound packs replace any of them:
 folders in `Documents\TruckPilot\SoundPacks\<name>\` with a `pack.json` mapping events to .wav / .mp3 / .ogg files
-(volume and delay per event); missing or broken files fall back to the built-in sound. The chosen pack and the volume
-are in `%LOCALAPPDATA%\TruckPilot\sounds.txt`. `default-export` in that folder holds the built-in sounds as a template,
+(volume and delay per event); missing or broken files fall back to the built-in sound. The pack and the volume are chosen
+on the Sound page. `default-export` in `%LOCALAPPDATA%\TruckPilot` holds the built-in sounds as a template,
 and `README.txt` there explains the format. `TruckPilot.exe --sounds [pack]` plays every sound of a pack once.
 No Tesla audio is included or linked anywhere.
 
@@ -238,8 +274,8 @@ cmake --build plugin/build --config Release
 dotnet build app/TruckPilot.Spike -c Release
 ```
 
-Install: copy `plugin/build/Release/truckpilot.dll` to
-`<Steam>\steamapps\common\Euro Truck Simulator 2\bin\win_x64\plugins\`.
+Install: the app's setup (or the General page) puts the plugin in; by hand, copy
+`plugin/build/Release/truckpilot.dll` to `<Steam>\steamapps\common\Euro Truck Simulator 2\bin\win_x64\plugins\`.
 The game then shows an "advanced SDK features" notice at startup. That's expected; click OK.
 
 ## Phase 0 in-game test

@@ -19,7 +19,17 @@ internal static class Program
         // --sounds [pack | export]: lists the sound packs and plays every event once (export: writes the template again)
         if (args.Length >= 1 && args[0] == "--sounds") return Sounds.RunTest(args);
 
-        string gameDir = Environment.GetEnvironmentVariable("ETS2_DIR") ?? DefaultGameDir;
+        // --install-plugin <game folder>: the elevated step of installing the plugin (see Installer)
+        if (args.Length >= 2 && args[0] == "--install-plugin") return Installer.InstallPluginCommand(args[1]);
+        // --uninstall: from Windows' installed apps
+        if (args.Length >= 1 && args[0] == "--uninstall")
+            return args.Contains("--quiet") ? Installer.Uninstall(args.Contains("--remove-settings")) : Uninstall();
+        // --ui-snapshot <folder> [dark|light]: pictures of every page and setup step (with settings in a scratch folder)
+        if (args.Length >= 2 && args[0] == "--ui-snapshot") return UiSnapshot.Run(args[1], args.Length > 2 ? args[2] : "dark");
+        bool tool = args.Length >= 1 && args[0] is "--snapshot" or "--scan" or "--junction-debug" or "--snapshot-live";
+        if (!tool) return RunApp(args);
+
+        string gameDir = GameFolder.Find() ?? DefaultGameDir;
         var gameMap = new GameMap();
         gameMap.LoadArchive(Path.Combine(gameDir, "base_map.scs"));
         LaneMap lanes;
@@ -89,7 +99,7 @@ internal static class Program
             }
             using var bmp = new Bitmap(1280, 720, PixelFormat.Format24bppRgb);
             using (var g = Graphics.FromImage(bmp))
-            using (var view = new DriveView(lanes) { Instant = true }) view.Draw(g, bmp.Width, bmp.Height, state);
+            using (var view = new DriveView(lanes) { Instant = true, Colors = args.Contains("light") ? DriveView.Light : DriveView.Dark }) view.Draw(g, bmp.Width, bmp.Height, state);
             bmp.Save(args[1], ImageFormat.Png);
             return 0;
         }
@@ -168,6 +178,25 @@ internal static class Program
             return 0;
         }
 
+        Console.WriteLine("Unknown or incomplete arguments.");
+        return 2;
+    }
+
+    /// <summary>The TruckPilot window (or, started as TruckPilot-Setup.exe, the installer).</summary>
+    private static int RunApp(string[] args)
+    {
+        // TruckPilot-Setup.exe --quiet [--desktop]: installs without asking (the exit code says whether it worked)
+        if (Installer.IsSetupExe && args.Contains("--quiet"))
+        {
+            string? error = Installer.InstallApp(args.Contains("--desktop"));
+            if (error != null) Console.Error.WriteLine(error);
+            return error == null ? 0 : 1;
+        }
+        Application.SetHighDpiMode(HighDpiMode.SystemAware);
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        if (Installer.IsSetupExe) { Application.Run(new InstallerForm()); return 0; }
+
         // One TruckPilot at a time: two would both write steering to the game. A newer start asks the running
         // one to close itself and takes over.
         using var quitOthers = new EventWaitHandle(false, EventResetMode.ManualReset, @"Local\TruckPilot.App.Quit");
@@ -182,8 +211,7 @@ internal static class Program
         }
         quitOthers.Reset();
 
-        Application.EnableVisualStyles();
-        using (var form = new DriveForm(lanes))
+        using (var form = new MainForm())
         {
             var watcher = new Thread(() => { quitOthers.WaitOne(); try { form.BeginInvoke(form.Close); } catch (InvalidOperationException) { } }) { IsBackground = true };
             form.Shown += (_, _) => watcher.Start();
@@ -192,39 +220,28 @@ internal static class Program
         single.ReleaseMutex();
         return 0;
     }
-}
 
-internal sealed class DriveForm : Form
-{
-    private readonly DriveView _view;
-    private readonly Autopilot _autopilot;
-    private readonly System.Windows.Forms.Timer _timer = new() { Interval = 16 };
-
-    public DriveForm(LaneMap lanes)
+    private static int Uninstall()
     {
-        _view = new DriveView(lanes);
-        _autopilot = new Autopilot(lanes);
-        Text = "TruckPilot";
-        ClientSize = new Size(1100, 680);
-        MinimumSize = new Size(640, 420);
-        BackColor = Color.FromArgb(24, 26, 30);
-        DoubleBuffered = true;
-        StartPosition = FormStartPosition.CenterScreen;
-        _timer.Tick += (_, _) =>
+        Application.SetHighDpiMode(HighDpiMode.SystemAware);
+        Application.EnableVisualStyles();
+        var keep = new TaskDialogVerificationCheckBox("Also delete my settings and drive logs");
+        var ask = new TaskDialogPage
         {
-            Sounds.Play(_autopilot.TakeChime());
-            Invalidate();
+            Caption = "TruckPilot", Heading = "Remove TruckPilot?",
+            Text = "TruckPilot and its plugin in Euro Truck Simulator 2 are removed from this computer.",
+            Buttons = { TaskDialogButton.Yes, TaskDialogButton.No }, Verification = keep,
         };
-        _timer.Start();
-        Resize += (_, _) => Invalidate();
-        Shown += (_, _) => _autopilot.AttachWindow(Handle);
-    }
-
-    protected override void OnPaint(PaintEventArgs e) => _view.Draw(e.Graphics, ClientSize.Width, ClientSize.Height, _autopilot.Snapshot());
-
-    protected override void Dispose(bool disposing)
-    {
-        if (disposing) { _timer.Dispose(); _autopilot.Dispose(); }
-        base.Dispose(disposing);
+        if (TaskDialog.ShowDialog(ask) != TaskDialogButton.Yes) return 1;
+        while (Installer.GameRunning())
+        {
+            var wait = new TaskDialogPage
+            {
+                Caption = "TruckPilot", Heading = "Close Euro Truck Simulator 2 first",
+                Text = "The game keeps the plugin locked while it runs.", Buttons = { TaskDialogButton.Retry, TaskDialogButton.Cancel },
+            };
+            if (TaskDialog.ShowDialog(wait) != TaskDialogButton.Retry) return 1;
+        }
+        return Installer.Uninstall(keep.Checked);
     }
 }

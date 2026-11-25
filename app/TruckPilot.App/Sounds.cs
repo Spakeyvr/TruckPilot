@@ -49,7 +49,6 @@ internal static class Sounds
     ];
 
     private static string AppData => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TruckPilot");
-    public static string SettingsPath => Path.Combine(AppData, "sounds.txt");
     private static string LogPath => Path.Combine(AppData, "logs", "sounds.log");
     /// <summary>Documents\TruckPilot\SoundPacks (or the folder in TRUCKPILOT_SOUNDPACKS, for testing).</summary>
     public static string PacksFolder => Environment.GetEnvironmentVariable("TRUCKPILOT_SOUNDPACKS") is { Length: > 0 } dir
@@ -165,36 +164,35 @@ internal static class Sounds
         }
     }
 
+    /// <summary>The pack and volume from the app's settings (Sound page).</summary>
     private static void ReadSettings()
+    {
+        var settings = Settings.Current;
+        _pack = string.IsNullOrWhiteSpace(settings.SoundPack) ? "default" : settings.SoundPack;
+        _master = Math.Clamp(settings.Volume, 0, 1);
+    }
+
+    /// <summary>Takes a changed pack or volume from the settings; the sounds are loaded again on the next play.</summary>
+    public static void Reload()
+    {
+        lock (LoadGate)
+        {
+            ReadSettings();
+            if (_clips != null) _clips = null;
+        }
+    }
+
+    /// <summary>The sound packs there are (folder names with a pack.json), besides the built-in sounds.</summary>
+    public static string[] Packs()
     {
         try
         {
-            if (!File.Exists(SettingsPath))
-            {
-                Directory.CreateDirectory(AppData);
-                File.WriteAllText(SettingsPath,
-                    "# TruckPilot sounds. Restart TruckPilot after changing this file.\r\n" +
-                    "# pack   = the name of a folder in Documents\\TruckPilot\\SoundPacks, or default for the built-in sounds\r\n" +
-                    "#          (see the README.txt in that folder for how to make a pack)\r\n" +
-                    "# volume = master volume, from 0 (silent) to 1 (full)\r\n" +
-                    "pack=default\r\nvolume=0.8\r\n");
-            }
-            foreach (var raw in File.ReadAllLines(SettingsPath))
-            {
-                string line = raw.Trim();
-                if (line.Length == 0 || line[0] == '#') continue;
-                int eq = line.IndexOf('=');
-                if (eq < 0) continue;
-                string key = line[..eq].Trim().ToLowerInvariant(), value = line[(eq + 1)..].Trim().Trim('"');
-                if (key == "pack") _pack = value.Length == 0 ? "default" : value;
-                else if (key == "volume")
-                {
-                    if (float.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out float v)) _master = Math.Clamp(v, 0, 1);
-                    else Log($"sounds.txt: volume '{value}' is not a number, using {_master.ToString(CultureInfo.InvariantCulture)}");
-                }
-            }
+            if (!Directory.Exists(PacksFolder)) return [];
+            return Directory.GetDirectories(PacksFolder)
+                .Where(d => File.Exists(Path.Combine(d, "pack.json")) && !string.Equals(Path.GetFileName(d), ExportName, StringComparison.OrdinalIgnoreCase))
+                .Select(Path.GetFileName).OfType<string>().OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToArray();
         }
-        catch (Exception ex) { Log($"sounds.txt: {ex.Message}; using pack=default, volume=0.8"); }
+        catch { return []; }
     }
 
     private static void LoadPack(string dir, Clip?[] defaults, Clip?[] clips)
@@ -438,9 +436,8 @@ internal static class Sounds
     {
         var s = new StringBuilder();
         s.Append("TruckPilot sound packs\r\n======================\r\n\r\n");
-        s.Append("Each folder here is a sound pack. To use one, open\r\n    ").Append(SettingsPath).Append("\r\n");
-        s.Append("and set   pack=<folder name>   (pack=default = the built-in sounds), and   volume=0.8   for the master\r\n");
-        s.Append("volume (0 = silent, 1 = full). Then restart TruckPilot.\r\n\r\n");
+        s.Append("Each folder here is a sound pack. To use one, pick it on the Sound page in TruckPilot\r\n");
+        s.Append("(the volume is set there too).\r\n\r\n");
         s.Append("Making a pack\r\n-------------\r\n");
         s.Append("1. Copy the folder \"").Append(ExportName).Append("\" (the built-in sounds as .wav files) and give the copy a new name.\r\n");
         s.Append("2. Put your own sound files in it: .wav, .mp3 or .ogg, at most ").Append(MaxSeconds).Append(" seconds each. Short is best.\r\n");
@@ -499,7 +496,7 @@ internal static class Sounds
         }
         _packOverride = arg;
         var clips = Load();
-        Console.WriteLine($"settings: {SettingsPath} (pack={_pack}, volume={_master.ToString(CultureInfo.InvariantCulture)})");
+        Console.WriteLine($"settings: {Settings.FilePath} (pack={_pack}, volume={_master.ToString(CultureInfo.InvariantCulture)})");
         Console.WriteLine($"sound packs in {PacksFolder}:");
         foreach (var dir in Directory.Exists(PacksFolder) ? Directory.GetDirectories(PacksFolder) : [])
             Console.WriteLine($"  {Path.GetFileName(dir)}{(File.Exists(Path.Combine(dir, "pack.json")) ? "" : "   (no pack.json)")}");

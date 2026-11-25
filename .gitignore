@@ -6,3 +6,4 @@ third_party/_download/
 .vs/
 *.user
 out/
+dist/

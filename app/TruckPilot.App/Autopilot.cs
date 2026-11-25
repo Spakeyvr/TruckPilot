@@ -150,7 +150,9 @@ internal sealed class Autopilot : IDisposable
 
     // Navigate on Autopilot: follows the route to the job's destination and changes lanes for it by itself
     private readonly NavigationService _nav;
-    private bool _noaEnabled = true;             // F10
+    private bool _noaEnabled = Settings.Current.NavigationOnStart;     // the navigation key switches it
+    /// <summary>While the Controls page waits for a new key, the bindings do nothing.</summary>
+    public volatile bool HotkeysPaused;
     private RoutePlan? _planUsed;
     private NavAdvice _advice;
     private double _adviceAt;
@@ -175,7 +177,10 @@ internal sealed class Autopilot : IDisposable
     public void RequestKill() { lock (_gate) _killRequested = true; }
 
     /// <summary>Gives it a window to register the steering wheel's force feedback with; without one the wheel is left alone.</summary>
-    public void AttachWindow(IntPtr window) { lock (_gate) _wheel ??= new WheelFeedback(window); }
+    public void AttachWindow(IntPtr window) { lock (_gate) _wheel ??= new WheelFeedback(window) { Enabled = Settings.Current.WheelMotorOnStart }; }
+
+    /// <summary>The wheel, once a window was attached (for its name and buttons).</summary>
+    public WheelFeedback? Wheel { get { lock (_gate) return _wheel; } }
 
     /// <summary>Returns the chime to play since the last call, once.</summary>
     public Chime TakeChime() { lock (_gate) { var c = _pendingChime; _pendingChime = Chime.None; return c; } }
@@ -241,7 +246,7 @@ internal sealed class Autopilot : IDisposable
 
     private string NavLine()
     {
-        if (!_noaEnabled) return "Navigation off (F10)";
+        if (!_noaEnabled) return $"Navigation off ({KeyNames.Describe(Settings.Current.KeyFor(BindAction.Navigation))})";
         string s = _nav.Status;
         if (_planUsed != null && _advice.OnRoute) s += $"  ·  {Km(_advice.ToGoMeters)}";
         else if (_planUsed != null && _out.HasLane) s += "  ·  off the route";
@@ -278,9 +283,18 @@ internal sealed class Autopilot : IDisposable
             float dt = (float)Math.Clamp(now - last, 0.001, 0.05);
             last = now;
 
-            bool f5 = (GetAsyncKeyState(0x74) & 0x8000) != 0, f8 = (GetAsyncKeyState(0x77) & 0x8000) != 0;
-            bool f6 = (GetAsyncKeyState(0x75) & 0x8000) != 0, f7 = (GetAsyncKeyState(0x76) & 0x8000) != 0, f9 = (GetAsyncKeyState(0x78) & 0x8000) != 0;
-            bool f10 = (GetAsyncKeyState(0x79) & 0x8000) != 0;
+            // The key bindings (Controls page): a keyboard key, read whichever window has the focus, or a wheel button.
+            var settings = Settings.Current;
+            var wheel = _wheel;
+            bool Down(BindAction action)
+            {
+                if (HotkeysPaused) return false;
+                var b = settings.KeyFor(action);
+                return (b.Key != 0 && (GetAsyncKeyState(b.Key) & 0x8000) != 0) || (b.WheelButton >= 0 && wheel != null && wheel.Button(b.WheelButton));
+            }
+            bool f5 = Down(BindAction.Engage), f8 = Down(BindAction.AllOff);
+            bool f6 = Down(BindAction.SpeedDown), f7 = Down(BindAction.SpeedUp), f9 = Down(BindAction.WheelMotor);
+            bool f10 = Down(BindAction.Navigation);
             TpControl control;
             lock (_gate)
             {
@@ -467,7 +481,7 @@ internal sealed class Autopilot : IDisposable
             float lead = Math.Clamp(t.Speed * 45f, 250f, 1500f) * Math.Max(1, Math.Abs(_advice.LaneChange));
             bool due = want != 0 && _advice.ChangeHere && _advice.Deadline < lead;
             // In towns the driver changes lanes (blinker as always); TruckPilot only says which lane the route needs.
-            if (due && _out.Lane is Lane cur && !RoutePlan.IsHighway(cur))
+            if (due && _out.Lane is Lane cur && (!RoutePlan.IsHighway(cur) || !Settings.Current.RouteLaneChanges))
             {
                 if (_cityLaneHint != want) { _cityLaneHint = want; Say($"Route: change to the {(want < 0 ? "left" : "right")} lane (blinker)", false, Chime.LaneChange); }
                 due = false;
@@ -510,7 +524,8 @@ internal sealed class Autopilot : IDisposable
                 // Set speed: the speed limit if one is known, or the current speed if that is higher or no limit is known.
                 float limit = t.NavigationSpeedLimit;
                 _speedBase = limit > 1f ? limit : t.Speed;
-                _speedOffset = MathF.Max(0, MathF.Round((t.Speed - _speedBase) * 3.6f) / 3.6f);
+                // above the limit by the offset from the settings, or the current speed if that is higher
+                _speedOffset = MathF.Max(limit > 1f ? Settings.Current.SpeedOffsetKmh / 3.6f : 0, MathF.Round((t.Speed - _speedBase) * 3.6f) / 3.6f);
                 _speedSteps = 0;
                 _cruise.Reset();
                 Say(_planUsed != null ? "Navigate on Autopilot on" : "TruckPilot on", false, _planUsed != null ? Chime.NoaEngage : Chime.Engage);
@@ -533,6 +548,7 @@ internal sealed class Autopilot : IDisposable
             _cruise.SetSpeed = Math.Clamp(_speedBase + _speedOffset, 30f / 3.6f, 130f / 3.6f);
             _speedOffset = _cruise.SetSpeed - _speedBase;
             _throttleOverride = now < _throttleOverrideUntil;
+            _cruise.TimeGap = Settings.Current.TimeGap;
             _speedOut = _cruise.Update(t.Speed, dt, _keeper.Route, _out.S, _picture.Lead, _throttleOverride);
             _throttleCommand = _speedOut.Throttle; _brakeCommand = _speedOut.Brake;
         }

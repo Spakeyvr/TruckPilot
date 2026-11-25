@@ -9,6 +9,12 @@
     <InvariantGlobalization>true</InvariantGlobalization>
     <AssemblyName>TruckPilot</AssemblyName>
     <RootNamespace>TruckPilot.App</RootNamespace>
+    <Version>0.2.0</Version>
+    <!-- no designer here: properties of the painted controls are never serialized -->
+    <NoWarn>$(NoWarn);WFO1000</NoWarn>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+    <Product>TruckPilot</Product>
+    <Description>Driver assist for Euro Truck Simulator 2</Description>
   </PropertyGroup>
 
   <ItemGroup>
@@ -25,5 +31,10 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\TruckPilot.Traffic\TruckPilot.Traffic.csproj" />
+  </ItemGroup>
+
+  <!-- The game plugin travels inside TruckPilot.exe: the setup copies it into the game. Build it first (plugin\build). -->
+  <ItemGroup Condition="Exists('..\..\plugin\build\Release\truckpilot.dll')">
+    <EmbeddedResource Include="..\..\plugin\build\Release\truckpilot.dll" LogicalName="truckpilot.dll" />
   </ItemGroup>
 </Project>

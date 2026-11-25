@@ -31,12 +31,22 @@ internal sealed class DriveView(LaneMap map) : IDisposable
         }
         return new CameraSetup(28f, 17f, 22f, 1.2f, 0.34f);
     }
-    private static readonly Color TrailerPaint = Color.FromArgb(222, 226, 233);
     // The trailer is a little see-through, so the cab in front of it (and the lane lines under it) still show.
-    private static readonly float TrailerOpacity = float.TryParse(Environment.GetEnvironmentVariable("TRUCKPILOT_TRAILER_ALPHA"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var a) ? a : 0.6f;
+    private static readonly float? TrailerOpacity = float.TryParse(Environment.GetEnvironmentVariable("TRUCKPILOT_TRAILER_ALPHA"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var a) ? a : null;
     private const float Near = 1.5f, Far = 200f;
-    private static readonly Color Back = Color.FromArgb(27, 28, 30), Line = Color.FromArgb(106, 109, 116);
-    private static readonly Color Blue = Color.FromArgb(34, 126, 255), Navy = Color.FromArgb(34, 60, 122), Outline = Color.FromArgb(184, 202, 236);
+    private static readonly Color Blue = Color.FromArgb(34, 126, 255);
+
+    /// <summary>The colours of the picture: dark (the default) or light, following the app's theme.</summary>
+    internal sealed record Palette(Color Back, Color Line, Color Text, Color Dim, Color Inactive, Color MessageBack, Color MessageText, Color LaneBand, Color Ghost, Color Trailer, float Shadow, float TrailerOpacity);
+    internal static readonly Palette Dark = new(Color.FromArgb(27, 28, 30), Color.FromArgb(106, 109, 116), Color.FromArgb(240, 242, 246), Color.FromArgb(128, 132, 142),
+        Color.FromArgb(70, 73, 80), Color.FromArgb(225, 44, 46, 51), Color.FromArgb(240, 242, 246), Color.FromArgb(34, 60, 122), Color.FromArgb(184, 202, 236), Color.FromArgb(222, 226, 233), 1f, 0.6f);
+    internal static readonly Palette Light = new(Color.FromArgb(234, 236, 240), Color.FromArgb(160, 165, 174), Color.FromArgb(28, 30, 34), Color.FromArgb(108, 113, 122),
+        Color.FromArgb(190, 194, 201), Color.FromArgb(240, 255, 255, 255), Color.FromArgb(28, 30, 34), Color.FromArgb(178, 202, 244), Color.FromArgb(60, 104, 196), Color.FromArgb(196, 202, 212), 0.3f, 0.72f);
+
+    /// <summary>Colours in use; set by the window when the theme changes.</summary>
+    public Palette Colors { get; set; } = Dark;
+    private Color Back => Colors.Back;
+    private Color Line => Colors.Line;
     private static readonly Color Green = Color.FromArgb(34, 197, 94), Amber = Color.FromArgb(255, 176, 48);
 
     /// <summary>A line of points to draw, each with a visibility weight (0 = hidden, 1 = fully shown).</summary>
@@ -63,6 +73,9 @@ internal sealed class DriveView(LaneMap map) : IDisposable
     // lane change display, eased in and out
     private float _changeShown;
     private readonly List<(int What, float Distance)> _vehicleOrder = new();        // -1 = the truck, -2 - i = trailer i, else a vehicle
+
+    /// <summary>The line about the keys at the bottom.</summary>
+    public bool ShowKeyHint = true;
 
     /// <summary>Show everything at full strength at once instead of easing it in (for single pictures).</summary>
     public bool Instant;
@@ -417,7 +430,7 @@ internal sealed class DriveView(LaneMap map) : IDisposable
     /// <summary>During a lane change: the lane the truck is moving into, tinted blue over its whole width.</summary>
     private void DrawLaneBand(Graphics g, DriveState s)
     {
-        if (Ribbon(s.LanePoints, s.LaneHeights, LaneLayout.LaneWidth / 2 - 0.14f, 0.01f) is PointF[] outline) FillFading(g, outline, Navy, 0.85f * _changeShown, 0.6f);
+        if (Ribbon(s.LanePoints, s.LaneHeights, LaneLayout.LaneWidth / 2 - 0.14f, 0.01f) is PointF[] outline) FillFading(g, outline, Colors.LaneBand, 0.85f * _changeShown, 0.6f);
     }
 
     /// <summary>The truck's footprint on the ground (a rectangle with rounded corners), grown by <paramref name="grow"/> meters.</summary>
@@ -456,8 +469,8 @@ internal sealed class DriveView(LaneMap map) : IDisposable
             if (c.Z < Near) return;
             screen[i] = Project(c);
         }
-        using var fill = new SolidBrush(Color.FromArgb((int)(26 * strength), Outline));
-        using var pen = new Pen(Color.FromArgb((int)(235 * strength), Outline), MathF.Max(2f, _focal * 0.0026f)) { LineJoin = LineJoin.Round };
+        using var fill = new SolidBrush(Color.FromArgb((int)(26 * strength), Colors.Ghost));
+        using var pen = new Pen(Color.FromArgb((int)(235 * strength), Colors.Ghost), MathF.Max(2f, _focal * 0.0026f)) { LineJoin = LineJoin.Round };
         g.FillPolygon(fill, screen);
         g.DrawPolygon(pen, screen);
     }
@@ -524,7 +537,7 @@ internal sealed class DriveView(LaneMap map) : IDisposable
             var q = ToCamera(new Vector3(origin.X + right.X * corners[i].X + forward.X * corners[i].Y, origin.Y + right.Y * corners[i].X + forward.Y * corners[i].Y, origin.Z + 0.02f));
             if (q.Z < Near) shadowOk = false; else shadow[i] = Project(q);
         }
-        if (shadowOk) { using var dark = new SolidBrush(Color.FromArgb((int)(110 * strength), 0, 0, 0)); g.FillPolygon(dark, shadow); }
+        if (shadowOk) { using var dark = new SolidBrush(Color.FromArgb((int)(110 * strength * Colors.Shadow), 0, 0, 0)); g.FillPolygon(dark, shadow); }
 
         VehiclePainter.Draw(g, model, origin, forward, scale, camera,
             p => { var q = ToCamera(p); return q.Z < Near ? null : Project(q); }, v.Blocking, strength, Back, _focal / c.Z > 9f);
@@ -553,10 +566,10 @@ internal sealed class DriveView(LaneMap map) : IDisposable
             var q = ToCamera(At(corners[i].X, corners[i].Y, 0.015f));
             if (q.Z < Near) shadowOk = false; else shadow[i] = Project(q);
         }
-        if (shadowOk) { using var dark = new SolidBrush(Color.FromArgb(120, 0, 0, 0)); g.FillPolygon(dark, shadow); }
+        if (shadowOk) { using var dark = new SolidBrush(Color.FromArgb((int)(120 * Colors.Shadow), 0, 0, 0)); g.FillPolygon(dark, shadow); }
 
         VehiclePainter.Draw(g, VehicleModel.ForTrailer(shape), origin, forward, Vector3.One, camera,
-            p => { var q = ToCamera(p); return q.Z < Near ? null : Project(q); }, false, 1f, Back, true, TrailerPaint, TrailerOpacity);
+            p => { var q = ToCamera(p); return q.Z < Near ? null : Project(q); }, false, 1f, Back, true, Colors.Trailer, TrailerOpacity ?? Colors.TrailerOpacity);
 
         if (index != s.Trailers.Length - 1 || Environment.TickCount64 / 400 % 2 != 0) return;
         float lamp = shape.Body switch
@@ -595,7 +608,7 @@ internal sealed class DriveView(LaneMap map) : IDisposable
         using (var path = new GraphicsPath())
         {
             path.AddPolygon(shadow);
-            using var brush = new PathGradientBrush(path) { CenterColor = Color.FromArgb(130, 0, 0, 0), SurroundColors = [Color.FromArgb(0, 0, 0, 0)], FocusScales = new PointF(0.62f, 0.72f) };
+            using var brush = new PathGradientBrush(path) { CenterColor = Color.FromArgb((int)(130 * Colors.Shadow), 0, 0, 0), SurroundColors = [Color.FromArgb(0, 0, 0, 0)], FocusScales = new PointF(0.62f, 0.72f) };
             g.FillPath(brush, path);
         }
 
@@ -621,13 +634,13 @@ internal sealed class DriveView(LaneMap map) : IDisposable
         }
     }
 
-    private static void DrawHud(Graphics g, int width, int height, DriveState s)
+    private void DrawHud(Graphics g, int width, int height, DriveState s)
     {
         using var huge = new Font("Segoe UI", 44, FontStyle.Bold);
         using var mid = new Font("Segoe UI", 13);
         using var small = new Font("Segoe UI", 10);
-        using var white = new SolidBrush(Color.FromArgb(240, 242, 246));
-        using var dim = new SolidBrush(Color.FromArgb(128, 132, 142));
+        using var white = new SolidBrush(Colors.Text);
+        using var dim = new SolidBrush(Colors.Dim);
         var center = new StringFormat { Alignment = StringAlignment.Center };
 
         if (!s.Connected)
@@ -647,7 +660,7 @@ internal sealed class DriveView(LaneMap map) : IDisposable
         if (s.Engaged || s.SetSpeed > 0)
         {
             var box = new RectangleF(width / 2f + 158, 28, 62, 54);
-            using var frame = new Pen(s.Engaged ? Blue : Color.FromArgb(84, 88, 96), 2.5f);
+            using var frame = new Pen(s.Engaged ? Blue : Colors.Inactive, 2.5f);
             using var boxPath = new GraphicsPath();
             boxPath.AddArc(box.X, box.Y, 16, 16, 180, 90); boxPath.AddArc(box.Right - 16, box.Y, 16, 16, 270, 90);
             boxPath.AddArc(box.Right - 16, box.Bottom - 16, 16, 16, 0, 90); boxPath.AddArc(box.X, box.Bottom - 16, 16, 16, 90, 90);
@@ -655,7 +668,7 @@ internal sealed class DriveView(LaneMap map) : IDisposable
             g.DrawPath(frame, boxPath);
             using var setFont = new Font("Segoe UI", 16, FontStyle.Bold);
             using var tiny = new Font("Segoe UI", 7.5f, FontStyle.Bold);
-            using var ink = new SolidBrush(s.Engaged ? Blue : Color.FromArgb(128, 132, 142));
+            using var ink = new SolidBrush(s.Engaged ? Blue : Colors.Dim);
             g.DrawString("SET", tiny, dim, box.X + box.Width / 2, box.Y + 5, center);
             g.DrawString($"{s.SetSpeed * 3.6f:0}", setFont, ink, box.X + box.Width / 2, box.Y + 18, center);
         }
@@ -678,7 +691,7 @@ internal sealed class DriveView(LaneMap map) : IDisposable
             var icon = new RectangleF(width / 2f - 146, 28, 54, 54);
             float mx = icon.X + icon.Width / 2, my = icon.Y + icon.Height / 2;
             if (s.Engaged) { using var disc = new SolidBrush(Blue); g.FillEllipse(disc, icon); }
-            var c = s.Engaged ? Color.White : s.CanEngage ? Color.FromArgb(150, 154, 164) : Color.FromArgb(70, 73, 80);
+            var c = s.Engaged ? Color.White : s.CanEngage ? Colors.Dim : Colors.Inactive;
             float r = s.Engaged ? 15.5f : 22f;
             using var pen = new Pen(c, s.Engaged ? 4f : 4.5f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
             g.DrawEllipse(pen, mx - r, my - r, 2 * r, 2 * r);
@@ -690,19 +703,20 @@ internal sealed class DriveView(LaneMap map) : IDisposable
 
         // Message line, below the speed
         string message = s.MessageAgeSeconds < 6 && s.Message.Length > 0 ? s.Message
-            : s.Engaged ? "" : s.CanEngage ? "TruckPilot available: press F5" : s.Paused ? "Paused" : "";
+            : s.Engaged ? "" : s.CanEngage ? $"TruckPilot available: press {KeyNames.Describe(Settings.Current.KeyFor(BindAction.Engage))}" : s.Paused ? "Paused" : "";
         if (message.Length > 0)
         {
             bool warn = s.MessageIsWarning && s.MessageAgeSeconds < 6;
             var size = g.MeasureString(message, mid);
             var box = new RectangleF(width / 2f - size.Width / 2 - 18, 118, size.Width + 36, 40);
-            using var back = new SolidBrush(warn ? Color.FromArgb(235, 196, 40, 40) : Color.FromArgb(225, 44, 46, 51));
+            using var back = new SolidBrush(warn ? Color.FromArgb(235, 196, 40, 40) : Colors.MessageBack);
             using var path = new GraphicsPath();
             path.AddArc(box.X, box.Y, 20, 20, 180, 90); path.AddArc(box.Right - 20, box.Y, 20, 20, 270, 90);
             path.AddArc(box.Right - 20, box.Bottom - 20, 20, 20, 0, 90); path.AddArc(box.X, box.Bottom - 20, 20, 20, 90, 90);
             path.CloseFigure();
             g.FillPath(back, path);
-            g.DrawString(message, mid, white, width / 2f, box.Y + 8, center);
+            using var messageInk = new SolidBrush(warn ? Color.White : Colors.MessageText);
+            g.DrawString(message, mid, messageInk, width / 2f, box.Y + 8, center);
         }
         // Navigation, top left: the next thing the route does, and the route itself
         {
@@ -717,8 +731,14 @@ internal sealed class DriveView(LaneMap map) : IDisposable
             }
             if (s.NavStatus.Length > 0) g.DrawString((s.NoaOn ? "Navigate on Autopilot  ·  " : "") + s.NavStatus, small, dim, new RectangleF(18, y, navWidth, 60));
         }
-        g.DrawString("F5 on/off    F6 / F7 set speed - / +    blinker = change lane    F8 off    F9 wheel motor    F10 navigation    brake or turn the wheel to take over", small, dim, width / 2f, height - 26, center);
-        if (s.WheelStatus.Length > 0) g.DrawString(s.WheelStatus, small, dim, 12, height - 26);
-        if (s.TrafficStatus.Length > 0) g.DrawString(s.TrafficStatus, small, dim, 12, height - 46);
+        if (ShowKeyHint)
+        {
+            var keys = Settings.Current;
+            string K(BindAction a) => KeyNames.Describe(keys.KeyFor(a));
+            g.DrawString($"{K(BindAction.Engage)} on / off    {K(BindAction.SpeedDown)} / {K(BindAction.SpeedUp)} set speed    blinker changes lane    brake or steer to take over",
+                small, dim, width / 2f, height - 26, center);
+        }
+        // only problems with reading traffic, not the vehicle count
+        if (s.TrafficStatus.Length > 0 && !s.TrafficStatus.StartsWith("traffic:", StringComparison.Ordinal)) g.DrawString(s.TrafficStatus, small, dim, 12, height - 26);
     }
 }

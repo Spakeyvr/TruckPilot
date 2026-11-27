@@ -21,6 +21,7 @@ internal static class Program
 
         // --install-plugin <game folder>: the elevated step of installing the plugin (see Installer)
         if (args.Length >= 2 && args[0] == "--install-plugin") return Installer.InstallPluginCommand(args[1]);
+        if (args.Length >= 2 && args[0] == "--remove-plugin") return Installer.RemovePluginCommand(args[1]);
         // --uninstall: from Windows' installed apps
         if (args.Length >= 1 && args[0] == "--uninstall")
             return args.Contains("--quiet") ? Installer.Uninstall(args.Contains("--remove-settings")) : Uninstall();

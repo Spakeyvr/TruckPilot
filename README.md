@@ -31,8 +31,10 @@ TruckPilot is one window with a sidebar:
 - **Driving**: navigation on at start, automatic lane changes for the route, speed offset over the limit (-20 to +20
   km/h), following distance.
 - **Sound**: sound pack, volume, play a test sound, open the packs folder.
-- **General**: light / dark / system theme, the game folder, the game plugin (installed, outdated or missing, with an
-  install button), the steering wheel and its motor, version, and running the setup again.
+- **General**: light / dark / system theme, the game folder, the game plugin (installed, outdated or missing; Remove
+  takes it out of the game, Install / Update / Reinstall puts it back; the game must be closed), the steering wheel and
+  its motor, version, and running the setup again. `TruckPilot.exe --install-plugin <game folder>` and
+  `--remove-plugin <game folder>` do the same from a command line.
 
 Settings are kept in `%LOCALAPPDATA%\TruckPilot\settings.json` (it replaces `sounds.txt`, whose pack and volume are
 taken over once). The bottom of the sidebar shows whether the game is connected.

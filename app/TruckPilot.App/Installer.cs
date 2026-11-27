@@ -84,16 +84,21 @@ internal static class Installer
         }
         catch (UnauthorizedAccessException)
         {
-            // the game folder needs administrator rights here: ask Windows to run just this step elevated
-            try
-            {
-                using var p = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, $"--install-plugin \"{gameDir}\"") { UseShellExecute = true, Verb = "runas" });
-                p?.WaitForExit();
-                return p?.ExitCode == 0 ? null : "The plugin could not be copied into the game folder.";
-            }
-            catch (Win32Exception) { return "Windows needs administrator rights to put the plugin into the game folder."; }
+            return Elevated("--install-plugin", gameDir, "The plugin could not be copied into the game folder.");
         }
         catch (Exception ex) { return $"The plugin could not be copied: {ex.Message}"; }
+    }
+
+    /// <summary>The game folder needs administrator rights here: asks Windows to run just this step elevated.</summary>
+    private static string? Elevated(string command, string gameDir, string failed)
+    {
+        try
+        {
+            using var p = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, $"{command} \"{gameDir}\"") { UseShellExecute = true, Verb = "runas" });
+            p?.WaitForExit();
+            return p?.ExitCode == 0 ? null : failed;
+        }
+        catch (Win32Exception) { return "Windows needs administrator rights to change the game folder."; }
     }
 
     /// <summary>--install-plugin (the elevated step above).</summary>
@@ -111,14 +116,20 @@ internal static class Installer
         catch { return 1; }
     }
 
-    public static string? RemovePlugin(string gameDir)
+    /// <summary>Takes the plugin out of the game. Returns null when done (or it was not there), else the problem.</summary>
+    public static string? RemovePlugin(string gameDir, bool elevate = true)
     {
         string path = Path.Combine(GameFolder.PluginFolder(gameDir), PluginFile);
         if (!File.Exists(path)) return null;
-        if (GameRunning()) return "Close Euro Truck Simulator 2 first.";
+        if (GameRunning()) return "Close Euro Truck Simulator 2 first: the game keeps the plugin file locked while it runs.";
         try { File.Delete(path); return null; }
-        catch (Exception ex) { return ex.Message; }
+        catch (UnauthorizedAccessException) when (elevate) { return Elevated("--remove-plugin", gameDir, "The plugin could not be removed from the game folder."); }
+        catch (Exception ex) { return $"The plugin could not be removed: {ex.Message}"; }
     }
+
+    /// <summary>--remove-plugin (the elevated step above).</summary>
+    public static int RemovePluginCommand(string gameDir) =>
+        GameFolder.Looks(gameDir) && RemovePlugin(gameDir, elevate: false) == null ? 0 : 1;
 
     // ---- TruckPilot itself --------------------------------------------------------------------------------
 
@@ -159,7 +170,7 @@ internal static class Installer
     public static int Uninstall(bool removeSettings)
     {
         CloseRunningApp();
-        if (GameFolder.Find() is string game) RemovePlugin(game);
+        if (GameFolder.Find() is string game) RemovePlugin(game, elevate: false);
         try { if (File.Exists(StartMenuLink)) File.Delete(StartMenuLink); } catch { }
         try { if (File.Exists(DesktopLink)) File.Delete(DesktopLink); } catch { }
         try { Registry.CurrentUser.DeleteSubKeyTree(UninstallKey, throwOnMissingSubKey: false); } catch { }

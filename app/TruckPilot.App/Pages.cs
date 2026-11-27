@@ -365,7 +365,7 @@ internal sealed class SoundPage : Page
 internal sealed class GeneralPage : Page
 {
     private readonly Row _folder, _plugin, _wheel, _motor;
-    private readonly UiButton _install;
+    private readonly UiButton _install, _remove;
     private readonly Func<WheelFeedback?> _wheelSource;
     public event Action? RunSetup;
     public event Action? GameFolderChanged;
@@ -385,7 +385,9 @@ internal sealed class GeneralPage : Page
         _folder = game.Add(new Row("Euro Truck Simulator 2", "", change));
         _install = new UiButton("Install", primary: true);
         _install.Click += (_, _) => InstallPlugin();
-        _plugin = game.Add(new Row("Game plugin", "", _install));
+        _remove = new UiButton("Remove");
+        _remove.Click += (_, _) => RemovePlugin();
+        _plugin = game.Add(new Row("Game plugin", "", _remove, _install));
 
         var wheelCard = Section("Steering wheel");
         _wheel = wheelCard.Add(new Row("Wheel", ""));
@@ -414,8 +416,9 @@ internal sealed class GeneralPage : Page
             PluginState.Unknown => ("Installed (this build has no plugin to compare with).", Theme.C.Good),
             _ => ("Find the game first.", Theme.C.SubText),
         };
-        _install.Text = state == PluginState.Outdated ? "Update" : "Install";
-        _install.Visible = state is PluginState.Outdated or PluginState.Missing;
+        _install.Text = state switch { PluginState.Outdated => "Update", PluginState.Missing => "Install", _ => "Reinstall" };
+        _install.Visible = state != PluginState.NoGame;
+        _remove.Visible = state is PluginState.Current or PluginState.Outdated or PluginState.Unknown;
         var w = _wheelSource();
         bool found = w != null && w.DeviceName.Length > 0;
         _wheel.Title = found ? w!.DeviceName : "No force feedback wheel found";
@@ -442,6 +445,15 @@ internal sealed class GeneralPage : Page
         string? dir = GameFolder.Find();
         if (dir == null) return;
         string? error = Installer.InstallPlugin(dir);
+        if (error != null) MessageBox.Show(FindForm(), error, "TruckPilot");
+        Tick();
+    }
+
+    private void RemovePlugin()
+    {
+        string? dir = GameFolder.Find();
+        if (dir == null) return;
+        string? error = Installer.RemovePlugin(dir);
         if (error != null) MessageBox.Show(FindForm(), error, "TruckPilot");
         Tick();
     }

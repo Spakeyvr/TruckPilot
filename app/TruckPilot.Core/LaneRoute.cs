@@ -28,6 +28,7 @@ public sealed class LaneRoute
     /// <summary>World height at each point.</summary>
     public IReadOnlyList<float> Heights => _heights;
     public Lane LastLane => _laneOfPoint[^1];
+    public float StartS => _s.Count > 0 ? _s[0] : 0;
     public float Length => _s.Count > 0 ? _s[^1] : 0;
     /// <summary>True if the last lane has no continuation in the map data (end of the road, or a gap).</summary>
     public bool DeadEnd { get; private set; }
@@ -38,6 +39,111 @@ public sealed class LaneRoute
     {
         _map = map;
         Append(start);
+    }
+
+    /// <summary>Drops points far behind distance <paramref name="s"/> so long drives do not grow unbounded.</summary>
+    public bool TrimBefore(float s, float keepBehind = 150f)
+    {
+        float cutoff = s - keepBehind;
+        int maxDrop = Math.Min(_cursor - 4, _points.Count - 20);
+        if (_points.Count < 120 || maxDrop <= 0 || cutoff <= StartS + 200f) return false;
+        int i = _s.BinarySearch(cutoff);
+        if (i < 0) i = ~i - 1;
+        i = Math.Clamp(i, 0, maxDrop);
+        if (i <= 0) return false;
+        _points.RemoveRange(0, i);
+        _s.RemoveRange(0, i);
+        _heights.RemoveRange(0, i);
+        _laneOfPoint.RemoveRange(0, i);
+        _cursor = Math.Max(0, _cursor - i);
+        return true;
+    }
+
+    /// <summary>Index in <see cref="Points"/> closest to distance <paramref name="s"/>.</summary>
+    public int IndexAt(float s)
+    {
+        if (_s.Count == 0) return 0;
+        int i = _s.BinarySearch(s);
+        if (i < 0) i = ~i;
+        return Math.Clamp(i, 0, _points.Count - 1);
+    }
+
+    /// <summary>
+    /// True when distance <paramref name="s"/> is on a highway (motorway/expressway), staying true across
+    /// motorway interchange prefabs that connect highway road segments so mode/UI never flickers.
+    /// </summary>
+    public bool IsHighwayAt(float s)
+    {
+        if (_laneOfPoint.Count == 0) return false;
+        int idx = IndexAt(s);
+        var cur = _laneOfPoint[idx];
+        if (cur.Road != null) return RoutePlan.IsHighway(cur);
+        // Inside a prefab: look to the nearest road lane behind and ahead along the route.
+        bool prevHw = false, hasPrev = false;
+        for (int i = idx - 1; i >= 0 && _s[idx] - _s[i] <= 200f; i--)
+            if (_laneOfPoint[i].Road != null) { prevHw = RoutePlan.IsHighway(_laneOfPoint[i]); hasPrev = true; break; }
+        bool nextHw = false, hasNext = false;
+        for (int i = idx + 1; i < _laneOfPoint.Count && _s[i] - _s[idx] <= 200f; i++)
+            if (_laneOfPoint[i].Road != null) { nextHw = RoutePlan.IsHighway(_laneOfPoint[i]); hasNext = true; break; }
+        if (hasPrev && hasNext) return prevHw && nextHw;
+        return hasPrev ? prevHw : hasNext && nextHw;
+    }
+
+    /// <summary>
+    /// Checks whether the route within <paramref name="lookahead"/> meters enters a non-highway intersection
+    /// where the truck has to make a sharp turn (e.g. a 90-degree city/country turn). Highway/motorway ramps
+    /// are excluded so normal motorway exits still work.
+    /// </summary>
+    public (bool Found, float Distance, int TurnSign) UpcomingIntersectionTurn(float s, float lookahead)
+    {
+        if (_points.Count < 3) return default;
+        int start = IndexAt(s);
+        float maxS = s + lookahead;
+        bool onHighway = RoutePlan.IsHighway(_laneOfPoint[start]);
+        int i = start;
+        while (i + 1 < _points.Count && _s[i] <= maxS)
+        {
+            var lane = _laneOfPoint[i];
+            if (lane.Road != null)
+            {
+                onHighway = RoutePlan.IsHighway(lane);
+                i++;
+                continue;
+            }
+            // Entering a prefab (junction) chain: measure the cumulative turn across contiguous prefab lanes.
+            int chainStart = i;
+            float distToTurn = MathF.Max(0f, _s[chainStart] - s);
+            float signedTurn = 0f;
+            Vector2 prevDir = default;
+            bool hasPrev = false;
+            if (chainStart > 0)
+            {
+                var entry = _points[chainStart] - _points[chainStart - 1];
+                if (entry.LengthSquared() > 1e-4f) { prevDir = Vector2.Normalize(entry); hasPrev = true; }
+            }
+            while (i + 1 < _points.Count && _laneOfPoint[i].Prefab != null)
+            {
+                var seg = _points[i + 1] - _points[i];
+                float len = seg.Length();
+                if (len > 1e-3f)
+                {
+                    var dir = seg / len;
+                    if (hasPrev)
+                    {
+                        float cross = prevDir.X * dir.Y - prevDir.Y * dir.X; // positive = right (y south)
+                        signedTurn += MathF.Atan2(cross, Vector2.Dot(prevDir, dir));
+                    }
+                    prevDir = dir;
+                    hasPrev = true;
+                }
+                i++;
+            }
+            // Check whether the exit road is also a highway; sharp turns off non-highways (>= 48 deg) are intersection turns.
+            bool exitHighway = i < _laneOfPoint.Count && _laneOfPoint[i].Road != null && RoutePlan.IsHighway(_laneOfPoint[i]);
+            if (!onHighway && !exitHighway && MathF.Abs(signedTurn) >= 0.84f)
+                return (true, distToTurn, signedTurn > 0 ? 1 : -1);
+        }
+        return default;
     }
 
     private void Append(Lane lane)
@@ -119,41 +225,59 @@ public sealed class LaneRoute
     /// <summary>Point on the route at distance s (clamped to the route).</summary>
     public Vector2 PointAt(float s)
     {
-        if (s <= 0) return _points[0];
+        if (s <= StartS) return _points[0];
         if (s >= Length) return _points[^1];
         int i = _s.BinarySearch(s);
         if (i >= 0) return _points[i];
         i = ~i;                                             // first index with _s > s
-        float t = (s - _s[i - 1]) / (_s[i] - _s[i - 1]);
+        float denom = _s[i] - _s[i - 1];
+        float t = denom > 1e-5f ? (s - _s[i - 1]) / denom : 0f;
         return Vector2.Lerp(_points[i - 1], _points[i], t);
     }
 
     /// <summary>Point, direction and height of the route at distance s (clamped to the route).</summary>
     public (Vector2 Point, Vector2 Direction, float Height) Sample(float s)
     {
-        s = Math.Clamp(s, 0, Length);
+        s = Math.Clamp(s, StartS, Length);
         int i = _s.BinarySearch(s);
         if (i < 0) i = ~i;
         i = Math.Clamp(i, 1, _points.Count - 1);
-        float t = (s - _s[i - 1]) / (_s[i] - _s[i - 1]);
+        float denom = _s[i] - _s[i - 1];
+        float t = denom > 1e-5f ? (s - _s[i - 1]) / denom : 0f;
         return (Vector2.Lerp(_points[i - 1], _points[i], t), Vector2.Normalize(_points[i] - _points[i - 1]), _heights[i - 1] + (_heights[i] - _heights[i - 1]) * t);
     }
 
+    /// <summary>Smoothly interpolated unit direction of the route at distance s (no kinks at polyline vertices).</summary>
+    public Vector2 SmoothDirectionAt(float s)
+    {
+        if (_points.Count < 2) return new Vector2(0, -1);
+        s = Math.Clamp(s, StartS, Length);
+        int i = _s.BinarySearch(s);
+        if (i < 0) i = ~i;
+        i = Math.Clamp(i, 1, _points.Count - 1);
+        float denom = _s[i] - _s[i - 1];
+        float t = denom > 1e-5f ? (s - _s[i - 1]) / denom : 0f;
+        var d = Vector2.Lerp(CornerDirection(i - 1), CornerDirection(i), t);
+        return d.LengthSquared() > 1e-6f ? Vector2.Normalize(d) : CornerDirection(i);
+    }
+
     /// <summary>
-    /// Curvature of the route around distance s, 1/m, positive = bends left. Measured as the turn between the
-    /// chords <paramref name="window"/> meters behind and ahead of s, which smooths the corners of the sampled lanes.
+    /// Curvature of the route around distance s, 1/m, positive = bends left. Measured from the smoothly interpolated
+    /// tangents <paramref name="window"/> meters behind and ahead of s, which eliminates the periodic sawtooth ripple
+    /// that 3-point chord curvature produces across 5 m polyline vertices.
     /// </summary>
     public float CurvatureAt(float s, float window = 8f)
     {
-        var a = PointAt(s - window);
-        var b = PointAt(s);
-        var c = PointAt(s + window);
-        var d1 = b - a;
-        var d2 = c - b;
-        if (d1.LengthSquared() < 1f || d2.LengthSquared() < 1f) return 0;
+        float half = window * 0.5f;
+        float s0 = Math.Clamp(s - half, StartS, Length);
+        float s1 = Math.Clamp(s + half, StartS, Length);
+        float span = s1 - s0;
+        if (span < 1f) return 0;
+        var d1 = SmoothDirectionAt(s0);
+        var d2 = SmoothDirectionAt(s1);
         float cross = d1.X * d2.Y - d1.Y * d2.X;            // y points south: negative = left turn
         float angle = MathF.Atan2(cross, Vector2.Dot(d1, d2));
-        return -angle / ((d1.Length() + d2.Length()) / 2);
+        return -angle / span;
     }
 
     /// <summary>Direction of the route at point i: halfway between the pieces before and after it.</summary>
@@ -173,7 +297,7 @@ public sealed class LaneRoute
     public (float S, float Offset, Vector2 Direction, float Height)? Project(Vector2 p, float sFrom, float sTo, float maxDistance)
     {
         if (_points.Count < 2) return null;
-        int lo = _s.BinarySearch(MathF.Max(sFrom, 0));
+        int lo = _s.BinarySearch(MathF.Max(sFrom, StartS));
         if (lo < 0) lo = ~lo - 1;
         lo = Math.Clamp(lo, 0, _points.Count - 2);
         float best = maxDistance * maxDistance, bestT = 0;
@@ -200,8 +324,19 @@ public sealed class LaneRoute
     /// </summary>
     public RoutePose? Track(Vector2 p, Vector2 forward, float maxDistance = 6f)
     {
-        // The first call searches the whole start lane; after that only around the last position.
-        int lo = _tracked ? Math.Max(0, _cursor - 2) : 0, hi = _tracked ? Math.Min(_points.Count - 2, _cursor + 12) : _points.Count - 2;
+        // The first call searches the whole start lane; after that searches a physical distance window around
+        // the last cursor (at least 15 m back and 80 m forward) so dense prefab segments or brief frame drops
+        // cannot jump past the window, while still preventing jumping onto another loop of a cloverleaf.
+        int lo = 0, hi = _points.Count - 2;
+        if (_tracked && _points.Count >= 2)
+        {
+            int c = Math.Clamp(_cursor, 0, _points.Count - 2);
+            float cs = _s[c];
+            lo = Math.Max(0, c - 4);
+            while (lo > 0 && cs - _s[lo] < 15f) lo--;
+            hi = Math.Min(_points.Count - 2, c + 16);
+            while (hi < _points.Count - 2 && _s[hi] - cs < 80f) hi++;
+        }
         float best = float.MaxValue;
         int bestI = -1;
         float bestT = 0;

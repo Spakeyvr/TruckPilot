@@ -37,7 +37,7 @@ public sealed class SpeedKeeper
     public float MaxLateralAcceleration = 3.4f, TightBendLateralAcceleration = 2.8f;
     /// <summary>Braking for a curve starts when this much deceleration is needed to arrive at the right speed.</summary>
     public float CurveBraking = 1.1f;
-    public float MaxAcceleration = 1.0f, MaxDeceleration = 3.5f;
+    public float MaxAcceleration = 1.0f, MaxDeceleration = 5.5f;
     public float TimeGap = 2.2f, StandstillGap = 5f;    // distance kept to a vehicle ahead: gap = standstill + time * speed
     public float SpeedGain = 0.4f;                      // wanted acceleration per m/s of speed error
     public float AccelerationPerThrottle = 1.5f, AccelerationPerBrake = 15f, CoastDeceleration = 0.4f;
@@ -92,11 +92,20 @@ public sealed class SpeedKeeper
     }
 
     /// <param name="throttleOverride">The driver is pressing the accelerator: never brake against it.</param>
-    public SpeedOutput Update(float speed, float dt, LaneRoute? route, float s, LeadVehicle? lead = null, bool throttleOverride = false)
+    /// <param name="speedDt">Actual simulation delta for acceleration estimation (0 on duplicate frames, NaN after a hitch to resync without spiking).</param>
+    public SpeedOutput Update(float speed, float dt, LaneRoute? route, float s, LeadVehicle? lead = null, bool throttleOverride = false, float speedDt = -1f)
     {
-        if (!_started) { _lastSpeed = speed; _started = true; }
-        _acceleration += ((speed - _lastSpeed) / MathF.Max(dt, 0.001f) - _acceleration) * (1 - MathF.Exp(-dt / 0.3f));
-        _lastSpeed = speed;
+        dt = Math.Clamp(dt, 0.001f, 0.05f);
+        if (!_started || float.IsNaN(speedDt)) { _lastSpeed = speed; _started = true; }
+        else
+        {
+            float accDt = speedDt < 0 ? dt : speedDt;
+            if (accDt > 0.0005f)
+            {
+                _acceleration += ((speed - _lastSpeed) / accDt - _acceleration) * (1 - MathF.Exp(-accDt / 0.3f));
+                _lastSpeed = speed;
+            }
+        }
 
         // 1. The speed to hold, and the acceleration towards it.
         float target = SetSpeed;
@@ -114,7 +123,7 @@ public sealed class SpeedKeeper
         _curveBraking = curveNeeded <= (_curveBraking ? -0.5f * CurveBraking : -CurveBraking) && curveAhead < target;
         if (_curveBraking)
         {
-            wanted = MathF.Min(wanted, MathF.Max(curveNeeded, -2.5f));
+            wanted = MathF.Min(wanted, MathF.Max(curveNeeded, -2.8f));
             target = curveAhead; limiter = SpeedLimiter.Curve;
         }
         else if (curveNeeded < -0.6f * CurveBraking && curveAhead < target) wanted = MathF.Min(wanted, 0);        // about to brake: no more accelerating
@@ -122,14 +131,25 @@ public sealed class SpeedKeeper
         // 3. A vehicle ahead.
         if (lead is LeadVehicle l)
         {
+            float leadSpeed = float.IsFinite(l.Speed) ? MathF.Max(0, l.Speed) : 0f;
+            float gap = float.IsFinite(l.Gap) ? MathF.Max(l.Gap, 0.1f) : 0.1f;
             float gapWanted = StandstillGap + TimeGap * speed;
-            float follow = 0.10f * (l.Gap - gapWanted) + 0.55f * (l.Speed - speed);
-            // never closer than what braking in time can still handle
-            float closing = speed - l.Speed;
-            if (closing > 0 && l.Gap > StandstillGap) follow = MathF.Min(follow, -closing * closing / (2 * (l.Gap - StandstillGap * 0.6f)) * 1.15f + 0.3f);
-            if (l.Gap < StandstillGap && l.Speed < 0.5f) follow = MathF.Min(follow, -1.5f);
+            float follow = 0.10f * (gap - gapWanted) + 0.55f * (leadSpeed - speed);
+            // Never closer than what braking in time can still handle (with no dead zone inside StandstillGap).
+            float closing = speed - leadSpeed;
+            if (closing > 0)
+            {
+                float stopRoom = gap - StandstillGap * 0.6f;
+                if (stopRoom <= 0.5f) follow = -MaxDeceleration;
+                else
+                {
+                    float neededDecel = -closing * closing / (2 * stopRoom) * 1.15f;
+                    if (gap < gapWanted || neededDecel < -0.4f) follow = MathF.Min(follow, neededDecel);
+                }
+            }
+            if (gap < StandstillGap && (closing > -0.2f || leadSpeed < 0.5f)) follow = MathF.Min(follow, -MathF.Max(1.5f, MathF.Max(0f, closing) * 1.2f));
             follow = Math.Clamp(follow, -MaxDeceleration, MaxAcceleration);
-            if (follow < wanted) { wanted = follow; limiter = SpeedLimiter.Vehicle; target = MathF.Min(target, MathF.Max(0, l.Speed)); }
+            if (follow < wanted) { wanted = follow; limiter = SpeedLimiter.Vehicle; target = MathF.Min(target, leadSpeed); }
         }
 
         // 4. The pedals.
@@ -138,13 +158,14 @@ public sealed class SpeedKeeper
         float throttle = 0, brake = 0;
         if (_braking)
         {
-            // learn what this truck's brake really does (load, trailer), within limits
-            if (_brake > 0.02f) _brakeTrim = Math.Clamp(_brakeTrim + 0.02f * (_acceleration - wanted) * dt, -0.05f, 0.10f);
-            brake = Math.Clamp((-wanted - CoastDeceleration) / AccelerationPerBrake + _brakeTrim, 0.01f, 0.7f);
+            // Learn what this truck's brake really does (heavy load / trailer) while actually decelerating (never at standstill or under throttle override).
+            if (_brake > 0.02f && speed > 2.0f && !throttleOverride) _brakeTrim = Math.Clamp(_brakeTrim + 0.06f * (_acceleration - wanted) * dt, -0.08f, 0.35f);
+            // Cap at 0.85 so the driver's own brake press always has headroom below InputBrake = 1.0 to trigger takeover.
+            brake = Math.Clamp((-wanted - CoastDeceleration) / AccelerationPerBrake + _brakeTrim, 0.01f, 0.85f);
         }
         else
         {
-            _brakeTrim *= MathF.Exp(-dt / 20f);
+            _brakeTrim *= MathF.Exp(-dt / 120f);
             float shape = HoldShape(speed);
             throttle = Math.Clamp(_hold * shape + wanted / AccelerationPerThrottle, 0, 1);
             // The holding throttle follows what is left of the speed error near the target (hills, load, speed).
@@ -158,7 +179,8 @@ public sealed class SpeedKeeper
 
         // no jerks, and never both pedals
         _throttle += Math.Clamp(throttle - _throttle, -2.5f * dt, 1.0f * dt);
-        _brake += Math.Clamp(brake - _brake, -1.5f * dt, (wanted < -2f ? 2.5f : 0.8f) * dt);
+        float brakeUpRate = wanted < -3f ? 4.5f : wanted < -2f ? 2.5f : 0.8f;
+        _brake += Math.Clamp(brake - _brake, -1.5f * dt, brakeUpRate * dt);
         if (brake > 0) _throttle = MathF.Min(_throttle, MathF.Max(0, _throttle - 6f * dt));
         return new SpeedOutput(_brake > 0.005f ? 0 : _throttle, _throttle > 0.02f && brake <= 0 ? 0 : _brake, target, limiter, wanted);
     }

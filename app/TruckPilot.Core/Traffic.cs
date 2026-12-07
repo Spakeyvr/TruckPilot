@@ -37,9 +37,19 @@ public static class TrafficLogic
     /// <param name="offset">How far the truck is from the route's lane center right now (+ = right).</param>
     /// <param name="speed">The truck's speed, m/s.</param>
     /// <param name="rearOverhang">From the truck's reference point back to the end of its last trailer (at least <see cref="RearOverhang"/>).</param>
-    public static TrafficPicture Assess(LaneRoute route, float s, float offset, float speed, IReadOnlyList<RoadUser> users, float laneWidth = 4.5f, float rearOverhang = RearOverhang)
+    /// <param name="leftOffset">Physical lateral offset to the left adjacent lane (negative), or null to use -laneWidth.</param>
+    /// <param name="rightOffset">Physical lateral offset to the right adjacent lane (positive), or null to use +laneWidth.</param>
+    public static TrafficPicture Assess(LaneRoute route, float s, float offset, float speed, IReadOnlyList<RoadUser> users, float laneWidth = 4.5f, float rearOverhang = RearOverhang, float? leftOffset = null, float? rightOffset = null)
     {
+        if (route.Points.Count < 2) return TrafficPicture.Empty;
+        laneWidth = MathF.Max(laneWidth, 2.5f);
         rearOverhang = MathF.Max(rearOverhang, RearOverhang);
+        float leftCenter = leftOffset ?? -laneWidth;
+        float rightCenter = rightOffset ?? laneWidth;
+        float maxLat = MathF.Max(MathF.Abs(leftCenter), MathF.Abs(rightCenter)) + laneWidth * 1.2f;
+        var (startPt, startDir, startHeight) = route.Sample(route.StartS);
+        bool nearRouteStart = s - route.StartS < 70f;
+
         LeadVehicle? lead = null;
         int leadIndex = -1;
         Span<int> blocker = [-1, -1];
@@ -47,38 +57,77 @@ public static class TrafficLogic
         for (int i = 0; i < users.Count; i++)
         {
             var u = users[i];
-            if (route.Project(u.Position, s - 70f, s + 280f, laneWidth * 2.2f) is not var (us, lateral, direction, height)) continue;
+            float us, lateral, height;
+            Vector2 direction;
+            if (route.Project(u.Position, s - 70f, s + 280f, maxLat) is var (ps, plat, pdir, ph))
+            {
+                us = ps; lateral = plat; direction = pdir; height = ph;
+            }
+            else if (nearRouteStart)
+            {
+                // Fallback behind a freshly started route (e.g. just engaged or started a lane change near s = 0)
+                // so fast-approaching rear traffic is not dropped.
+                var rel = u.Position - startPt;
+                float back = Vector2.Dot(rel, startDir);
+                if (back > 0.5f || back < -70f) continue;
+                lateral = startDir.X * rel.Y - startDir.Y * rel.X;
+                if (MathF.Abs(lateral) > maxLat) continue;
+                us = route.StartS + back;
+                direction = startDir;
+                height = startHeight;
+            }
+            else continue;
+
             if (MathF.Abs(u.Height - height) > 4f) continue;                        // on a bridge above, or a road below
             float along = Vector2.Dot(u.Forward, direction);
-            float v = u.Speed * along;                                              // its speed along our route
-            float half = MathF.Max(u.Length, 2f) / 2, halfWidth = MathF.Max(u.Width, 1f) / 2;
-            float gapAhead = us - half - (s + FrontOverhang);                       // free road between our front and its rear
-            float gapBehind = s - rearOverhang - (us + half);                       // ... between its front and our rear
+            bool speedKnown = float.IsFinite(u.Speed);
+            float v = speedKnown ? u.Speed * along : 0f;                            // conservative 0 if speed could not be read
+            float half = MathF.Max(u.Length, 2f) / 2, rawHalfWidth = MathF.Max(u.Width, 1f) / 2;
+            // Account for yaw swing when a vehicle/trailer is turning across the lane (never shrink below rawHalfWidth).
+            float sinYaw = MathF.Sqrt(MathF.Max(0f, 1f - Math.Clamp(along, -1f, 1f) * Math.Clamp(along, -1f, 1f)));
+            float halfWidth = MathF.Max(rawHalfWidth, MathF.Min(rawHalfWidth + half * sinYaw * 0.7f, MathF.Max(rawHalfWidth, half)));
+            float halfLength = MathF.Max(rawHalfWidth, half * MathF.Abs(along) + rawHalfWidth * sinYaw);
+            float gapAhead = us - halfLength - (s + FrontOverhang);                 // free road between our front and its rear
+            float gapBehind = s - rearOverhang - (us + halfLength);                 // ... between its front and our rear
 
             // In the way: its body reaches into the strip the truck is going to drive along (the middle of the
-            // route's lane), or, close by, the strip straight ahead of where the truck is now.
-            bool inWay = MathF.Abs(lateral) - halfWidth < Corridor || (gapAhead < 40f && MathF.Abs(lateral - offset) - halfWidth < Corridor);
-            if (inWay && along > 0.3f && us > s + 1f)
+            // route's lane), or the strip straight ahead of where the truck is right now (extended during a lane change).
+            float currentLaneLookahead = MathF.Max(40f, speed * 3.5f);
+            bool inTarget = MathF.Abs(lateral) - halfWidth < Corridor;
+            bool inCurrent = gapAhead < currentLaneLookahead && MathF.Abs(lateral - offset) - halfWidth < Corridor;
+            if ((inTarget || inCurrent) && us > s + 1f)
             {
-                float gap = MathF.Max(gapAhead, 0.1f);
-                if (lead is not LeadVehicle l || gap < l.Gap) { lead = new LeadVehicle(gap, v); leadIndex = i; }
+                bool followable = along > 0.3f;
+                // Also brake for crossing, turning, sideways, or oncoming obstacles in either the target lane or current lane.
+                bool inTargetTight = MathF.Abs(lateral) - halfWidth < Corridor * 0.85f;
+                bool inCurrentTight = MathF.Abs(lateral - offset) - halfWidth < Corridor * 0.85f;
+                bool obstacle = !followable && gapAhead < MathF.Max(60f, speed * 4f) && (inTargetTight || (MathF.Abs(offset) > 1.2f && inCurrentTight));
+                if (followable || obstacle)
+                {
+                    float gap = MathF.Max(gapAhead, 0.1f);
+                    float leadV = followable ? MathF.Max(0f, v) : 0f;
+                    if (lead is not LeadVehicle l || gap < l.Gap) { lead = new LeadVehicle(gap, leadV); leadIndex = i; }
+                }
             }
 
             // Lanes next to the truck: who is in the strip the truck would move into?
             for (int k = 0; k < 2; k++)
             {
-                int side = k == 0 ? -1 : 1;
-                if (MathF.Abs(lateral - side * laneWidth) - halfWidth >= Corridor) continue;
+                float laneCenter = k == 0 ? leftCenter : rightCenter;
+                if (MathF.Abs(lateral - laneCenter) - halfWidth >= Corridor) continue;
                 bool blocks; float distance;
                 if (gapAhead >= 0)
                 {
                     distance = gapAhead;
-                    blocks = along > 0.3f ? gapAhead < 5f + 0.3f * speed + MathF.Max(0, speed - v) * 3f : gapAhead < 60f;
+                    blocks = !speedKnown ? gapAhead < 60f
+                           : along > 0.3f ? gapAhead < 5f + 0.3f * speed + MathF.Max(0, speed - v) * 3f
+                           : gapAhead < 60f;
                 }
                 else if (gapBehind >= 0)
                 {
                     distance = gapBehind;
-                    blocks = gapBehind < 4f + 0.3f * MathF.Max(v, 0) + MathF.Max(0, v - speed) * 4f;       // more room for one catching up
+                    blocks = !speedKnown ? gapBehind < 40f
+                           : gapBehind < 4f + 0.3f * MathF.Max(v, 0) + MathF.Max(0, v - speed) * 4f;       // more room for one catching up
                 }
                 else { distance = 0; blocks = true; }                                                       // alongside
                 if (blocks && distance < blockerDistance[k]) { blockerDistance[k] = distance; blocker[k] = i; }

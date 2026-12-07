@@ -9,7 +9,7 @@
     <InvariantGlobalization>true</InvariantGlobalization>
     <AssemblyName>TruckPilot</AssemblyName>
     <RootNamespace>TruckPilot.App</RootNamespace>
-    <Version>0.2.0</Version>
+    <Version>1.0.0</Version>
     <!-- no designer here: properties of the painted controls are never serialized -->
     <NoWarn>$(NoWarn);WFO1000</NoWarn>
     <ApplicationIcon>app.ico</ApplicationIcon>

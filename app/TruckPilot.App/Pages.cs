@@ -319,6 +319,11 @@ internal sealed class DrivingPage : Page
         var follow = new Segmented(["Near", "Normal", "Far"], (int)s.Following);
         follow.Changed += i => Settings.Update(x => x.Following = (FollowDistance)i);
         speed.Add(new Row("Following distance", "The gap kept to the vehicle ahead: 1.6, 2.2 or 3 seconds.", follow));
+
+        var safety = Section("Driver monitoring");
+        var nag = new Toggle(s.HandsOnWheelNag);
+        nag.Changed += on => Settings.Update(x => x.HandsOnWheelNag = on);
+        safety.Add(new Row("Hands-on-wheel reminder", "Simulates Autopilot's \"Apply slight turning force to steering wheel\" alert. Rest light pressure on the wheel or adjust set speed to clear it.", nag));
     }
 }
 
@@ -339,7 +344,7 @@ internal sealed class SoundPage : Page
         card.Add(new Row("Volume", null, volume));
         var play = new UiButton("Play");
         int next = 0;
-        SoundEvent[] samples = [SoundEvent.Engage, SoundEvent.NoaEngage, SoundEvent.Disengage, SoundEvent.TakeOver];
+        SoundEvent[] samples = [SoundEvent.Engage, SoundEvent.NoaEngage, SoundEvent.NagBeep, SoundEvent.Disengage, SoundEvent.TakeOver];
         play.Click += (_, _) => { Sounds.Play(samples[next]); next = (next + 1) % samples.Length; };
         card.Add(new Row("Try the sounds", "Plays them one after another.", play));
         var open = new UiButton("Open folder");

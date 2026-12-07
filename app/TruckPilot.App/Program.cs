@@ -32,7 +32,7 @@ internal static class Program
 
         string gameDir = GameFolder.Find() ?? DefaultGameDir;
         var gameMap = new GameMap();
-        gameMap.LoadArchive(Path.Combine(gameDir, "base_map.scs"));
+        gameMap.LoadGame(gameDir);
         LaneMap lanes;
         using (var defs = new GameDefs(gameDir)) lanes = new LaneMap(gameMap, defs);
 
@@ -63,8 +63,15 @@ internal static class Program
             }
             state.RoutePoints = keeper.Route?.Points.ToArray() ?? [];
             state.RouteHeights = keeper.Route?.Heights.ToArray() ?? [];
+            state.OnHighway = state.Lane.HasLane && keeper.Route is LaneRoute rHw && rHw.IsHighwayAt(state.Lane.S);
+            state.ShowPathPlanner = state.Engaged && state.OnHighway && args.Contains("N") && !args.Contains("LANELINES");
             Autopilot.FillPath(state, keeper);
-            if (args.Any(a => a == "N")) { state.NoaOn = state.Engaged; state.Maneuver = "Exit right in 1.2 km"; state.NavStatus = "Route to Dfh, Berlin  ·  47.8 km"; }
+            if (args.Any(a => a == "N")) { state.NoaOn = state.ShowPathPlanner; state.Maneuver = "Exit right in 1.2 km"; state.NavStatus = "Route to Dfh, Berlin  ·  47.8 km"; }
+            if (args.Any(a => a == "TAKEOVER")) { state.Engaged = false; state.TakeOverNow = true; state.TakeOverReason = "Turn left ahead — steer manually"; }
+            if (args.Any(a => a == "NAG1")) state.NagStage = 1;
+            if (args.Any(a => a == "NAG2")) state.NagStage = 2;
+            if (args.Any(a => a == "NAG3")) state.NagStage = 3;
+            if (args.Any(a => a == "NAG3RED")) { state.NagStage = 3; state.NagRed = true; }
             if (args.Length >= 8 && args[7] == "T" && keeper.Route is LaneRoute route)
             {
                 var list = new List<ShownVehicle>();
@@ -98,9 +105,11 @@ internal static class Program
                 var tf = new Vector2(f.X * c + f.Y * sn, -f.X * sn + f.Y * c);
                 state.Trailers = [new ShownTrailer(kingpin - tf * shape.Hook, state.Height, tf, shape)];
             }
+            float? blendOverride = args.FirstOrDefault(a => a.StartsWith("BLEND=", StringComparison.Ordinal)) is string bArg
+                && float.TryParse(bArg["BLEND=".Length..], CultureInfo.InvariantCulture, out float bv) ? bv : null;
             using var bmp = new Bitmap(1280, 720, PixelFormat.Format24bppRgb);
             using (var g = Graphics.FromImage(bmp))
-            using (var view = new DriveView(lanes) { Instant = true, Colors = args.Contains("light") ? DriveView.Light : DriveView.Dark }) view.Draw(g, bmp.Width, bmp.Height, state);
+            using (var view = new DriveView(lanes) { Instant = true, OverridePathBlend = blendOverride, Colors = args.Contains("light") ? DriveView.Light : DriveView.Dark }) view.Draw(g, bmp.Width, bmp.Height, state);
             bmp.Save(args[1], ImageFormat.Png);
             return 0;
         }

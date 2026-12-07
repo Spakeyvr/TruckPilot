@@ -341,7 +341,7 @@ internal sealed class MainForm : Form
             try
             {
                 var gameMap = new GameMap();
-                gameMap.LoadArchive(Path.Combine(dir, "base_map.scs"));
+                gameMap.LoadGame(dir);
                 LaneMap lanes;
                 using (var defs = new GameDefs(dir)) lanes = new LaneMap(gameMap, defs);
                 BeginInvoke(() => Loaded(dir, lanes));
@@ -447,6 +447,13 @@ internal sealed class MainForm : Form
             else if (e.KeyCode == Keys.Escape && _fullscreen) { ToggleFullscreen(); e.Handled = true; }
         }
         base.OnKeyDown(e);
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        // Release the wheel motor BEFORE the window closes and returns focus to ETS2 so the game is not blocked by Exclusive priority.
+        _autopilot?.ReleaseWheel();
+        base.OnFormClosing(e);
     }
 
     protected override void Dispose(bool disposing)

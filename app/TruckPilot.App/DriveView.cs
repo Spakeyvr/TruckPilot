@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Numerics;
@@ -55,6 +56,8 @@ internal sealed class DriveView(LaneMap map) : IDisposable
         public required Vector2[] P;
         public required float[] H, W;
         public bool Dashed;
+        /// <summary>True on roads with no painted lane lines: drawn noticeably more faded when disengaged to show lower confidence.</summary>
+        public bool LowConfidence;
     }
 
     private List<Strip> _marks = new();
@@ -70,9 +73,28 @@ internal sealed class DriveView(LaneMap map) : IDisposable
     private float _spriteFocal;
     private TruckMesh? _spriteMesh;
 
-    // lane change display, eased in and out
+    // lane change display and normal-Autopilot <-> highway path-planner merge/split animation
     private float _changeShown;
+    private int _lastChangeDir;
+    private float _pathBlend; // 0 = two blue lane lines, 1 = merged centered blue path planner ribbon
+    /// <summary>Optional fixed blend override (0..1) for --snapshot previews of mid-transition frames.</summary>
+    public float? OverridePathBlend;
     private readonly List<(int What, float Distance)> _vehicleOrder = new();        // -1 = the truck, -2 - i = trailer i, else a vehicle
+    // smoothed truck-local trailer poses (eliminates suspension / frame-boundary jitter in the driving view)
+    private readonly List<(Vector2 Pos, Vector2 Fwd, float RelHeight, string Key)> _trailerPoses = new();
+    // velocity-compensated smoothed world poses for AI traffic vehicles (eliminates async-read & heading/height jitter with zero steady-state lag)
+    private sealed class VehiclePose
+    {
+        public Vector2 Pos, Fwd, Vel, LastRawPos;
+        public float Height;
+        public long LastSeenDraw, LastTrafficSeq;
+        public double LastRawSimTime;
+    }
+    private readonly Dictionary<uint, VehiclePose> _vehiclePoses = new();
+    private readonly List<(Vector2 Pos, Vector2 Fwd, float Height)> _drawnVehicles = new();
+    private readonly List<uint> _staleVehicleIds = new();
+    private long _drawTick;
+    private double _lastDrawWall, _lastDrawSim;
 
     /// <summary>The line about the keys at the bottom.</summary>
     public bool ShowKeyHint = true;
@@ -80,6 +102,10 @@ internal sealed class DriveView(LaneMap map) : IDisposable
     /// <summary>Show everything at full strength at once instead of easing it in (for single pictures).</summary>
     public bool Instant;
 
+    // per-frame followed lane boundaries (used to hide gray markings directly underneath active blue lane lines)
+    private Vector2[] _followedLeft = [], _followedRight = [];
+    private Vector2 _followedMin, _followedMax;
+    private float _followedLeftGrayScale = 1f, _followedRightGrayScale = 1f;
     // per-frame camera
     private Vector2 _pos, _fwd, _right;
     private float _height, _focal, _cx, _cy, _sin, _cos;
@@ -124,10 +150,11 @@ internal sealed class DriveView(LaneMap map) : IDisposable
     {
         g.SmoothingMode = SmoothingMode.AntiAlias;
         _pos = s.Position; _fwd = s.Forward; _right = new Vector2(-_fwd.Y, _fwd.X);
-        // Ground level of the picture: the lane data under the truck, smoothed. Junction pieces are stored flat, so
-        // using the truck's own height would make it seem to float or sink a little on slopes.
-        float ground = s.Lane.HasLane && s.RouteHeights.Length == s.RoutePoints.Length && s.RoutePoints.Length > 0 ? s.RouteHeights[NearestRouteIndex(s)] : s.Height;
-        _height = MathF.Abs(ground - _height) > 4f ? ground : _height + (ground - _height) * 0.08f;
+        // Ground level of the picture: the exact interpolated route height at the truck's S, tracking smoothly without multi-meter hill lag.
+        float ground = s.Lane.HasLane && float.IsFinite(s.RouteGroundHeight) ? s.RouteGroundHeight
+            : s.Lane.HasLane && s.RouteHeights.Length == s.RoutePoints.Length && s.RoutePoints.Length > 0 ? s.RouteHeights[RouteIndexFor(s)]
+            : s.Height;
+        _height = Instant || MathF.Abs(ground - _height) > 2.5f ? ground : _height + (ground - _height) * 0.35f;
         _camera = s.Connected && s.Trailers.Length > 0 ? Towing : Solo;
         float pitch = _camera.PitchDegrees * MathF.PI / 180f;
         _sin = MathF.Sin(pitch); _cos = MathF.Cos(pitch);
@@ -135,14 +162,36 @@ internal sealed class DriveView(LaneMap map) : IDisposable
         _cx = width / 2f; _cy = height * _camera.Center;
         g.Clear(Back);
 
+        double wallNow = Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
+        float wallDt = _lastDrawWall > 0 ? Math.Clamp((float)(wallNow - _lastDrawWall), 0.001f, 0.05f) : 0.016f;
+        _lastDrawWall = wallNow;
+
         if (s.Connected)
         {
             RefreshScene(s);
             bool changing = s.Engaged && s.Lane.LaneChange != 0;
-            _changeShown = Instant ? (changing ? 1 : 0) : _changeShown + ((changing ? 1f : 0f) - _changeShown) * 0.14f;
+            if (changing) _lastChangeDir = s.Lane.LaneChange;
+            _changeShown = Instant ? (changing ? 1 : 0) : _changeShown + ((changing ? 1f : 0f) - _changeShown) * (1f - MathF.Exp(-wallDt / 0.11f));
+            if (_changeShown < 0.01f && !changing) _lastChangeDir = 0;
+
+            float pathTarget = s.Engaged && s.ShowPathPlanner ? 1f : 0f;
+            if (OverridePathBlend is float ov) _pathBlend = Math.Clamp(ov, 0f, 1f);
+            else if (!s.Engaged) _pathBlend = 0f;
+            else if (Instant) _pathBlend = pathTarget;
+            else
+            {
+                // Deliberate ~0.70 s linear progress (eased with cubic smoothstep when drawing) so the two blue lines
+                // visibly glide together into the path planner and split back out onto the lane lines.
+                float step = wallDt / 0.70f;
+                _pathBlend = _pathBlend < pathTarget
+                    ? MathF.Min(pathTarget, _pathBlend + step)
+                    : MathF.Max(pathTarget, _pathBlend - step);
+            }
+
             if (_changeShown > 0.02f) DrawLaneBand(g, s);
-            foreach (var m in _marks) DrawMark(g, m);
-            if (s.Engaged) DrawPath(g, s);
+            PrepareFollowedBoundaries(s);
+            foreach (var m in _marks) DrawMark(g, m, !s.Engaged && m.LowConfidence);
+            if (s.Engaged) DrawAutopilotGuidance(g, s);
             if (_changeShown > 0.02f) DrawGhost(g, s);
         }
         // The truck, its trailers and the vehicles around it, farthest from the viewer first so nearer ones cover them.
@@ -151,23 +200,34 @@ internal sealed class DriveView(LaneMap map) : IDisposable
         _vehicleOrder.Add((-1, camera.LengthSquared()));
         if (s.Connected)
         {
-            for (int i = 0; i < s.Trailers.Length; i++)
+            UpdateTrailerPoses(s);
+            for (int i = 0; i < _trailerPoses.Count; i++)
             {
-                var t = s.Trailers[i];
-                var middle = t.Position + t.Forward * ((t.Shape.Front + t.Shape.Rear) / 2);
-                _vehicleOrder.Add((-2 - i, Vector3.DistanceSquared(ToTruck(middle, _height + t.Height - s.Height), camera)));
+                var tp = _trailerPoses[i];
+                var shape = s.Trailers[i].Shape;
+                var midXY = tp.Pos + tp.Fwd * ((shape.Front + shape.Rear) / 2);
+                _vehicleOrder.Add((-2 - i, Vector3.DistanceSquared(new Vector3(midXY.X, midXY.Y, tp.RelHeight), camera)));
             }
-            for (int i = 0; i < s.Vehicles.Length; i++) _vehicleOrder.Add((i, Vector3.DistanceSquared(ToTruck(s.Vehicles[i].Position, s.Vehicles[i].Height), camera)));
+            UpdateVehiclePoses(s, wallDt);
+            for (int i = 0; i < _drawnVehicles.Count; i++)
+            {
+                var vp = _drawnVehicles[i];
+                _vehicleOrder.Add((i, Vector3.DistanceSquared(ToTruck(vp.Pos, vp.Height), camera)));
+            }
         }
+        else { _trailerPoses.Clear(); _vehiclePoses.Clear(); _drawnVehicles.Clear(); _lastDrawWall = _lastDrawSim = 0; }
         _vehicleOrder.Sort(static (a, b) => b.Distance.CompareTo(a.Distance));
         foreach (var (what, _) in _vehicleOrder)
         {
             if (what == -1) DrawTruck(g, s);
             else if (what <= -2) DrawTrailer(g, s, -2 - what, camera);
-            else DrawVehicle(g, s.Vehicles[what], camera);
+            else DrawVehicle(g, s.Vehicles[what], _drawnVehicles[what], camera);
         }
-        if (s.Connected && s.Engaged && s.Signal != 0 && (s.Lane.LaneChange != 0 || s.SignalWaiting)) DrawSignal(g, s);
+        if (s.Connected && s.Engaged && s.Signal != 0 && (s.Lane.LaneChange == s.Signal || (s.Lane.LaneChange == 0 && s.SignalWaiting))) DrawSignal(g, s);
+        if (s.Connected && s.Engaged && s.NagStage >= 2 && !s.TakeOverNow) DrawNagGlow(g, width, height, s);
         DrawHud(g, width, height, s);
+        if (s.Connected && s.Engaged && s.NagStage > 0 && !s.TakeOverNow) DrawNagCard(g, width, s);
+        if (s.Connected && s.TakeOverNow) DrawTakeOverOverlay(g, width, height, s);
     }
 
     public void Dispose() => _sprite?.Dispose();
@@ -189,7 +249,7 @@ internal sealed class DriveView(LaneMap map) : IDisposable
         Vector2[] corridor; float[] corridorHeights; float full, zero;
         if (s.Lane.HasLane && s.RoutePoints.Length >= 2)
         {
-            int nearest = NearestRouteIndex(s);
+            int nearest = RouteIndexFor(s);
             int from = nearest, to = nearest; float back = 0, ahead = 0;
             while (from > 0 && back < 60f) { back += Vector2.Distance(s.RoutePoints[from], s.RoutePoints[from - 1]); from--; }
             while (to < s.RoutePoints.Length - 1 && ahead < 260f) { ahead += Vector2.Distance(s.RoutePoints[to], s.RoutePoints[to + 1]); to++; }
@@ -233,19 +293,32 @@ internal sealed class DriveView(LaneMap map) : IDisposable
             if (lane.Prefab != null) prefabs.Add(lane.Prefab);
         }
 
-        const float W = LaneLayout.LaneWidth;
         foreach (var road in map.RoadsNear(center.X, center.Y, radius))
         {
             if (!Touches(road.Min - new Vector2(20), road.Max + new Vector2(20))) continue;
-            var slots = road.Slots.Where(x => x.Drivable).OrderBy(x => x.Offset).ToList();
-            if (slots.Count == 0 || Weights(road.Points, road.Heights) is not float[] w) continue;
-            void Line(float lateral, bool dashed) => marks.Add(new Strip { P = road.Offset(lateral), H = road.Heights, W = w, Dashed = dashed });
-            Line(slots[0].Offset - W / 2, false);
-            Line(slots[^1].Offset + W / 2, false);
-            for (int i = 0; i + 1 < slots.Count; i++)
+            var ordered = Enumerable.Range(0, road.Slots.Length)
+                .Where(i => road.Slots[i].Drivable)
+                .OrderBy(i => road.Slots[i].Offset)
+                .ToList();
+            if (ordered.Count == 0 || Weights(road.Points, road.Heights) is not float[] w) continue;
+            bool lowConfidence = !road.HasLaneLines;
+            void Line(float startLat, float endLat, bool dashed) =>
+                marks.Add(new Strip { P = road.Offset(startLat, endLat), H = road.Heights, W = w, Dashed = dashed, LowConfidence = lowConfidence });
+            int first = ordered[0], last = ordered[^1];
+            Line(road.StartOffset(first) - road.Slots[first].Width / 2, road.Slots[first].Offset - road.Slots[first].Width / 2, false);
+            Line(road.StartOffset(last) + road.Slots[last].Width / 2, road.Slots[last].Offset + road.Slots[last].Width / 2, false);
+            for (int i = 0; i + 1 < ordered.Count; i++)
             {
-                if (slots[i + 1].Offset - slots[i].Offset > W + 0.3f) { Line(slots[i].Offset + W / 2, false); Line(slots[i + 1].Offset - W / 2, false); }
-                else Line((slots[i].Offset + slots[i + 1].Offset) / 2, slots[i].WithItem == slots[i + 1].WithItem);
+                int a = ordered[i], b = ordered[i + 1];
+                float halfA = road.Slots[a].Width / 2, halfB = road.Slots[b].Width / 2;
+                float startA = road.StartOffset(a), startB = road.StartOffset(b);
+                float endA = road.Slots[a].Offset, endB = road.Slots[b].Offset;
+                if (endB - endA > halfA + halfB + 0.3f || startB - startA > halfA + halfB + 0.3f)
+                {
+                    Line(startA + halfA, endA + halfA, false);
+                    Line(startB - halfB, endB - halfB, false);
+                }
+                else Line((startA + startB) / 2, (endA + endB) / 2, road.Slots[a].WithItem == road.Slots[b].WithItem);
             }
         }
 
@@ -316,11 +389,16 @@ internal sealed class DriveView(LaneMap map) : IDisposable
                         for (int k = 0; k + 1 < bp.Length; k++)
                         {
                             var seg = bp[k + 1] - bp[k];
-                            float t = Vector2.Dot(q - bp[k], seg) / seg.LengthSquared();
+                            float len2 = seg.LengthSquared();
+                            if (len2 < 1e-6f) continue;
+                            float t = Vector2.Dot(q - bp[k], seg) / len2;
                             if ((k == 0 && t < 0.001f) || (k == bp.Length - 2 && t > 0.999f)) continue;      // beyond that path's end
                             t = Math.Clamp(t, 0, 1);
+                            // Ignore curves on a different vertical deck (multi-level stack interchanges / flyovers).
+                            float bh = b.Heights[k] + (b.Heights[k + 1] - b.Heights[k]) * t;
+                            if (MathF.Abs(bh - hs[i]) > 3.5f) continue;
                             float d = Vector2.Distance(q, bp[k] + seg * t);
-                            if (d < nearest) { nearest = d; nearestDot = Vector2.Dot(Vector2.Normalize(seg), dir); nearestLane = b; }
+                            if (d < nearest) { nearest = d; nearestDot = Vector2.Dot(seg / MathF.Sqrt(len2), dir); nearestLane = b; }
                         }
                     }
                     int kind;
@@ -339,15 +417,18 @@ internal sealed class DriveView(LaneMap map) : IDisposable
 
     // ---- drawing --------------------------------------------------------------------------------------------
 
-    /// <summary>A painted line; dashed lines are 6 m paint, 9 m gap.</summary>
-    private void DrawMark(Graphics g, Strip m)
+    /// <summary>A painted line; dashed lines are 6 m paint, 9 m gap. Faded when low-confidence and disengaged.</summary>
+    private void DrawMark(Graphics g, Strip m, bool faded = false)
     {
+        float fadeScale = faded ? 0.32f : 1f;
+        bool checkFollowed = _followedLeft.Length >= 2 && (_followedLeftGrayScale < 0.99f || _followedRightGrayScale < 0.99f) && StripTouchesFollowed(m);
         float along = 0;
         for (int i = 0; i + 1 < m.P.Length; i++)
         {
             var a = m.P[i]; var b = m.P[i + 1];
             float len = Vector2.Distance(a, b);
-            float weight = (m.W[i] + m.W[i + 1]) / 2;
+            float segFade = checkFollowed ? GrayScaleAt((a + b) * 0.5f) : 1f;
+            float weight = (m.W[i] + m.W[i + 1]) / 2 * fadeScale * segFade;
             if (weight > 0.02f && len > 0.001f)
             {
                 float ha = m.H[i], hb = m.H[i + 1];
@@ -390,13 +471,22 @@ internal sealed class DriveView(LaneMap map) : IDisposable
         if (pts.Length < 2 || hs.Length != pts.Length) return null;
         var left = new List<PointF>(pts.Length * 2);
         var right = new List<PointF>(pts.Length);
+        Vector2 lastDir = _fwd;
         for (int i = 0; i < pts.Length; i++)
         {
-            var dir = Vector2.Normalize(i + 1 < pts.Length ? pts[i + 1] - pts[i] : pts[i] - pts[i - 1]);
+            var delta = i + 1 < pts.Length ? pts[i + 1] - pts[i] : pts[i] - pts[i - 1];
+            if (delta.LengthSquared() < 1e-6f)
+            {
+                if (i > 0 && (pts[i] - pts[i - 1]).LengthSquared() >= 1e-6f) delta = pts[i] - pts[i - 1];
+                else if (i + 1 < pts.Length) continue;
+                else delta = lastDir;
+            }
+            var dir = delta.LengthSquared() >= 1e-6f ? Vector2.Normalize(delta) : lastDir;
+            lastDir = dir;
             var n = new Vector2(-dir.Y, dir.X) * halfWidth;
             var l = ToCamera(ToTruck(pts[i] - n, hs[i] + lift));
             var r = ToCamera(ToTruck(pts[i] + n, hs[i] + lift));
-            if (l.Z < Near || r.Z < Near) continue;
+            if (!float.IsFinite(l.Z) || !float.IsFinite(r.Z) || l.Z < Near || r.Z < Near) continue;
             if ((l.Z + r.Z) / 2 > Far) break;
             left.Add(Project(l)); right.Add(Project(r));
         }
@@ -421,10 +511,297 @@ internal sealed class DriveView(LaneMap map) : IDisposable
         g.FillPolygon(brush, outline);
     }
 
-    /// <summary>The path the truck is going to drive: a narrow blue band that starts under the truck.</summary>
-    private void DrawPath(Graphics g, DriveState s)
+    /// <summary>
+    /// Computes the left and right boundary polylines of the lane Autopilot is currently following so underlying gray
+    /// road markings are hidden while the blue lane lines sit on top of them, smoothly revealing as the blue lines
+    /// detach and merge into the NoA path planner.
+    /// </summary>
+    private void PrepareFollowedBoundaries(DriveState s)
     {
-        if (s.PathPoints.Length > 3 && Ribbon(s.PathPoints[1..], s.PathHeights[1..], 0.36f, 0.03f) is PointF[] outline) FillFading(g, outline, Blue, 1f, 0.55f);     // from the truck's nose on
+        if (!s.Engaged || s.LanePoints.Length < 2)
+        {
+            _followedLeft = _followedRight = [];
+            _followedLeftGrayScale = _followedRightGrayScale = 1f;
+            return;
+        }
+
+        float b = Math.Clamp(_pathBlend, 0f, 1f);
+        float u = b * b * (3f - 2f * b);
+        // Hidden (0) while the two blue lane lines sit on the lane boundaries; smoothly fades back to 1 as they peel inward into NoA.
+        float baseGray = Math.Clamp(u * 1.6f, 0f, 1f);
+        bool changing = _changeShown > 0.05f && _lastChangeDir != 0;
+        int crossedSide = changing ? -_lastChangeDir : 0;
+        _followedLeftGrayScale = crossedSide == -1 ? MathF.Min(baseGray, 1f - _changeShown) : baseGray;
+        _followedRightGrayScale = crossedSide == 1 ? MathF.Min(baseGray, 1f - _changeShown) : baseGray;
+
+        if (_followedLeftGrayScale >= 0.99f && _followedRightGrayScale >= 0.99f)
+        {
+            _followedLeft = _followedRight = [];
+            return;
+        }
+
+        var pts = s.LanePoints;
+        float laneHalf = (s.Lane.Lane?.Width ?? LaneLayout.LaneWidth) / 2f;
+        var left = new Vector2[pts.Length];
+        var right = new Vector2[pts.Length];
+        var min = new Vector2(float.MaxValue);
+        var max = new Vector2(float.MinValue);
+        Vector2 lastDir = _fwd;
+        for (int i = 0; i < pts.Length; i++)
+        {
+            var delta = i + 1 < pts.Length ? pts[i + 1] - pts[i] : pts[i] - pts[i - 1];
+            if (delta.LengthSquared() < 1e-6f && i > 0) delta = pts[i] - pts[i - 1];
+            var dir = delta.LengthSquared() >= 1e-6f ? Vector2.Normalize(delta) : lastDir;
+            lastDir = dir;
+            var n = new Vector2(-dir.Y, dir.X) * laneHalf;
+            var l = pts[i] - n;
+            var r = pts[i] + n;
+            left[i] = l;
+            right[i] = r;
+            min = Vector2.Min(min, Vector2.Min(l, r));
+            max = Vector2.Max(max, Vector2.Max(l, r));
+        }
+        _followedLeft = left;
+        _followedRight = right;
+        _followedMin = min - new Vector2(1.5f);
+        _followedMax = max + new Vector2(1.5f);
+    }
+
+    private bool StripTouchesFollowed(Strip m)
+    {
+        for (int i = 0; i < m.P.Length; i++)
+        {
+            var p = m.P[i];
+            if (p.X >= _followedMin.X && p.X <= _followedMax.X && p.Y >= _followedMin.Y && p.Y <= _followedMax.Y) return true;
+        }
+        return false;
+    }
+
+    private float GrayScaleAt(Vector2 p)
+    {
+        if (p.X < _followedMin.X || p.X > _followedMax.X || p.Y < _followedMin.Y || p.Y > _followedMax.Y) return 1f;
+        const float thresh2 = 0.65f * 0.65f;
+        if (_followedLeftGrayScale < 0.99f && NearPolyline(p, _followedLeft, thresh2)) return _followedLeftGrayScale;
+        if (_followedRightGrayScale < 0.99f && NearPolyline(p, _followedRight, thresh2)) return _followedRightGrayScale;
+        return 1f;
+    }
+
+    private static bool NearPolyline(Vector2 p, Vector2[] line, float maxDistSq)
+    {
+        for (int i = 0; i + 1 < line.Length; i++)
+        {
+            var ab = line[i + 1] - line[i];
+            float len2 = ab.LengthSquared();
+            if (len2 < 1e-6f) continue;
+            float t = Math.Clamp(Vector2.Dot(p - line[i], ab) / len2, 0f, 1f);
+            if (Vector2.DistanceSquared(p, line[i] + ab * t) <= maxDistSq) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Draws Autopilot's blue guidance with Tesla's merge/split animation:
+    /// - Off-highway / normal Autopilot (_pathBlend = 0): two blue lines sitting directly on the left &amp; right
+    ///   lane lines being followed.
+    /// - Transitioning AP -&gt; NoA (_pathBlend: 0 -&gt; 1): the two blue lines detach (leaving gray lane lines underneath)
+    ///   and smoothly glide together into the single centered blue path planner ribbon.
+    /// - Transitioning NoA -&gt; AP (_pathBlend: 1 -&gt; 0): the single blue path splits cleanly back into the two lane lines.
+    /// - During any lane change: the lane line being crossed is rendered dashed (with clear gaps between dashes).
+    /// </summary>
+    private void DrawAutopilotGuidance(Graphics g, DriveState s)
+    {
+        float b = Math.Clamp(_pathBlend, 0f, 1f);
+        float u = b * b * (3f - 2f * b); // cubic ease-in-out
+        bool changing = _changeShown > 0.05f && _lastChangeDir != 0;
+        int crossedSide = changing ? -_lastChangeDir : 0; // -1 = left edge of target lane, +1 = right edge
+
+        // Fully merged NoA path planner (u >= 0.995)
+        if (u >= 0.995f)
+        {
+            if (s.PathPoints.Length > 3 && Ribbon(s.PathPoints[1..], s.PathHeights[1..], 0.36f, 0.03f) is PointF[] outline)
+                FillFading(g, outline, Blue, 1f, 0.55f);
+            if (changing) DrawCrossedDashedLine(g, s, crossedSide, _changeShown);
+            return;
+        }
+
+        var lanePts = s.LanePoints;
+        var laneHs = s.LaneHeights;
+        if (lanePts.Length < 2 || laneHs.Length != lanePts.Length)
+        {
+            if (s.PathPoints.Length > 3 && Ribbon(s.PathPoints[1..], s.PathHeights[1..], 0.36f, 0.03f) is PointF[] fallback)
+                FillFading(g, fallback, Blue, 1f, 0.55f);
+            return;
+        }
+
+        int centerIdx = Math.Clamp(s.LaneCenterIndex >= 0 ? s.LaneCenterIndex : 0, 0, lanePts.Length - 1);
+        float laneHalf = (s.Lane.Lane?.Width ?? LaneLayout.LaneWidth) / 2f;
+        float sep = laneHalf * (1f - u);                              // smoothly glides from ±laneHalf -> 0 (or 0 -> ±laneHalf)
+        float coreHalf = 0.11f + (0.36f - 0.11f) * u * u;             // thickens into the 0.36 m path planner as the two lines fuse
+        float glowAlpha = 0.32f * (1f - u);
+        bool hasPath = s.PathPoints.Length > 3 && s.PathHeights.Length == s.PathPoints.Length;
+
+        // Smoothly pull the rear start of the two lines forward from behind the truck (-15 m) to the truck's nose as u -> 1.
+        float startF = (centerIdx + 0.67f) * u;
+        int startIdx = Math.Clamp((int)MathF.Floor(startF), 0, Math.Max(0, lanePts.Length - 2));
+        float startFrac = startF - startIdx;
+        int count = lanePts.Length - startIdx;
+        if (count < 2) return;
+
+        var leftPts = new Vector2[count];
+        var rightPts = new Vector2[count];
+        var baseHs = new float[count];
+        Vector2 lastDir = _fwd;
+
+        for (int k = 0; k < count; k++)
+        {
+            int idx = startIdx + k;
+            Vector2 pLane;
+            float hLane;
+            float distAhead;
+            if (k == 0 && startFrac > 0.001f && idx + 1 < lanePts.Length)
+            {
+                pLane = Vector2.Lerp(lanePts[idx], lanePts[idx + 1], startFrac);
+                hLane = laneHs[idx] + (laneHs[idx + 1] - laneHs[idx]) * startFrac;
+                distAhead = (idx + startFrac - centerIdx) * 3f;
+            }
+            else
+            {
+                pLane = lanePts[idx];
+                hLane = laneHs[idx];
+                distAhead = (idx - centerIdx) * 3f;
+            }
+
+            Vector2 basePt = pLane;
+            float baseH = hLane;
+            if (hasPath && u > 0.001f)
+            {
+                float pf = Math.Clamp(distAhead / 2f, 0f, s.PathPoints.Length - 1.001f);
+                int pi = (int)pf;
+                float frac = pf - pi;
+                var pPath = Vector2.Lerp(s.PathPoints[pi], s.PathPoints[pi + 1], frac);
+                float hPath = s.PathHeights[pi] + (s.PathHeights[pi + 1] - s.PathHeights[pi]) * frac;
+                basePt = Vector2.Lerp(pLane, pPath, u);
+                baseH = hLane + (hPath - hLane) * u;
+            }
+
+            var delta = idx + 1 < lanePts.Length ? lanePts[idx + 1] - lanePts[idx] : lanePts[idx] - lanePts[idx - 1];
+            if (delta.LengthSquared() < 1e-6f && idx > 0) delta = lanePts[idx] - lanePts[idx - 1];
+            var dir = delta.LengthSquared() >= 1e-6f ? Vector2.Normalize(delta) : lastDir;
+            lastDir = dir;
+            var n = new Vector2(-dir.Y, dir.X) * sep;
+            leftPts[k] = basePt - n;
+            rightPts[k] = basePt + n;
+            baseHs[k] = baseH;
+        }
+
+        // World-anchored start S for dashed crossing lines so dashes stay pinned to the asphalt as the truck moves.
+        float startS = s.Lane.S + (startIdx + startFrac - centerIdx) * 3f;
+
+        // Draw left (-1) and right (+1) animating blue lines.
+        // If changing lanes while near normal Autopilot (u < 0.35), make the crossed blue lane line itself dashed.
+        foreach (int side in (ReadOnlySpan<int>)[-1, 1])
+        {
+            var edge = side < 0 ? leftPts : rightPts;
+            if (changing && side == crossedSide && u < 0.35f)
+            {
+                DrawDashedRibbon(g, edge, baseHs, startS, coreHalf, glowAlpha, 1f);
+            }
+            else
+            {
+                if (glowAlpha > 0.02f && Ribbon(edge, baseHs, 0.24f, 0.025f) is PointF[] glow) FillFading(g, glow, Blue, glowAlpha, 0.55f);
+                if (Ribbon(edge, baseHs, coreHalf, 0.030f) is PointF[] core) FillFading(g, core, Blue, 0.96f + 0.04f * u, 0.58f);
+            }
+        }
+
+        // When mid-to-late in the merge during a lane change, also show the dashed blue crossing line on the crossed boundary.
+        if (changing && u >= 0.35f) DrawCrossedDashedLine(g, s, crossedSide, _changeShown * Math.Clamp((u - 0.35f) / 0.25f, 0f, 1f));
+    }
+
+    /// <summary>Draws the lane boundary being crossed during a lane change as a glowing dashed blue line (with gaps between).</summary>
+    private void DrawCrossedDashedLine(Graphics g, DriveState s, int side, float alpha)
+    {
+        var pts = s.LanePoints;
+        var hs = s.LaneHeights;
+        if (alpha < 0.03f || pts.Length < 2 || hs.Length != pts.Length) return;
+        float laneHalf = (s.Lane.Lane?.Width ?? LaneLayout.LaneWidth) / 2f;
+        var edge = new Vector2[pts.Length];
+        Vector2 lastDir = _fwd;
+        for (int i = 0; i < pts.Length; i++)
+        {
+            var delta = i + 1 < pts.Length ? pts[i + 1] - pts[i] : pts[i] - pts[i - 1];
+            if (delta.LengthSquared() < 1e-6f && i > 0) delta = pts[i] - pts[i - 1];
+            var dir = delta.LengthSquared() >= 1e-6f ? Vector2.Normalize(delta) : lastDir;
+            lastDir = dir;
+            edge[i] = pts[i] + new Vector2(-dir.Y, dir.X) * (side * laneHalf);
+        }
+        int centerIdx = Math.Clamp(s.LaneCenterIndex >= 0 ? s.LaneCenterIndex : 0, 0, pts.Length - 1);
+        float startS = s.Lane.S - centerIdx * 3f;
+        DrawDashedRibbon(g, edge, hs, startS, 0.12f, 0.28f * alpha, alpha);
+    }
+
+    /// <summary>Draws a perspective-correct dashed blue ribbon (5.0 m paint, 5.5 m gap) anchored to world distance.</summary>
+    private void DrawDashedRibbon(Graphics g, Vector2[] pts, float[] hs, float startS, float coreHalf, float glowAlpha, float alpha)
+    {
+        const float dashLen = 5.0f, period = 10.5f;
+        var runP = new List<Vector2>(8);
+        var runH = new List<float>(8);
+
+        void Flush()
+        {
+            if (runP.Count >= 2)
+            {
+                var pArr = runP.ToArray();
+                var hArr = runH.ToArray();
+                var midCam = ToCamera(ToTruck(pArr[pArr.Length / 2], hArr[hArr.Length / 2]));
+                float vis = midCam.Z >= Near ? Visibility(midCam.Z) : 0f;
+                if (vis > 0.03f)
+                {
+                    if (glowAlpha > 0.02f && Ribbon(pArr, hArr, coreHalf + 0.12f, 0.025f) is PointF[] glow)
+                    {
+                        using var gb = new SolidBrush(Color.FromArgb((int)Math.Clamp(glowAlpha * vis * 255, 0, 255), Blue));
+                        g.FillPolygon(gb, glow);
+                    }
+                    if (Ribbon(pArr, hArr, coreHalf, 0.030f) is PointF[] core)
+                    {
+                        using var cb = new SolidBrush(Color.FromArgb((int)Math.Clamp(0.95f * alpha * vis * 255, 0, 255), Blue));
+                        g.FillPolygon(cb, core);
+                    }
+                }
+            }
+            runP.Clear();
+            runH.Clear();
+        }
+
+        float along = 0f;
+        for (int i = 0; i + 1 < pts.Length; i++)
+        {
+            var a = pts[i]; var b = pts[i + 1];
+            float ha = hs[i], hb = hs[i + 1];
+            float len = Vector2.Distance(a, b);
+            if (len < 0.001f) continue;
+            float t = 0f;
+            while (t < len - 0.001f)
+            {
+                float phase = ((startS + along + t) % period + period) % period;
+                bool painted = phase < dashLen;
+                float step = MathF.Min(len - t, painted ? dashLen - phase : period - phase);
+                if (step < 0.001f) break;
+                if (painted)
+                {
+                    float u0 = t / len, u1 = MathF.Min(1f, (t + step) / len);
+                    var p0 = Vector2.Lerp(a, b, u0);
+                    float h0 = ha + (hb - ha) * u0;
+                    if (runP.Count == 0) { runP.Add(p0); runH.Add(h0); }
+                    runP.Add(Vector2.Lerp(a, b, u1));
+                    runH.Add(ha + (hb - ha) * u1);
+                    if (phase + step >= dashLen - 0.002f) Flush();
+                }
+                else Flush();
+                t += step;
+            }
+            along += len;
+        }
+        Flush();
     }
 
     /// <summary>During a lane change: the lane the truck is moving into, tinted blue over its whole width.</summary>
@@ -454,19 +831,21 @@ internal sealed class DriveView(LaneMap map) : IDisposable
     /// <summary>During a lane change: the outline of the truck where it is going to be in the new lane.</summary>
     private void DrawGhost(Graphics g, DriveState s)
     {
-        const int at = 5;                                     // the lane points start 15 m behind the truck, 3 m apart
-        if (s.LanePoints.Length < at + 2) return;
+        if (s.LanePoints.Length < 2) return;
+        int at = Math.Clamp(s.LaneCenterIndex >= 0 ? s.LaneCenterIndex : 5, 0, s.LanePoints.Length - 1);
         float strength = _changeShown * Math.Clamp((MathF.Abs(s.Lane.Offset) - 0.4f) / 1.2f, 0, 1);    // gone once the truck has arrived
         if (strength < 0.03f) return;
         var center = s.LanePoints[at];
-        var dir = Vector2.Normalize(s.LanePoints[at + 1] - s.LanePoints[at - 1]);
+        int i0 = Math.Max(0, at - 1), i1 = Math.Min(s.LanePoints.Length - 1, at + 1);
+        var delta = s.LanePoints[i1] - s.LanePoints[i0];
+        var dir = delta.LengthSquared() >= 1e-6f ? Vector2.Normalize(delta) : s.Forward;
         var side = new Vector2(-dir.Y, dir.X);
         var shape = Footprint(0.05f);
         var screen = new PointF[shape.Length];
         for (int i = 0; i < shape.Length; i++)
         {
             var c = ToCamera(ToTruck(center + side * shape[i].X + dir * shape[i].Y, s.LaneHeights[at] + 0.03f));
-            if (c.Z < Near) return;
+            if (!float.IsFinite(c.Z) || c.Z < Near) return;
             screen[i] = Project(c);
         }
         using var fill = new SolidBrush(Color.FromArgb((int)(26 * strength), Colors.Ghost));
@@ -478,45 +857,164 @@ internal sealed class DriveView(LaneMap map) : IDisposable
     /// <summary>The green circle with an arrow on the side the truck is going to move to.</summary>
     private void DrawSignal(Graphics g, DriveState s)
     {
-        const float W = LaneLayout.LaneWidth;
+        float W = s.Lane.Lane?.Width ?? LaneLayout.LaneWidth;
         int side = s.Signal;
         Vector3 ground;
-        if (s.LanePoints.Length >= 8)
+        if (s.LanePoints.Length >= 2)
         {
             // just outside the lane the truck is moving into, level with the truck's tail
-            var p = s.LanePoints[4];
-            var dir = Vector2.Normalize(s.LanePoints[5] - s.LanePoints[3]);
+            int at = Math.Clamp((s.LaneCenterIndex >= 0 ? s.LaneCenterIndex : 5) - 1, 0, s.LanePoints.Length - 1);
+            var p = s.LanePoints[at];
+            int i0 = Math.Max(0, at - 1), i1 = Math.Min(s.LanePoints.Length - 1, at + 1);
+            var delta = s.LanePoints[i1] - s.LanePoints[i0];
+            var dir = delta.LengthSquared() >= 1e-6f ? Vector2.Normalize(delta) : s.Forward;
             float outward = s.Lane.LaneChange != 0 ? W / 2 + 1.5f : W * 1.5f + 1.5f;
-            ground = ToTruck(p + new Vector2(-dir.Y, dir.X) * (side * outward), s.LaneHeights[4]);
+            ground = ToTruck(p + new Vector2(-dir.Y, dir.X) * (side * outward), s.LaneHeights[at]);
         }
         else ground = new Vector3(side * 9f, -3f, 0);
         var c = ToCamera(ground);
-        if (c.Z < Near) return;
-        var at = Project(c);
+        if (!float.IsFinite(c.Z) || c.Z < Near) return;
+        var atPt = Project(c);
         float r = Math.Clamp(_focal * 0.85f / c.Z, 12f, 34f);
         using var disc = new SolidBrush(Green);
-        g.FillEllipse(disc, at.X - r, at.Y - r, 2 * r, 2 * r);
+        g.FillEllipse(disc, atPt.X - r, atPt.Y - r, 2 * r, 2 * r);
         using var pen = new Pen(Color.White, r * 0.2f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
-        float tip = at.X + side * r * 0.5f, tail = at.X - side * r * 0.5f, head = r * 0.36f;
-        g.DrawLine(pen, tail, at.Y, tip, at.Y);
-        g.DrawLines(pen, [new PointF(tip - side * head, at.Y - head), new PointF(tip, at.Y), new PointF(tip - side * head, at.Y + head)]);
+        float tip = atPt.X + side * r * 0.5f, tail = atPt.X - side * r * 0.5f, head = r * 0.36f;
+        g.DrawLine(pen, tail, atPt.Y, tip, atPt.Y);
+        g.DrawLines(pen, [new PointF(tip - side * head, atPt.Y - head), new PointF(tip, atPt.Y), new PointF(tip - side * head, atPt.Y + head)]);
+    }
+
+    private static int RouteIndexFor(DriveState s)
+    {
+        if (s.RouteIndex >= 0 && s.RouteIndex < s.RoutePoints.Length) return s.RouteIndex;
+        return NearestRouteIndex(s);
     }
 
     private static int NearestRouteIndex(DriveState s)
     {
         int nearest = 0; float best = float.MaxValue;
+        bool hasHeights = s.RouteHeights.Length == s.RoutePoints.Length;
         for (int i = 0; i < s.RoutePoints.Length; i++)
         {
             float d = Vector2.DistanceSquared(s.RoutePoints[i], s.Position);
+            if (hasHeights) { float dh = s.RouteHeights[i] - s.Height; d += dh * dh * 25f; } // prefer same vertical deck on cloverleafs
             if (d < best) { best = d; nearest = i; }
         }
         return nearest;
     }
 
-    /// <summary>Another vehicle: a plain grey model of its type (red when it is in the way), fading out with distance.</summary>
-    private void DrawVehicle(Graphics g, in ShownVehicle v, Vector3 camera)
+    /// <summary>
+    /// Computes smooth, zero-lag world poses for AI traffic vehicles by compensating for telemetry/traffic frame skew,
+    /// advancing each vehicle along its velocity by exact game simulation time, and filtering residual position,
+    /// heading, and height jitter.
+    /// </summary>
+    private void UpdateVehiclePoses(DriveState s, float wallDt)
     {
-        var origin = ToTruck(v.Position, v.Height);
+        _drawTick++;
+        _drawnVehicles.Clear();
+        if (s.Vehicles.Length == 0) { _vehiclePoses.Clear(); return; }
+
+        float simDt = 0f;
+        if (!s.Paused && _lastDrawSim > 0 && s.SimTime > _lastDrawSim && s.SimTime - _lastDrawSim < 0.25)
+            simDt = (float)(s.SimTime - _lastDrawSim);
+        _lastDrawSim = s.SimTime;
+
+        float trafficAge = !s.Paused && s.SimTime > 0 && s.TrafficSimTime > 0 && Math.Abs(s.SimTime - s.TrafficSimTime) < 0.25
+            ? Math.Clamp((float)(s.SimTime - s.TrafficSimTime), -0.04f, 0.08f)
+            : 0f;
+
+        float alphaPos = Instant ? 1f : 1f - MathF.Exp(-wallDt / 0.09f);
+        float alphaFwd = Instant ? 1f : 1f - MathF.Exp(-wallDt / 0.10f);
+        float alphaH = Instant ? 1f : 1f - MathF.Exp(-wallDt / 0.12f);
+        float alphaVel = Instant ? 1f : 1f - MathF.Exp(-wallDt / 0.05f);
+
+        for (int i = 0; i < s.Vehicles.Length; i++)
+        {
+            var v = s.Vehicles[i];
+            var rawFwd = v.Forward.LengthSquared() >= 0.25f ? Vector2.Normalize(v.Forward) : new Vector2(0f, -1f);
+            bool speedKnown = float.IsFinite(v.Speed) && MathF.Abs(v.Speed) < 100f;
+            var measVel = speedKnown ? rawFwd * v.Speed : Vector2.Zero;
+
+            var initTarget = v.Position + measVel * trafficAge;
+            if (Instant || v.Id == 0)
+            {
+                _drawnVehicles.Add((initTarget, rawFwd, v.Height));
+                continue;
+            }
+
+            if (!_vehiclePoses.TryGetValue(v.Id, out var pose) || Vector2.DistanceSquared(pose.Pos, initTarget) > 36f)
+            {
+                pose = new VehiclePose
+                {
+                    Pos = initTarget,
+                    Fwd = rawFwd,
+                    Vel = measVel,
+                    Height = v.Height,
+                    LastRawPos = v.Position,
+                    LastRawSimTime = s.TrafficSimTime,
+                    LastTrafficSeq = s.TrafficSeq,
+                    LastSeenDraw = _drawTick,
+                };
+                _vehiclePoses[v.Id] = pose;
+                _drawnVehicles.Add((pose.Pos, pose.Fwd, pose.Height));
+                continue;
+            }
+
+            bool newTraffic = s.TrafficSeq != pose.LastTrafficSeq;
+            if (newTraffic)
+            {
+                if (!speedKnown)
+                {
+                    double sampleDt = s.TrafficSimTime - pose.LastRawSimTime;
+                    if (sampleDt > 0.005 && sampleDt < 0.25)
+                    {
+                        var est = (v.Position - pose.LastRawPos) / (float)sampleDt;
+                        if (est.LengthSquared() < 3600f) measVel = est;
+                        else measVel = pose.Vel;
+                    }
+                    else measVel = pose.Vel;
+                }
+                pose.LastRawPos = v.Position;
+                pose.LastRawSimTime = s.TrafficSimTime;
+                pose.LastTrafficSeq = s.TrafficSeq;
+            }
+            else if (!speedKnown)
+            {
+                measVel = pose.Vel;
+            }
+
+            pose.Vel = Vector2.Lerp(pose.Vel, measVel, alphaVel);
+
+            // Advance by exact game simulation delta so vehicles stay phase-locked to the truck's frame with zero lag.
+            if (simDt > 0f) pose.Pos += pose.Vel * simDt;
+
+            var targetPos = v.Position + pose.Vel * trafficAge;
+            pose.Pos = Vector2.Lerp(pose.Pos, targetPos, alphaPos);
+            pose.Height += (v.Height - pose.Height) * alphaH;
+            if (Vector2.Dot(pose.Fwd, rawFwd) < -0.5f) pose.Fwd = rawFwd;
+            else
+            {
+                var f = Vector2.Lerp(pose.Fwd, rawFwd, alphaFwd);
+                pose.Fwd = f.LengthSquared() > 1e-4f ? Vector2.Normalize(f) : rawFwd;
+            }
+            pose.LastSeenDraw = _drawTick;
+            _drawnVehicles.Add((pose.Pos, pose.Fwd, pose.Height));
+        }
+
+        // Prune vehicles that have been gone for ~0.25 s (keeps filter state intact across a 1-frame read skip).
+        if ((_drawTick & 7) == 0 && _vehiclePoses.Count > s.Vehicles.Length)
+        {
+            _staleVehicleIds.Clear();
+            foreach (var kv in _vehiclePoses)
+                if (_drawTick - kv.Value.LastSeenDraw > 15) _staleVehicleIds.Add(kv.Key);
+            foreach (var id in _staleVehicleIds) _vehiclePoses.Remove(id);
+        }
+    }
+
+    /// <summary>Another vehicle: a plain grey model of its type (red when it is in the way), fading out with distance.</summary>
+    private void DrawVehicle(Graphics g, in ShownVehicle v, in (Vector2 Pos, Vector2 Fwd, float Height) pose, Vector3 camera)
+    {
+        var origin = ToTruck(pose.Pos, pose.Height);
         if (MathF.Abs(origin.Z) > 6f) return;                                   // on a road above or below
         var c = ToCamera(origin);
         if (c.Z < Near + 8f || c.Z > Far || MathF.Abs(c.X) > c.Z * 1.3f + 12f) return;
@@ -524,7 +1022,7 @@ internal sealed class DriveView(LaneMap map) : IDisposable
         if (strength < 0.04f) return;
         var model = VehicleModel.Get(v.Kind);
         var scale = model.ScaleFor(v.Length, v.Width, v.Tall);
-        var forward = new Vector2(Vector2.Dot(v.Forward, _right), Vector2.Dot(v.Forward, _fwd));
+        var forward = new Vector2(Vector2.Dot(pose.Fwd, _right), Vector2.Dot(pose.Fwd, _fwd));
         var right = new Vector2(forward.Y, -forward.X);
 
         // shadow: the footprint, a little larger
@@ -544,17 +1042,65 @@ internal sealed class DriveView(LaneMap map) : IDisposable
     }
 
     /// <summary>
+    /// Computes jitter-free truck-local poses for the truck's own trailers: pins the first trailer's kingpin
+    /// directly to the truck's fifth wheel when coupled (eliminating longitudinal speed-frame jitter) and
+    /// smoothly filters articulation angle and suspension height bounce.
+    /// </summary>
+    private void UpdateTrailerPoses(DriveState s)
+    {
+        if (s.Trailers.Length == 0) { _trailerPoses.Clear(); return; }
+        if (_trailerPoses.Count != s.Trailers.Length) _trailerPoses.Clear();
+        // Truck's fifth-wheel hook in truck-local (x right, y ahead) coordinates.
+        var hook = MathF.Abs(s.TruckHook.Z) > 0.1f ? new Vector2(s.TruckHook.X, -s.TruckHook.Z) : new Vector2(0f, -1.56f);
+        float alphaFwd = Instant ? 1f : 0.25f;
+        float alphaPos = Instant ? 1f : 0.22f;
+        float alphaH = Instant ? 1f : 0.14f;
+
+        for (int i = 0; i < s.Trailers.Length; i++)
+        {
+            var t = s.Trailers[i];
+            var shape = t.Shape;
+            var raw3 = ToTruck(t.Position, _height + t.Height - s.Height);
+            var rawPos = new Vector2(raw3.X, raw3.Y);
+            var rawFwd = new Vector2(Vector2.Dot(t.Forward, _right), Vector2.Dot(t.Forward, _fwd));
+            rawFwd = rawFwd.LengthSquared() >= 0.25f ? Vector2.Normalize(rawFwd) : new Vector2(0f, 1f);
+            float rawH = Math.Clamp(raw3.Z, -1.5f, 1.5f);
+
+            bool havePrev = i < _trailerPoses.Count && _trailerPoses[i].Key == shape.Key
+                         && Vector2.DistanceSquared(_trailerPoses[i].Pos, rawPos) < 9f;
+            var smoothFwd = havePrev ? Vector2.Lerp(_trailerPoses[i].Fwd, rawFwd, alphaFwd) : rawFwd;
+            smoothFwd = smoothFwd.LengthSquared() > 1e-4f ? Vector2.Normalize(smoothFwd) : rawFwd;
+            float smoothH = havePrev ? _trailerPoses[i].RelHeight + (rawH - _trailerPoses[i].RelHeight) * alphaH : rawH;
+
+            Vector2 smoothPos;
+            if (i == 0 && Vector2.Distance(rawPos + rawFwd * shape.Hook, hook) < 2.2f)
+            {
+                // Pin kingpin to the truck's fifth wheel: zero longitudinal/lateral jitter at any speed.
+                smoothPos = hook - smoothFwd * shape.Hook;
+            }
+            else
+            {
+                smoothPos = havePrev ? Vector2.Lerp(_trailerPoses[i].Pos, rawPos, alphaPos) : rawPos;
+            }
+
+            var pose = (smoothPos, smoothFwd, smoothH, shape.Key);
+            if (i < _trailerPoses.Count) _trailerPoses[i] = pose;
+            else _trailerPoses.Add(pose);
+        }
+    }
+
+    /// <summary>
     /// One of the truck's own trailers, in a lighter paint than traffic: its shadow, its model at its real size, and on
     /// the last one of the chain the blinkers (the truck's own rear lamps are hidden behind it).
     /// </summary>
     private void DrawTrailer(Graphics g, DriveState s, int index, Vector3 camera)
     {
+        if (index < 0 || index >= _trailerPoses.Count) return;
         var t = s.Trailers[index];
         var shape = t.Shape;
-        var origin = ToTruck(t.Position, _height + t.Height - s.Height);
-        var forward = new Vector2(Vector2.Dot(t.Forward, _right), Vector2.Dot(t.Forward, _fwd));
-        if (forward.LengthSquared() < 0.5f) return;
-        forward = Vector2.Normalize(forward);
+        var tp = _trailerPoses[index];
+        var origin = new Vector3(tp.Pos.X, tp.Pos.Y, tp.RelHeight);
+        var forward = tp.Fwd;
         var right = new Vector2(forward.Y, -forward.X);
         Vector3 At(float x, float y, float z) => new(origin.X + right.X * x + forward.X * y, origin.Y + right.Y * x + forward.Y * y, origin.Z + z);
 
@@ -701,8 +1247,9 @@ internal sealed class DriveView(LaneMap map) : IDisposable
             g.FillEllipse(hub, mx - r * 0.3f, my - r * 0.3f + 1, r * 0.6f, r * 0.6f);
         }
 
-        // Message line, below the speed
-        string message = s.MessageAgeSeconds < 6 && s.Message.Length > 0 ? s.Message
+        // Message line, below the speed (suppressed while Take Over or Hands-On-Wheel nag prompt is active)
+        bool nagActive = s.Engaged && s.NagStage > 0;
+        string message = s.TakeOverNow || nagActive ? "" : s.MessageAgeSeconds < 6 && s.Message.Length > 0 ? s.Message
             : s.Engaged ? "" : s.CanEngage ? $"TruckPilot available: press {KeyNames.Describe(Settings.Current.KeyFor(BindAction.Engage))}" : s.Paused ? "Paused" : "";
         if (message.Length > 0)
         {
@@ -740,5 +1287,305 @@ internal sealed class DriveView(LaneMap map) : IDisposable
         }
         // only problems with reading traffic, not the vehicle count
         if (s.TrafficStatus.Length > 0 && !s.TrafficStatus.StartsWith("traffic:", StringComparison.Ordinal)) g.DrawString(s.TrafficStatus, small, dim, 12, height - 26);
+    }
+
+    /// <summary>
+    /// Tesla-style pulsing blue (escalating to red) top-edge glow during Stages 2 & 3 of the hands-on-wheel reminder.
+    /// Drawn behind the HUD speed & icons so the display stays legible while unmistakably catching peripheral vision.
+    /// </summary>
+    private void DrawNagGlow(Graphics g, int width, int height, DriveState s)
+    {
+        var accent = s.NagRed ? Color.FromArgb(232, 46, 42) : Blue;
+        float freq = s.NagRed ? 2.8f : s.NagStage >= 3 ? 2.1f : 1.15f;
+        float pulse = Instant ? 0.85f : 0.25f + 0.75f * (0.5f + 0.5f * MathF.Sin((float)(s.NagAgeSeconds * freq * MathF.Tau)));
+        float peak = (s.NagStage >= 3 ? 0.72f : 0.52f) * pulse;
+        float glowH = Math.Clamp(height * 0.22f, 110f, 195f);
+
+        // TileFlipXY + padded endpoint avoids GDI+'s 1-pixel wrap seam at the bottom edge of LinearGradientBrush.
+        using (var topBrush = new LinearGradientBrush(new PointF(0, -1f), new PointF(0, glowH + 2f), accent, Color.Transparent) { WrapMode = WrapMode.TileFlipXY })
+        {
+            topBrush.InterpolationColors = new ColorBlend
+            {
+                Colors = [Color.FromArgb((int)(peak * 255), accent), Color.FromArgb((int)(peak * 110), accent), Color.FromArgb((int)(peak * 24), accent), Color.FromArgb(0, accent)],
+                Positions = [0f, 0.36f, 0.72f, 1f],
+            };
+            g.FillRectangle(topBrush, 0, 0, width, glowH);
+        }
+
+        // Crisp glowing top edge bar
+        using var edgeBrush = new SolidBrush(Color.FromArgb((int)Math.Clamp(peak * 350, 0, 248), accent));
+        g.FillRectangle(edgeBrush, 0, 0, width, 4);
+    }
+
+    /// <summary>
+    /// Tesla-style floating hands-on-wheel card ("Apply slight turning force to steering wheel") with a mini
+    /// 3-spoke steering wheel, gripping hands, and curved turning-force arrows.
+    /// </summary>
+    private void DrawNagCard(Graphics g, int width, DriveState s)
+    {
+        bool dark = Colors.Back.GetBrightness() < 0.5f;
+        var accent = s.NagRed ? Color.FromArgb(232, 46, 42) : Blue;
+        float freq = s.NagRed ? 2.8f : s.NagStage >= 3 ? 2.1f : 1.15f;
+        float pulse = Instant || s.NagStage < 2 ? 1f : 0.65f + 0.35f * (0.5f + 0.5f * MathF.Sin((float)(s.NagAgeSeconds * freq * MathF.Tau)));
+
+        const string text = "Apply slight turning force to steering wheel";
+        using var font = new Font("Segoe UI", 12.5f, FontStyle.Bold);
+        var textSize = g.MeasureString(text, font);
+        float iconArea = 42f, padX = 18f, cardH = 50f;
+        float cardW = padX + iconArea + textSize.Width + padX;
+        var box = new RectangleF(width / 2f - cardW / 2f, 114f, cardW, cardH);
+
+        Color fillColor = s.NagRed
+            ? (dark ? Color.FromArgb(238, 62, 24, 26) : Color.FromArgb(248, 255, 242, 242))
+            : s.NagStage >= 2
+                ? (dark ? Color.FromArgb(238, 24, 38, 62) : Color.FromArgb(248, 240, 247, 255))
+                : (dark ? Color.FromArgb(232, 34, 38, 46) : Color.FromArgb(245, 255, 255, 255));
+        Color borderColor = Color.FromArgb((int)Math.Clamp((s.NagStage >= 2 ? 225 : 155) * pulse, 90, 255), accent);
+        Color inkColor = s.NagRed ? (dark ? Color.FromArgb(255, 224, 224) : Color.FromArgb(196, 28, 26)) : Colors.MessageText;
+
+        using (var path = new GraphicsPath())
+        {
+            float d = 24f;
+            path.AddArc(box.X, box.Y, d, d, 180, 90);
+            path.AddArc(box.Right - d, box.Y, d, d, 270, 90);
+            path.AddArc(box.Right - d, box.Bottom - d, d, d, 0, 90);
+            path.AddArc(box.X, box.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            using var fill = new SolidBrush(fillColor);
+            g.FillPath(fill, path);
+            using var border = new Pen(borderColor, s.NagStage >= 2 ? 2.2f : 1.5f);
+            g.DrawPath(border, path);
+        }
+
+        // Mini steering wheel with subtle turning-force wiggle & curved rotation arrows
+        float wx = box.X + padX + 16f, wy = box.Y + cardH / 2f, wr = 11.5f;
+        float wiggleDeg = Instant || s.NagStage < 2 ? 0f : 7f * MathF.Sin((float)(s.NagAgeSeconds * freq * MathF.Tau));
+        var saved = g.Save();
+        g.TranslateTransform(wx, wy);
+        g.RotateTransform(wiggleDeg);
+        using (var wheelPen = new Pen(accent, 2.7f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+        {
+            g.DrawEllipse(wheelPen, -wr, -wr, wr * 2, wr * 2);
+            g.DrawLine(wheelPen, -wr + 1.5f, 0.8f, wr - 1.5f, 0.8f);
+            g.DrawLine(wheelPen, 0, 0.8f, 0, wr - 1.5f);
+        }
+        using (var hub = new SolidBrush(accent)) g.FillEllipse(hub, -3.2f, -2.4f, 6.4f, 6.4f);
+        // Two minimal gripping hands on the 9-and-3 positions of the rim
+        using (var handBrush = new SolidBrush(dark ? Color.FromArgb(230, 236, 246) : Color.FromArgb(52, 58, 68)))
+        {
+            g.FillEllipse(handBrush, -wr - 3.0f, -3.8f, 5.4f, 8.2f);
+            g.FillEllipse(handBrush, wr - 2.4f, -3.8f, 5.4f, 8.2f);
+        }
+        g.Restore(saved);
+
+        // Subtle curved turning arrows above/below the wheel rim
+        float ar = wr + 5.2f;
+        using (var arrowPen = new Pen(Color.FromArgb(200, accent), 1.5f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+        {
+            g.DrawArc(arrowPen, wx - ar, wy - ar, ar * 2, ar * 2, 232, 76);
+            // Tiny arrowheads on both ends of the top arc to indicate slight left/right turning force
+            g.DrawLine(arrowPen, wx - ar * 0.62f, wy - ar * 0.78f, wx - ar * 0.42f, wy - ar * 0.90f);
+            g.DrawLine(arrowPen, wx - ar * 0.62f, wy - ar * 0.78f, wx - ar * 0.48f, wy - ar * 0.62f);
+            g.DrawLine(arrowPen, wx + ar * 0.62f, wy - ar * 0.78f, wx + ar * 0.42f, wy - ar * 0.90f);
+            g.DrawLine(arrowPen, wx + ar * 0.62f, wy - ar * 0.78f, wx + ar * 0.48f, wy - ar * 0.62f);
+        }
+
+        using var ink = new SolidBrush(inkColor);
+        g.DrawString(text, font, ink, box.X + padX + iconArea, box.Y + (cardH - textSize.Height) / 2f);
+    }
+
+    /// <summary>
+    /// Tesla-style "Take Over Immediately" screen: frosted backdrop, red warning triangle, crimson title,
+    /// large red 3-spoke steering wheel with hands gripping 9-and-3, and a concise reason underneath.
+    /// </summary>
+    private void DrawTakeOverOverlay(Graphics g, int width, int height, DriveState s)
+    {
+        bool dark = Colors.Back.GetBrightness() < 0.5f;
+        var veilColor = dark ? Color.FromArgb(212, 22, 24, 28) : Color.FromArgb(218, 232, 234, 238);
+        using (var veil = new SolidBrush(veilColor)) g.FillRectangle(veil, 0, 0, width, height);
+
+        float scale = Math.Clamp(MathF.Min(width, height) / 720f, 0.72f, 1.45f);
+        float cx = width / 2f;
+        float wheelR = 92f * scale;
+        float wheelCy = height * 0.49f;
+        float pulse = Instant ? 1f : 0.78f + 0.22f * MathF.Sin((float)(s.TakeOverAgeSeconds * 9.0));
+
+        var red = Color.FromArgb(228, 42, 38);
+        var redDark = Color.FromArgb(186, 26, 24);
+        var redLight = Color.FromArgb(245, 92, 82);
+        var centerFmt = new StringFormat { Alignment = StringAlignment.Center };
+
+        // 1. Small red warning triangle with exclamation mark at top
+        float triY = wheelCy - wheelR - 92f * scale;
+        float triH = 26f * scale, triW = 30f * scale;
+        PointF[] tri = [new(cx, triY), new(cx + triW / 2, triY + triH), new(cx - triW / 2, triY + triH)];
+        using (var triPen = new Pen(red, 2.6f * scale) { LineJoin = LineJoin.Round }) g.DrawPolygon(triPen, tri);
+        using (var exclPen = new Pen(red, 2.5f * scale) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+            g.DrawLine(exclPen, cx, triY + triH * 0.34f, cx, triY + triH * 0.66f);
+        using (var dotBrush = new SolidBrush(red))
+            g.FillEllipse(dotBrush, cx - 1.6f * scale, triY + triH * 0.76f, 3.2f * scale, 3.2f * scale);
+
+        // 2. "Take Over Immediately" heading in crimson red
+        using (var titleFont = new Font("Segoe UI", 21f * scale, FontStyle.Bold))
+        using (var titleBrush = new SolidBrush(red))
+            g.DrawString("Take Over Immediately", titleFont, titleBrush, cx, triY + triH + 10f * scale, centerFmt);
+
+        // 3. Soft pulsing red aura behind the wheel
+        float glowR = wheelR * (1.28f + 0.08f * pulse);
+        using (var gp = new GraphicsPath())
+        {
+            gp.AddEllipse(cx - glowR, wheelCy - glowR, glowR * 2, glowR * 2);
+            using var pgb = new PathGradientBrush(gp)
+            {
+                CenterColor = Color.FromArgb((int)(56 * pulse), red),
+                SurroundColors = [Color.FromArgb(0, red)],
+            };
+            g.FillPath(pgb, gp);
+        }
+
+        // 4. Sculpted red 3-spoke Tesla-style steering wheel
+        float rimThick = wheelR * 0.165f;
+        // Side and bottom spokes
+        using (var spokeBrush = new LinearGradientBrush(
+            new RectangleF(cx - wheelR, wheelCy - wheelR, wheelR * 2, wheelR * 2), redLight, redDark, LinearGradientMode.Vertical))
+        {
+            // Horizontal bar (left & right spokes)
+            using var bar = new GraphicsPath();
+            float barY0 = wheelCy - wheelR * 0.16f, barY1 = wheelCy + wheelR * 0.14f;
+            bar.AddPolygon([
+                new PointF(cx - wheelR * 0.92f, barY0 + wheelR * 0.03f),
+                new PointF(cx + wheelR * 0.92f, barY0 + wheelR * 0.03f),
+                new PointF(cx + wheelR * 0.92f, barY1),
+                new PointF(cx - wheelR * 0.92f, barY1),
+            ]);
+            g.FillPath(spokeBrush, bar);
+
+            // Tapered bottom spoke (with subtle inner slot like a Tesla wheel)
+            PointF[] bottomSpoke = [
+                new(cx - wheelR * 0.24f, wheelCy + wheelR * 0.10f),
+                new(cx + wheelR * 0.24f, wheelCy + wheelR * 0.10f),
+                new(cx + wheelR * 0.16f, wheelCy + wheelR * 0.92f),
+                new(cx - wheelR * 0.16f, wheelCy + wheelR * 0.92f),
+            ];
+            g.FillPolygon(spokeBrush, bottomSpoke);
+            using var slotBrush = new SolidBrush(veilColor);
+            PointF[] slot = [
+                new(cx - wheelR * 0.055f, wheelCy + wheelR * 0.44f),
+                new(cx + wheelR * 0.055f, wheelCy + wheelR * 0.44f),
+                new(cx + wheelR * 0.038f, wheelCy + wheelR * 0.78f),
+                new(cx - wheelR * 0.038f, wheelCy + wheelR * 0.78f),
+            ];
+            g.FillPolygon(slotBrush, slot);
+        }
+
+        // Outer rim with 3D vertical shading
+        using (var rimBrush = new LinearGradientBrush(
+            new RectangleF(cx - wheelR, wheelCy - wheelR, wheelR * 2, wheelR * 2), redLight, redDark, LinearGradientMode.Vertical))
+        using (var rimPen = new Pen(rimBrush, rimThick))
+            g.DrawEllipse(rimPen, cx - wheelR, wheelCy - wheelR, wheelR * 2, wheelR * 2);
+
+        // Center airbag pad (rounded shield shape)
+        using (var hubPath = new GraphicsPath())
+        {
+            float hw = wheelR * 0.44f, hh = wheelR * 0.34f;
+            hubPath.AddBezier(
+                new PointF(cx - hw, wheelCy - hh * 0.45f),
+                new PointF(cx - hw * 0.45f, wheelCy - hh * 1.15f),
+                new PointF(cx + hw * 0.45f, wheelCy - hh * 1.15f),
+                new PointF(cx + hw, wheelCy - hh * 0.45f));
+            hubPath.AddBezier(
+                new PointF(cx + hw, wheelCy - hh * 0.45f),
+                new PointF(cx + hw * 1.02f, wheelCy + hh * 0.65f),
+                new PointF(cx + hw * 0.40f, wheelCy + hh * 1.08f),
+                new PointF(cx, wheelCy + hh * 1.08f));
+            hubPath.AddBezier(
+                new PointF(cx, wheelCy + hh * 1.08f),
+                new PointF(cx - hw * 0.40f, wheelCy + hh * 1.08f),
+                new PointF(cx - hw * 1.02f, wheelCy + hh * 0.65f),
+                new PointF(cx - hw, wheelCy - hh * 0.45f));
+            hubPath.CloseFigure();
+            using var hubBrush = new LinearGradientBrush(
+                new RectangleF(cx - hw, wheelCy - hh, hw * 2, hh * 2.2f), redLight, red, LinearGradientMode.Vertical);
+            g.FillPath(hubBrush, hubPath);
+            using var hubEdge = new Pen(redDark, 1.6f * scale);
+            g.DrawPath(hubEdge, hubPath);
+        }
+
+        // 5. Delicate translucent hands gripping left (9 o'clock) and right (3 o'clock) sides of the rim, fading softly at the wrists
+        var handTop = dark ? Color.FromArgb(145, 225, 230, 238) : Color.FromArgb(180, 246, 247, 250);
+        var handBottom = Color.FromArgb(0, handTop);
+        var handLine = dark ? Color.FromArgb(170, 175, 182, 194) : Color.FromArgb(165, 130, 136, 146);
+        foreach (float side in (ReadOnlySpan<float>)[-1f, 1f])
+        {
+            float rimX = cx + side * wheelR;
+            using var handPath = new GraphicsPath();
+            // Outer back-of-hand contour sweeping down toward wrist
+            handPath.AddBezier(
+                new PointF(rimX - side * wheelR * 0.06f, wheelCy - wheelR * 0.23f),
+                new PointF(rimX + side * wheelR * 0.16f, wheelCy - wheelR * 0.21f),
+                new PointF(rimX + side * wheelR * 0.30f, wheelCy + wheelR * 0.05f),
+                new PointF(rimX + side * wheelR * 0.44f, wheelCy + wheelR * 0.48f));
+            // Soft bottom wrist edge (drawn only in fill, not outlined)
+            handPath.AddLine(
+                new PointF(rimX + side * wheelR * 0.44f, wheelCy + wheelR * 0.48f),
+                new PointF(rimX + side * wheelR * 0.14f, wheelCy + wheelR * 0.48f));
+            // Inner palm/wrist sweeping back up into the thumb gripping the rim
+            handPath.AddBezier(
+                new PointF(rimX + side * wheelR * 0.14f, wheelCy + wheelR * 0.48f),
+                new PointF(rimX + side * wheelR * 0.08f, wheelCy + wheelR * 0.24f),
+                new PointF(rimX - side * wheelR * 0.06f, wheelCy + wheelR * 0.22f),
+                new PointF(rimX - side * wheelR * 0.13f, wheelCy + wheelR * 0.09f));
+            handPath.AddBezier(
+                new PointF(rimX - side * wheelR * 0.13f, wheelCy + wheelR * 0.09f),
+                new PointF(rimX - side * wheelR * 0.20f, wheelCy - wheelR * 0.02f),
+                new PointF(rimX - side * wheelR * 0.16f, wheelCy - wheelR * 0.20f),
+                new PointF(rimX - side * wheelR * 0.06f, wheelCy - wheelR * 0.23f));
+            handPath.CloseFigure();
+
+            using var hFill = new LinearGradientBrush(
+                new PointF(0, wheelCy - wheelR * 0.24f),
+                new PointF(0, wheelCy + wheelR * 0.50f),
+                handTop, handBottom);
+            g.FillPath(hFill, handPath);
+
+            // Fade the outline gently down toward the wrist so there is no hard cut-off line
+            using var lineBrush = new LinearGradientBrush(
+                new PointF(0, wheelCy - wheelR * 0.24f),
+                new PointF(0, wheelCy + wheelR * 0.49f),
+                handLine, Color.FromArgb(0, handLine));
+            using var hPen = new Pen(lineBrush, 1.5f * scale) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
+            // Outer hand curve
+            g.DrawBezier(hPen,
+                new PointF(rimX - side * wheelR * 0.06f, wheelCy - wheelR * 0.23f),
+                new PointF(rimX + side * wheelR * 0.16f, wheelCy - wheelR * 0.21f),
+                new PointF(rimX + side * wheelR * 0.30f, wheelCy + wheelR * 0.05f),
+                new PointF(rimX + side * wheelR * 0.44f, wheelCy + wheelR * 0.48f));
+            // Thumb & inner wrist curve
+            g.DrawBezier(hPen,
+                new PointF(rimX - side * wheelR * 0.06f, wheelCy - wheelR * 0.23f),
+                new PointF(rimX - side * wheelR * 0.16f, wheelCy - wheelR * 0.20f),
+                new PointF(rimX - side * wheelR * 0.20f, wheelCy - wheelR * 0.02f),
+                new PointF(rimX - side * wheelR * 0.13f, wheelCy + wheelR * 0.09f));
+            g.DrawBezier(hPen,
+                new PointF(rimX - side * wheelR * 0.13f, wheelCy + wheelR * 0.09f),
+                new PointF(rimX - side * wheelR * 0.06f, wheelCy + wheelR * 0.22f),
+                new PointF(rimX + side * wheelR * 0.08f, wheelCy + wheelR * 0.24f),
+                new PointF(rimX + side * wheelR * 0.14f, wheelCy + wheelR * 0.48f));
+            // Thumb pad detail over the rim
+            using var thumbPen = new Pen(Color.FromArgb(135, handLine), 1.3f * scale) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+            g.DrawBezier(thumbPen,
+                new PointF(rimX - side * wheelR * 0.05f, wheelCy - wheelR * 0.14f),
+                new PointF(rimX - side * wheelR * 0.15f, wheelCy - wheelR * 0.05f),
+                new PointF(rimX - side * wheelR * 0.12f, wheelCy + wheelR * 0.06f),
+                new PointF(rimX + side * wheelR * 0.02f, wheelCy + wheelR * 0.10f));
+        }
+
+        // 6. Concise reason subtitle underneath the wheel
+        if (s.TakeOverReason.Length > 0)
+        {
+            using var subFont = new Font("Segoe UI", 13.5f * scale, FontStyle.Regular);
+            using var subBrush = new SolidBrush(Colors.Text);
+            g.DrawString(s.TakeOverReason, subFont, subBrush, cx, wheelCy + wheelR + 28f * scale, centerFmt);
+        }
     }
 }

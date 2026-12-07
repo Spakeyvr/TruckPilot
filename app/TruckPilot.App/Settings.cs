@@ -26,6 +26,7 @@ internal sealed class Settings
     public Dictionary<BindAction, Binding> Keys { get; set; } = DefaultKeys();
     public bool NavigationOnStart { get; set; } = true;
     public bool RouteLaneChanges { get; set; } = true;
+    public bool HandsOnWheelNag { get; set; } = false;
     public int SpeedOffsetKmh { get; set; }
     public FollowDistance Following { get; set; } = FollowDistance.Normal;
     public bool WheelMotorOnStart { get; set; } = true;

@@ -13,7 +13,7 @@ namespace TruckPilot.App;
 internal enum SoundEvent
 {
     Engage, Disengage, TakeOver,
-    NoaEngage, NoaEnding, Arrived,
+    NoaEngage, NoaEnding, Arrived, NagBeep,
 }
 
 /// <summary>
@@ -42,6 +42,7 @@ internal static class Sounds
         (SoundEvent.NoaEngage, "noa_engage", "navigation (route following) starts"),
         (SoundEvent.NoaEnding, "noa_ending", "navigation is about to end"),
         (SoundEvent.Arrived, "arrived", "arrived at the destination"),
+        (SoundEvent.NagBeep, "hands_on_warning", "reminder to apply slight turning force to the steering wheel"),
     ];
 
     private static string AppData => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TruckPilot");
@@ -76,6 +77,7 @@ internal static class Sounds
             case Chime.NoaEnding: Play(SoundEvent.NoaEnding); break;
             case Chime.Arrived: Play(SoundEvent.Arrived); break;
             case Chime.NoaEngage: Play(SoundEvent.NoaEngage); break;
+            case Chime.NagBeep: Play(SoundEvent.NagBeep); break;
             default:
                 if (_clips == null && Interlocked.Exchange(ref _warming, 1) == 0)
                     ThreadPool.QueueUserWorkItem(_ => { try { Load(); Output(); } catch (Exception ex) { Log($"start: {ex.Message}"); } });
@@ -342,7 +344,28 @@ internal static class Sounds
         Set(SoundEvent.NoaEngage, Bell(new(0, D5, 0.4), new(0.09, Fs5, 0.4), new(0.18, A5, 0.4), new(0.27, D6, 0.8, 1, 0.3)), 0.5);
         Set(SoundEvent.NoaEnding, Bell(new(0, E6, 0.25, 1, 0.1), new(0.16, C6, 0.3, 1, 0.12), new(0.42, E6, 0.25, 1, 0.1), new(0.58, C6, 0.5, 1, 0.18)), 0.42);
         Set(SoundEvent.Arrived, Bell(new(0, C5, 1.3, 0.6, 0.5), new(0.12, E5, 1.2, 0.6, 0.5), new(0.24, G5, 1.1, 0.6, 0.45), new(0.36, C6, 1.3, 0.8, 0.45)), 0.5);
+        Set(SoundEvent.NagBeep, NagDoubleBeep(), 0.54);
         return clips;
+    }
+
+    /// <summary>Autopilot hands-on-wheel reminder: two crisp, unmistakable mid-high attention chimes (like Tesla's double beep).</summary>
+    private static float[] NagDoubleBeep()
+    {
+        const double pulse = 0.095, gap = 0.145;
+        var buffer = new float[(int)(0.36 * Rate)];
+        for (int k = 0; k < 2; k++)
+        {
+            double hz = k == 0 ? A5 : C6;
+            int start = (int)(k * gap * Rate), length = (int)(pulse * Rate);
+            for (int i = 0; i < length && start + i < buffer.Length; i++)
+            {
+                double t = (double)i / Rate;
+                double env = Math.Min(1, t / 0.005) * Math.Min(1, (pulse - t) / 0.018) * Math.Exp(-t / 0.22);
+                double w = 2 * Math.PI * hz * t;
+                buffer[start + i] += (float)(env * (Math.Sin(w) + 0.22 * Math.Sin(2 * w) + 0.08 * Math.Sin(3 * w)));
+            }
+        }
+        return buffer;
     }
 
     /// <summary>Soft bell-like notes: a few harmonics that fade faster than the fundamental, a gentle attack, no clicks.</summary>

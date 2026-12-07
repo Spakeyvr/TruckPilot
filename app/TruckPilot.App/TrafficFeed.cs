@@ -5,9 +5,10 @@ using TruckPilot.Traffic;
 namespace TruckPilot.App;
 
 /// <summary>
-/// Keeps an up-to-date list of the vehicles around the truck: asks the traffic reader 30 times a second on its own
-/// thread and hands out the latest complete list. If the game's traffic cannot be read (game not running, a game
-/// version the reader does not know) the list is simply empty and <see cref="Snapshot.Status"/> says why.
+/// Keeps an up-to-date list of the vehicles around the truck: wakes immediately on every new game frame (falling back
+/// to 30 Hz when idle) on its own high-priority thread and hands out the latest complete list with its simulation
+/// timestamp. If the game's traffic cannot be read (game not running, a game version the reader does not know) the
+/// list is simply empty and <see cref="Snapshot.Status"/> says why.
 /// </summary>
 internal sealed class TrafficFeed : IDisposable
 {
@@ -15,18 +16,31 @@ internal sealed class TrafficFeed : IDisposable
     /// <param name="Shown">The same vehicles, for the screen (same order).</param>
     /// <param name="Ids">The reader's number for each, stable while the vehicle exists.</param>
     /// <param name="AtMs">When it was read (Environment.TickCount64).</param>
-    public sealed record Snapshot(RoadUser[] Users, ShownVehicle[] Shown, uint[] Ids, long AtMs, bool Ok, string Status);
+    /// <param name="Seq">Monotonic counter incremented on every completed read.</param>
+    /// <param name="SimTimeSeconds">Game simulation time (seconds) active when this snapshot was captured.</param>
+    public sealed record Snapshot(RoadUser[] Users, ShownVehicle[] Shown, uint[] Ids, long AtMs, bool Ok, string Status,
+        long Seq = 0, double SimTimeSeconds = 0);
 
     private readonly Thread _thread;
+    private readonly AutoResetEvent _wake = new(false);
     private volatile bool _quit;
+    private long _hintSimUs;
+    private long _seq;
     private volatile Snapshot _latest = new([], [], [], 0, false, "traffic: starting");
 
     public Snapshot Latest => _latest;
 
     public TrafficFeed()
     {
-        _thread = new Thread(Loop) { IsBackground = true, Name = "traffic" };
+        _thread = new Thread(Loop) { IsBackground = true, Name = "traffic", Priority = ThreadPriority.AboveNormal };
         _thread.Start();
+    }
+
+    /// <summary>Signals that the game produced a new telemetry frame so traffic is read in lockstep with the truck.</summary>
+    public void NotifyFrame(ulong simTimeUs)
+    {
+        Volatile.Write(ref _hintSimUs, (long)simTimeUs);
+        try { _wake.Set(); } catch (ObjectDisposedException) { }
     }
 
     private void Loop()
@@ -36,8 +50,14 @@ internal sealed class TrafficFeed : IDisposable
         while (!_quit)
         {
             long started = Environment.TickCount64;
+            double simTime = Volatile.Read(ref _hintSimUs) / 1e6;
             int n = reader.Read(list);
-            if (!reader.Ok) { _latest = new Snapshot([], [], [], started, false, "traffic: " + reader.Status); Thread.Sleep(1000); continue; }
+            if (!reader.Ok)
+            {
+                _latest = new Snapshot([], [], [], started, false, "traffic: " + reader.Status, ++_seq, simTime);
+                _wake.WaitOne(1000);
+                continue;
+            }
             var users = new RoadUser[n]; var shown = new ShownVehicle[n]; var ids = new uint[n];
             for (int i = 0; i < n; i++)
             {
@@ -53,17 +73,20 @@ internal sealed class TrafficFeed : IDisposable
                     TrafficKind.Van => VehicleKind.Van,
                     _ => VehicleModel.KindFor(v.Length, v.Width, v.Height, v.TrailerCount > 0),
                 };
-                shown[i] = new ShownVehicle(position, ground, forward, kind, v.Length, v.Width, v.Height, v.Speed);
+                shown[i] = new ShownVehicle(position, ground, forward, kind, v.Length, v.Width, v.Height, v.Speed, Id: v.Id);
                 ids[i] = v.Id;
             }
-            _latest = new Snapshot(users, shown, ids, started, true, $"traffic: {n} vehicles");
-            Thread.Sleep((int)Math.Clamp(33 - (Environment.TickCount64 - started), 5, 33));
+            _latest = new Snapshot(users, shown, ids, started, true, $"traffic: {n} vehicles", ++_seq, simTime);
+            // Wait for the next game frame notification, falling back to ~30 Hz when idle.
+            _wake.WaitOne(33);
         }
     }
 
     public void Dispose()
     {
         _quit = true;
+        try { _wake.Set(); } catch (ObjectDisposedException) { }
         _thread.Join(1500);
+        _wake.Dispose();
     }
 }

@@ -12,8 +12,9 @@ internal enum VehicleKind { Sedan, Hatchback, Suv, Pickup, Van, Bus, Truck, BoxT
 /// <param name="Forward">Unit vector, the way it points.</param>
 /// <param name="Length">Its real size in meters; 0 = unknown, use the model's own.</param>
 /// <param name="Blocking">It is in the way of a lane change: drawn red.</param>
+/// <param name="Id">Stable per-vehicle identifier from the traffic reader (0 for synthetic/untracked vehicles).</param>
 internal readonly record struct ShownVehicle(Vector2 Position, float Height, Vector2 Forward, VehicleKind Kind,
-    float Length = 0, float Width = 0, float Tall = 0, float Speed = 0, bool Blocking = false);
+    float Length = 0, float Width = 0, float Tall = 0, float Speed = 0, bool Blocking = false, uint Id = 0);
 
 internal enum Tone : byte { Body, Glass, Tire, Rim, Trim, TailLight, HeadLight }
 

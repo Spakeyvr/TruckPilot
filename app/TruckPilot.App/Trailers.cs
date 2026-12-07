@@ -95,9 +95,17 @@ internal sealed class TrailerFeed : IDisposable
     /// <summary>True when the plugin reports trailer configurations (sizes are real, not guessed).</summary>
     public bool Detailed { get; private set; }
 
+    /// <summary>The truck's fifth-wheel hook position in truck space (x right, y up, z backward), or zero if unknown.</summary>
+    public Vector3 TruckHook { get; private set; }
+
     public ShownTrailer[] Read()
     {
         lock (_shapes) return ReadLocked();
+    }
+
+    public (ShownTrailer[] Trailers, Vector3 TruckHook) ReadWithHook()
+    {
+        lock (_shapes) return (ReadLocked(), TruckHook);
     }
 
     /// <summary>How far the end of the last trailer is behind the truck's reference point, meters (0 = no trailer).</summary>
@@ -113,6 +121,7 @@ internal sealed class TrailerFeed : IDisposable
         if (_reader != null && _reader.PluginHasTrailers && _reader.TryRead(out var set))
         {
             Detailed = true;
+            TruckHook = set.TruckHook;
             var list = new List<ShownTrailer>();
             foreach (var t in set.Trailers)
             {

@@ -139,12 +139,25 @@ static void shared_release()
 // it's published to shared memory under the seqlock so the app never sees a half-written frame.
 
 static tp_telemetry_t g_staging = {};
+static SRWLOCK g_sent_lock = SRWLOCK_INIT;
+static uint8_t g_sent_input_active = 0;
+static uint8_t g_sent_link_ok = 0;
+static float g_sent_steering = 0.0f, g_sent_aforward = 0.0f, g_sent_abackward = 0.0f;
+static uint32_t g_sent_buttons = 0;
 static bool g_telemetry_initialized = false;
 static bool g_input_api_initialized = false;
 
 static void publish_staging()
 {
 	if (!g_shared_telemetry) return;
+	AcquireSRWLockShared(&g_sent_lock);
+	g_staging.input_device_active = g_sent_input_active;
+	g_staging.control_link_ok = g_sent_link_ok;
+	g_staging.sent_steering = g_sent_steering;
+	g_staging.sent_aforward = g_sent_aforward;
+	g_staging.sent_abackward = g_sent_abackward;
+	g_staging.sent_buttons = g_sent_buttons;
+	ReleaseSRWLockShared(&g_sent_lock);
 	tp_telemetry_t *dst = g_shared_telemetry;
 	// Everything after the header (magic, version, sequence) is copied, so the sequence
 	// field itself is never overwritten mid-copy.
@@ -531,49 +544,69 @@ static float clampf(float v, float lo, float hi)
 // Reads the app's control block (seqlock) and applies the watchdog. Called once per input frame.
 static void refresh_control()
 {
-	g_input.steering = g_input.aforward = g_input.abackward = 0.0f;
-	g_input.buttons = 0;
-	bool link_ok = false;
-
 	tp_control_t c = {};
 	bool got = false;
 	if (g_shared_control) {
-		for (int attempt = 0; attempt < 4 && !got; ++attempt) {
+		for (int attempt = 0; attempt < 16 && !got; ++attempt) {
 			const uint32_t s1 = g_shared_control->sequence;
-			if (s1 & 1u) continue;
+			if (s1 & 1u) { YieldProcessor(); continue; }
 			MemoryBarrier();
 			memcpy(&c, (const void *)g_shared_control, sizeof(c));
 			MemoryBarrier();
 			got = (g_shared_control->sequence == s1);
+			if (!got) YieldProcessor();
 		}
 	}
 
 	const ULONGLONG now = GetTickCount64();
-	if (got && c.magic == TP_CONTROL_MAGIC && c.layout_version == TP_LAYOUT_VERSION) {
-		if (c.heartbeat != g_input.last_heartbeat) {
-			g_input.last_heartbeat = c.heartbeat;
-			g_input.last_heartbeat_change_ms = now;
+	bool link_ok = false;
+	if (got) {
+		if (c.magic == TP_CONTROL_MAGIC && c.layout_version == TP_LAYOUT_VERSION) {
+			if (c.heartbeat != g_input.last_heartbeat) {
+				g_input.last_heartbeat = c.heartbeat;
+				g_input.last_heartbeat_change_ms = now;
+			}
+			const bool fresh = (now - g_input.last_heartbeat_change_ms) <= TP_CONTROL_TIMEOUT_MS;
+			if (fresh && c.enable) {
+				link_ok = true;
+				g_input.steering = clampf(c.steering, -1.0f, 1.0f);
+				g_input.aforward = clampf(c.aforward, 0.0f, 1.0f);
+				g_input.abackward = clampf(c.abackward, 0.0f, 1.0f);
+				g_input.buttons = c.buttons;
+			} else {
+				g_input.steering = g_input.aforward = g_input.abackward = 0.0f;
+				g_input.buttons = 0;
+			}
+		} else {
+			g_input.steering = g_input.aforward = g_input.abackward = 0.0f;
+			g_input.buttons = 0;
 		}
-		const bool fresh = (now - g_input.last_heartbeat_change_ms) <= TP_CONTROL_TIMEOUT_MS;
-		if (fresh && c.enable) {
+	} else {
+		// Seqlock contention on this frame: hold previous output while the heartbeat is still fresh
+		// instead of dropping steering/pedals to zero for a frame.
+		const bool fresh = g_input.last_heartbeat_change_ms != 0 && (now - g_input.last_heartbeat_change_ms) <= TP_CONTROL_TIMEOUT_MS;
+		if (fresh) {
 			link_ok = true;
-			g_input.steering = clampf(c.steering, -1.0f, 1.0f);
-			g_input.aforward = clampf(c.aforward, 0.0f, 1.0f);
-			g_input.abackward = clampf(c.abackward, 0.0f, 1.0f);
-			g_input.buttons = c.buttons;
+		} else {
+			g_input.steering = g_input.aforward = g_input.abackward = 0.0f;
+			g_input.buttons = 0;
 		}
 	}
 
-	g_staging.control_link_ok = link_ok ? 1 : 0;
-	g_staging.sent_steering = g_input.steering;
-	g_staging.sent_aforward = g_input.aforward;
-	g_staging.sent_abackward = g_input.abackward;
-	g_staging.sent_buttons = g_input.buttons;
+	AcquireSRWLockExclusive(&g_sent_lock);
+	g_sent_link_ok = link_ok ? 1 : 0;
+	g_sent_steering = g_input.steering;
+	g_sent_aforward = g_input.aforward;
+	g_sent_abackward = g_input.abackward;
+	g_sent_buttons = g_input.buttons;
+	ReleaseSRWLockExclusive(&g_sent_lock);
 }
 
 static SCSAPI_VOID input_active_callback(const scs_u8_t active, const scs_context_t UNUSED(context))
 {
-	g_staging.input_device_active = active ? 1 : 0;
+	AcquireSRWLockExclusive(&g_sent_lock);
+	g_sent_input_active = active ? 1 : 0;
+	ReleaseSRWLockExclusive(&g_sent_lock);
 	tp_log(SCS_LOG_TYPE_message, "Input device %s", active ? "active" : "inactive");
 }
 
@@ -637,6 +670,12 @@ SCSAPI_RESULT scs_input_init(const scs_u32_t version, const scs_input_init_param
 SCSAPI_VOID scs_input_shutdown(void)
 {
 	if (g_input.initialized) {
+		AcquireSRWLockExclusive(&g_sent_lock);
+		g_sent_input_active = 0;
+		g_sent_link_ok = 0;
+		g_sent_steering = g_sent_aforward = g_sent_abackward = 0.0f;
+		g_sent_buttons = 0;
+		ReleaseSRWLockExclusive(&g_sent_lock);
 		g_input.initialized = false;
 		g_input_api_initialized = false;
 		shared_release();

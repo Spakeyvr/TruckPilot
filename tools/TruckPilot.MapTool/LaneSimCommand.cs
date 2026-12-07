@@ -62,7 +62,7 @@ internal static class LaneSimCommand
             // A car ahead: 120 m in front doing 60 km/h; after a minute it brakes to a stop, waits, and drives off at 70.
             float set = kmh / 3.6f;
             float Car(float t) => t < 60 ? 60 / 3.6f : t < 75 ? MathF.Max(0, 60 / 3.6f - 2.5f * (t - 60)) : t < 90 ? 0 : MathF.Min(70 / 3.6f, 1.2f * (t - 90));
-            var r = LaneKeepSim.Run(lanes, start, height, heading, set, 150f, 0.3f, setSpeed: set, lead: (120f, Car));
+            var r = LaneKeepSim.Run(lanes, start, height, heading, set, 150f, 0.3f, setSpeed: set, lead: (120f, Car), trace: Environment.GetEnvironmentVariable("TP_TRACE") == "2" ? Console.WriteLine : null);
             float wanted = 5f + 2.2f * r.EndSpeed;
             bool pass = r.Ended == null && r.MinGap > 2.5f && r.MinSpeed < 0.3f && r.MaxBrake < 0.6f && MathF.Abs(r.EndSpeed - 70 / 3.6f) < 1.5f && MathF.Abs(r.EndGap - wanted) < 0.35f * wanted && r.MaxOffset < 0.6f;
             ok &= pass;

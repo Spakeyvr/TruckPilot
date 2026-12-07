@@ -8,7 +8,7 @@ namespace TruckPilot.Map;
 /// <param name="Type">Lane type from the road look, e.g. "traffic_lane.road.motorway".</param>
 /// <param name="Number">1 = leftmost lane of its direction as the driver sees it.</param>
 /// <param name="Count">Number of lanes in this direction.</param>
-public readonly record struct RoadLaneSlot(float Offset, bool WithItem, string Type, int Number, int Count)
+public readonly record struct RoadLaneSlot(float Offset, bool WithItem, string Type, int Number, int Count, float Width = LaneLayout.LaneWidth)
 {
     /// <summary>Lanes for road vehicles (not tram or train tracks, not "no vehicles" filler lanes).</summary>
     public bool Drivable => Type.StartsWith("traffic_lane.road", StringComparison.Ordinal) || Type.StartsWith("traffic_lane.slow_road", StringComparison.Ordinal);
@@ -48,6 +48,21 @@ public static class LaneLayout
                 slots.Add(new RoadLaneSlot(mirror * (look.RoadOffset + LaneWidth / 2 + LaneWidth * i + At(withOffsets, i)), true, with[i], leftHandTraffic ? with.Length - i : i + 1, with.Length));
             for (int i = 0; i < against.Length; i++)
                 slots.Add(new RoadLaneSlot(-mirror * (look.RoadOffset + LaneWidth / 2 + LaneWidth * i + At(againstOffsets, i)), false, against[i], leftHandTraffic ? against.Length - i : i + 1, against.Length));
+        }
+
+        // Compute effective per-lane width among drivable slots only (ignoring overlapping tram/rail/no_vehicles slots).
+        var ordered = slots.Select((s, idx) => (s, idx)).Where(x => x.s.Drivable).OrderBy(x => x.s.Offset).ToArray();
+        if (ordered.Length > 1)
+        {
+            for (int k = 0; k < ordered.Length; k++)
+            {
+                float minGap = LaneWidth;
+                if (k > 0) minGap = MathF.Min(minGap, ordered[k].s.Offset - ordered[k - 1].s.Offset);
+                if (k + 1 < ordered.Length) minGap = MathF.Min(minGap, ordered[k + 1].s.Offset - ordered[k].s.Offset);
+                float width = Math.Clamp(minGap, 2.5f, LaneWidth);
+                if (MathF.Abs(width - LaneWidth) > 0.05f)
+                    slots[ordered[k].idx] = slots[ordered[k].idx] with { Width = width };
+            }
         }
         return slots.ToArray();
     }

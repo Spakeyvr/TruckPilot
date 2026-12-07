@@ -17,7 +17,7 @@ internal static class SectorsCommand
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
         var map = new GameMap();
-        map.LoadArchive(Path.Combine(gameDir, "base_map.scs"));
+        map.LoadGame(gameDir);
         Console.WriteLine($"sectors parsed to exact end of file: {map.Sectors.Count}   failed: {map.Failures.Count}   ({sw.ElapsedMilliseconds} ms)");
         foreach (var g in map.Failures.GroupBy(f => System.Text.RegularExpressions.Regex.Match(f.Error, @"previous item was type \d+|unhandled type \d+|runs past|implausible").Value).OrderByDescending(g => g.Count()))
             Console.WriteLine($"  {g.Count()} x [{g.Key}] e.g. {g.First().Error}");

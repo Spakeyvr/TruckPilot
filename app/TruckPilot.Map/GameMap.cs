@@ -16,8 +16,25 @@ public sealed class GameMap
     public readonly List<CompanyItem> Companies = new();
     public readonly List<(string Sector, string Error)> Failures = new();
 
+    private readonly Dictionary<string, Sector> _sectorsByName = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Loads base_map.scs and any map DLC archives (dlc_*.scs) from the game folder, with DLC sectors overriding base sectors.</summary>
+    public void LoadGame(string gameDir)
+    {
+        string baseMap = Path.Combine(gameDir, "base_map.scs");
+        if (File.Exists(baseMap)) LoadArchive(baseMap, rebuild: false);
+        foreach (string dlc in Directory.EnumerateFiles(gameDir, "dlc_*.scs").Order(StringComparer.OrdinalIgnoreCase))
+        {
+            try { LoadArchive(dlc, rebuild: false); }
+            catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or IOException) { /* non-map or older-format DLC */ }
+        }
+        Rebuild();
+    }
+
     /// <summary>Loads every sector of the Europe map from an archive (base_map.scs, or a map DLC).</summary>
-    public void LoadArchive(string archivePath)
+    public void LoadArchive(string archivePath) => LoadArchive(archivePath, rebuild: true);
+
+    private void LoadArchive(string archivePath, bool rebuild)
     {
         using var archive = new HashFsArchive(archivePath);
         var listing = archive.ListDirectory(MapDirectory);
@@ -28,16 +45,33 @@ public sealed class GameMap
             {
                 byte[] data = archive.ReadFile($"{MapDirectory}/{file}") ?? throw new InvalidDataException("unreadable");
                 var sector = SectorReader.Parse(file, data);
-                Sectors.Add(sector);
-                Roads.AddRange(sector.Roads);
-                Prefabs.AddRange(sector.Prefabs);
-                Companies.AddRange(sector.Companies);
-                foreach (var n in sector.Nodes) Nodes[n.Uid] = n;
+                _sectorsByName[file] = sector;
             }
             catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or IndexOutOfRangeException or ArgumentOutOfRangeException or OverflowException)
             {
                 Failures.Add((file, ex.Message));
             }
+        }
+        if (rebuild) Rebuild();
+    }
+
+    private void Rebuild()
+    {
+        Sectors.Clear();
+        Nodes.Clear();
+        Roads.Clear();
+        Prefabs.Clear();
+        Companies.Clear();
+        var seenRoads = new HashSet<ulong>();
+        var seenPrefabs = new HashSet<ulong>();
+        var seenCompanies = new HashSet<ulong>();
+        foreach (var sector in _sectorsByName.Values)
+        {
+            Sectors.Add(sector);
+            foreach (var r in sector.Roads) if (seenRoads.Add(r.Uid)) Roads.Add(r);
+            foreach (var p in sector.Prefabs) if (seenPrefabs.Add(p.Uid)) Prefabs.Add(p);
+            foreach (var c in sector.Companies) if (seenCompanies.Add(c.Uid)) Companies.Add(c);
+            foreach (var n in sector.Nodes) Nodes[n.Uid] = n;
         }
     }
 

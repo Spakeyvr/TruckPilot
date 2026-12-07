@@ -10,16 +10,41 @@ public sealed class RoadShape
     public required RoadItem Road;
     public RoadLook? Look;
     public RoadLaneSlot[] Slots = [];
+    /// <summary>Per-slot lateral offset at Node0 (t = 0) when smoothly tapering from a connected road with a different
+    /// median/lane offset (e.g. motorway tunnel portals); null when constant along the road item.</summary>
+    public float[]? StartOffsets;
     public required Vector2[] Points;
     public required Vector2[] Normals;     // unit vector to the right of the item's direction at each point
     public required float[] Heights;       // world Y at each point
     public Vector2 Min, Max;
+    public bool HasLaneLines = true;
+
+    public float StartOffset(int slotIndex) => StartOffsets != null ? StartOffsets[slotIndex] : Slots[slotIndex].Offset;
 
     /// <summary>The centerline moved sideways (positive = right of the item's direction).</summary>
-    public Vector2[] Offset(float lateral)
+    public Vector2[] Offset(float lateral) => Offset(lateral, lateral);
+
+    /// <summary>
+    /// The centerline moved sideways, smoothly interpolating from <paramref name="startLateral"/> at Node0 (t = 0)
+    /// to <paramref name="endLateral"/> at Node1 (t = 1) with cubic smoothstep (3t² - 2t³), matching how ETS2
+    /// blends road_offset transitions between connected road segments.
+    /// </summary>
+    public Vector2[] Offset(float startLateral, float endLateral)
     {
         var result = new Vector2[Points.Length];
-        for (int i = 0; i < result.Length; i++) result[i] = Points[i] + Normals[i] * lateral;
+        float delta = endLateral - startLateral;
+        if (MathF.Abs(delta) < 1e-4f || Points.Length < 2)
+        {
+            for (int i = 0; i < result.Length; i++) result[i] = Points[i] + Normals[i] * endLateral;
+            return result;
+        }
+        int last = Points.Length - 1;
+        for (int i = 0; i <= last; i++)
+        {
+            float t = i / (float)last;
+            float s = t * t * (3f - 2f * t);
+            result[i] = Points[i] + Normals[i] * (startLateral + delta * s);
+        }
         return result;
     }
 }
@@ -31,6 +56,8 @@ public sealed class Lane
     public required float[] Heights;
     public Vector2 Min, Max;
     public bool Drivable = true;
+    /// <summary>False on unmarked / dirt / no-lines roads (low visual confidence: cannot engage here, keeps driving if already engaged).</summary>
+    public bool HasLaneLines = true;
 
     public RoadShape? Road;                // set for road lanes
     public RoadLaneSlot Slot;
@@ -38,6 +65,8 @@ public sealed class Lane
     public int CurveIndex = -1;
     /// <summary>Position in <see cref="LaneMap.Lanes"/>.</summary>
     public int Index;
+    /// <summary>Effective lane width in meters (prefab lanes always use standard <see cref="LaneLayout.LaneWidth"/>).</summary>
+    public float Width => Road != null && Slot.Width > 0.5f ? Slot.Width : LaneLayout.LaneWidth;
 }
 
 /// <param name="SignedOffset">Meters from the lane center; positive = the position is to the right, seen in the lane's direction of travel.</param>
@@ -62,10 +91,63 @@ public sealed class LaneMap
         Source = map;
         foreach (var p in map.Prefabs) PrefabsByUid[p.Uid] = p;
         var layouts = new Dictionary<(ulong, bool), RoadLaneSlot[]>();
+        RoadLaneSlot[] LayoutFor(RoadItem r, out RoadLook? lk)
+        {
+            defs.RoadLooks.TryGetValue(r.RoadLook, out lk);
+            var key = (r.RoadLook, r.LeftHandTraffic);
+            if (!layouts.TryGetValue(key, out var sl)) layouts[key] = sl = lk != null ? LaneLayout.For(lk, r.LeftHandTraffic) : [];
+            return sl;
+        }
+        var roadByUid = new Dictionary<ulong, RoadItem>(map.Roads.Count);
+        foreach (var r in map.Roads) roadByUid[r.Uid] = r;
+
+        float[]? StartOffsetsFor(RoadItem road, RoadLaneSlot[] slots, MapNode node0)
+        {
+            if (slots.Length == 0) return null;
+            ulong prevUid = node0.BackwardItemUid == road.Uid ? node0.ForwardItemUid : node0.BackwardItemUid;
+            if (prevUid == 0 || prevUid == road.Uid || !roadByUid.TryGetValue(prevUid, out var prev)) return null;
+            if (prev.Node1Uid != road.Node0Uid || prev.LeftHandTraffic != road.LeftHandTraffic) return null;
+            var prevSlots = LayoutFor(prev, out _);
+            if (prevSlots.Length == 0) return null;
+
+            static int[] SideIndices(RoadLaneSlot[] sl, bool withItem) => Enumerable.Range(0, sl.Length)
+                .Where(i => sl[i].Drivable && sl[i].WithItem == withItem)
+                .OrderBy(i => MathF.Abs(sl[i].Offset))
+                .ThenBy(i => sl[i].Offset)
+                .ToArray();
+
+            var rWith = SideIndices(slots, true); var pWith = SideIndices(prevSlots, true);
+            var rAg = SideIndices(slots, false); var pAg = SideIndices(prevSlots, false);
+            if (rWith.Length != pWith.Length || rAg.Length != pAg.Length) return null;
+
+            float[]? start = null;
+            void MapSide(int[] rIdx, int[] pIdx)
+            {
+                for (int k = 0; k < rIdx.Length; k++)
+                {
+                    float from = prevSlots[pIdx[k]].Offset;
+                    if (MathF.Abs(from - slots[rIdx[k]].Offset) > 0.05f)
+                    {
+                        if (start == null)
+                        {
+                            start = new float[slots.Length];
+                            for (int j = 0; j < slots.Length; j++) start[j] = slots[j].Offset;
+                        }
+                        start[rIdx[k]] = from;
+                    }
+                }
+            }
+            MapSide(rWith, pWith);
+            MapSide(rAg, pAg);
+            return start;
+        }
+
         foreach (var road in map.Roads)
         {
             if (!map.Nodes.TryGetValue(road.Node0Uid, out var a) || !map.Nodes.TryGetValue(road.Node1Uid, out var b)) continue;
-            int segments = Math.Clamp((int)MathF.Ceiling(road.Length / metersPerPoint), 2, 200);
+            var slots = LayoutFor(road, out var look);
+            var startOffsets = StartOffsetsFor(road, slots, a);
+            int segments = Math.Clamp((int)MathF.Ceiling(road.Length / metersPerPoint), startOffsets != null ? 8 : 2, 200);
             var pts = new Vector2[segments + 1];
             var normals = new Vector2[segments + 1];
             var hs = new float[segments + 1];
@@ -80,21 +162,23 @@ public sealed class LaneMap
                 normals[i] = new Vector2(-dir.Y, dir.X);
                 hs[i] = p.Y;
             }
-            defs.RoadLooks.TryGetValue(road.RoadLook, out var look);
-            var key = (road.RoadLook, road.LeftHandTraffic);
-            if (!layouts.TryGetValue(key, out var slots)) layouts[key] = slots = look != null ? LaneLayout.For(look, road.LeftHandTraffic) : [];
-            var shape = new RoadShape { Road = road, Look = look, Slots = slots, Points = pts, Normals = normals, Heights = hs };
+            bool roadMarked = RoadHasLaneLines(road, look);
+            var shape = new RoadShape { Road = road, Look = look, Slots = slots, StartOffsets = startOffsets, Points = pts, Normals = normals, Heights = hs, HasLaneLines = roadMarked };
             (shape.Min, shape.Max) = Bounds(pts);
-            float reach = slots.Length > 0 ? slots.Max(s => MathF.Abs(s.Offset)) + LaneLayout.LaneWidth : LaneLayout.LaneWidth;
+            float reach = LaneLayout.LaneWidth;
+            for (int i = 0; i < slots.Length; i++)
+                reach = MathF.Max(reach, MathF.Max(MathF.Abs(slots[i].Offset), MathF.Abs(shape.StartOffset(i))) + LaneLayout.LaneWidth);
             Roads.Add(shape);
             AddToGrid(_roadCells, shape, shape.Min - new Vector2(reach), shape.Max + new Vector2(reach));
 
-            foreach (var slot in slots)
+            for (int si = 0; si < slots.Length; si++)
             {
-                var lanePts = shape.Offset(slot.Offset);
+                var slot = slots[si];
+                var lanePts = shape.Offset(shape.StartOffset(si), slot.Offset);
                 var laneHs = hs;
                 if (!slot.WithItem) { Array.Reverse(lanePts); laneHs = hs.Reverse().ToArray(); }
-                AddLane(new Lane { Points = lanePts, Heights = laneHs, Road = shape, Slot = slot, Drivable = slot.Drivable });
+                bool marked = roadMarked && !slot.Type.Contains("slow_road", StringComparison.OrdinalIgnoreCase);
+                AddLane(new Lane { Points = lanePts, Heights = laneHs, Road = shape, Slot = slot, Drivable = slot.Drivable, HasLaneLines = marked });
             }
         }
 
@@ -104,8 +188,13 @@ public sealed class LaneMap
             for (int ci = 0; ci < p.Descriptor.Curves.Length; ci++)
             {
                 var c = p.Descriptor.Curves[ci];
-                bool straight = Vector3.Dot(c.StartDirection, c.EndDirection) > 0.9999f;
-                int segments = straight ? 1 : Math.Clamp((int)MathF.Ceiling(c.Length / 2.5f), 4, 48);
+                // Only collapse to 1 segment if BOTH directions align AND the chord is collinear with them
+                // (otherwise S-curves / lateral lane-shifts with parallel ends get flattened into diagonal chords).
+                var chord = c.End - c.Start;
+                float chordLen = chord.Length();
+                bool straight = Vector3.Dot(c.StartDirection, c.EndDirection) > 0.9999f
+                             && (chordLen < 1e-3f || Vector3.Dot(chord / chordLen, c.StartDirection) > 0.9999f);
+                int segments = straight ? 1 : Math.Clamp((int)MathF.Ceiling(MathF.Max(c.Length, chordLen) / 2.5f), 4, 48);
                 var pts = new Vector2[segments + 1];
                 var hs = new float[segments + 1];
                 for (int i = 0; i <= segments; i++)
@@ -117,6 +206,30 @@ public sealed class LaneMap
                 AddLane(new Lane { Points = pts, Heights = hs, Prefab = item, CurveIndex = ci });
             }
         }
+    }
+
+    private static bool VariantHasNoLines(ulong token)
+    {
+        if (token == 0) return false;
+        string s = Scs.Token.ToString(token);
+        return s.Contains("no_line", StringComparison.OrdinalIgnoreCase)
+            || s.Contains("no_lane", StringComparison.OrdinalIgnoreCase)
+            || s.Contains("noline", StringComparison.OrdinalIgnoreCase)
+            || s.Contains("nolane", StringComparison.OrdinalIgnoreCase)
+            || s.Contains("dirt", StringComparison.OrdinalIgnoreCase)
+            || s.Contains("gravel", StringComparison.OrdinalIgnoreCase)
+            || s.Contains("dust", StringComparison.OrdinalIgnoreCase)
+            || s.Contains("cobble", StringComparison.OrdinalIgnoreCase)
+            || s.Contains("unmark", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool RoadHasLaneLines(RoadItem road, RoadLook? look)
+    {
+        if (look != null && !look.HasLaneLines) return false;
+        if (VariantHasNoLines(road.RightLanesVariant) || VariantHasNoLines(road.LeftLanesVariant)
+            || VariantHasNoLines(road.RightTemplateVariant) || VariantHasNoLines(road.LeftTemplateVariant))
+            return false;
+        return true;
     }
 
     private void AddLane(Lane lane)
@@ -178,6 +291,33 @@ public sealed class LaneMap
 
     /// <summary>Lanes whose grid cells touch the square of the given radius around a point.</summary>
     public IEnumerable<Lane> LanesNear(float x, float z, float radius) => Near(_laneCells, x, z, radius);
+
+    public const float MinAdjacentGap = 2.2f, MaxAdjacentGap = 6.5f;
+
+    /// <summary>
+    /// The adjacent drivable lane on the same road going the same way (<paramref name="direction"/>: -1 = left, +1 = right
+    /// as the driver sees it), matched by physical lateral separation (same rule as <see cref="LaneGraph"/>).
+    /// </summary>
+    public Lane? AdjacentLane(Lane lane, int direction)
+    {
+        if (direction == 0 || lane.Road is not RoadShape road || lane.Points.Length == 0) return null;
+        int side = Math.Sign(direction);
+        var mid = lane.Points[lane.Points.Length / 2];
+        Lane? best = null;
+        float bestGap = float.MaxValue;
+        foreach (var c in LanesNear(mid.X, mid.Y, 12f))
+        {
+            if (ReferenceEquals(c, lane) || !ReferenceEquals(c.Road, road) || !c.Drivable || c.Slot.WithItem != lane.Slot.WithItem) continue;
+            float d = c.Slot.Offset - lane.Slot.Offset;
+            if (!lane.Slot.WithItem) d = -d; // positive = c is to the right in lane's direction of travel
+            if (MathF.Sign(d) != side) continue;
+            float ad = MathF.Abs(d);
+            if (ad < MinAdjacentGap || ad > MaxAdjacentGap || ad >= bestGap) continue;
+            bestGap = ad;
+            best = c;
+        }
+        return best;
+    }
 
     /// <summary>
     /// The lane a vehicle is in: the closest drivable lane center within <paramref name="radius"/>.

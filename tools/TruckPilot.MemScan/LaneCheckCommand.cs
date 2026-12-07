@@ -30,7 +30,7 @@ internal static class LaneCheckCommand
         Console.WriteLine("game folder: " + gameDir);
         var sw = Stopwatch.StartNew();
         var map = new GameMap();
-        map.LoadArchive(Path.Combine(gameDir, "base_map.scs"));
+        map.LoadGame(gameDir);
         using var defs = new GameDefs(gameDir);
         var lanes = new LaneMap(map, defs);
         Console.WriteLine($"lane map loaded in {sw.ElapsedMilliseconds} ms: {lanes.Lanes.Count} lanes");

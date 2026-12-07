@@ -298,7 +298,7 @@ internal static class LiveCommand
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
         var map = new GameMap();
-        map.LoadArchive(Path.Combine(gameDir, "base_map.scs"));
+        map.LoadGame(gameDir);
         using var defs = new GameDefs(gameDir);
         var lanes = new LaneMap(map, defs);
         Console.WriteLine($"map loaded in {sw.ElapsedMilliseconds} ms: {lanes.Roads.Count} roads, {map.Prefabs.Count} junction prefabs, {lanes.Lanes.Count} lanes " +

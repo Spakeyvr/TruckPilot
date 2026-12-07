@@ -18,7 +18,7 @@ internal static class LanesCheckCommand
     public static int Run(string gameDir, string[] args)
     {
         var map = new GameMap();
-        map.LoadArchive(Path.Combine(gameDir, "base_map.scs"));
+        map.LoadGame(gameDir);
         using var defs = new GameDefs(gameDir);
         Console.WriteLine($"{map.Roads.Count} roads, {map.Prefabs.Count} prefabs; {defs.RoadLooks.Count} road looks, {defs.PrefabDescriptorPaths.Count} prefab models");
 

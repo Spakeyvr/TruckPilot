@@ -63,7 +63,7 @@ public sealed class LaneGraph
                     float d = b.Slot.Offset - a.Slot.Offset;
                     if (!a.Slot.WithItem) d = -d;                 // positive = b is to the right in a's direction of travel
                     float ad = MathF.Abs(d);
-                    if (ad < 2.5f || ad > 6.5f) continue;
+                    if (ad < LaneMap.MinAdjacentGap || ad > LaneMap.MaxAdjacentGap) continue;
                     if (d > 0 && ad < bestR) { bestR = ad; Right[a.Index] = b.Index; }
                     if (d < 0 && ad < bestL) { bestL = ad; Left[a.Index] = b.Index; }
                 }
@@ -102,9 +102,20 @@ public sealed class LaneGraph
             return 15f;
         }
         if (lane.Points.Length < 2 || length < 1f) return 15f;
-        var d0 = Vector2.Normalize(lane.Points[1] - lane.Points[0]);
-        var d1 = Vector2.Normalize(lane.Points[^1] - lane.Points[^2]);
-        float turn = MathF.Acos(Math.Clamp(Vector2.Dot(d0, d1), -1, 1));
+        // Sum incremental segment turn angles so >180 deg loops (cloverleafs) do not wrap in Acos.
+        float turn = 0;
+        Vector2 prevDir = default;
+        bool hasPrev = false;
+        for (int k = 0; k + 1 < lane.Points.Length; k++)
+        {
+            var seg = lane.Points[k + 1] - lane.Points[k];
+            float sl = seg.Length();
+            if (sl < 1e-3f) continue;
+            var dir = seg / sl;
+            if (hasPrev) turn += MathF.Acos(Math.Clamp(Vector2.Dot(prevDir, dir), -1, 1));
+            prevDir = dir;
+            hasPrev = true;
+        }
         if (turn < 0.05f) return 20f;
         float radius = length / turn;
         return Math.Clamp(MathF.Sqrt(2.5f * radius), 5f, 22f);

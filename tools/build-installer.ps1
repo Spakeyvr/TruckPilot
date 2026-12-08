@@ -8,7 +8,11 @@ $cmake = (Get-Command cmake -ErrorAction SilentlyContinue).Source
 if (-not $cmake) { $cmake = 'C:\Program Files\CMake\bin\cmake.exe' }
 
 Write-Host 'Building the game plugin' -ForegroundColor Cyan
-& $cmake --build (Join-Path $root 'plugin\build') --config Release
+$pluginSrc = Join-Path $root 'plugin'
+$pluginBuild = Join-Path $root 'plugin\build'
+& $cmake -S $pluginSrc -B $pluginBuild -A x64
+if ($LASTEXITCODE -ne 0) { throw 'plugin configure failed' }
+& $cmake --build $pluginBuild --config Release
 if ($LASTEXITCODE -ne 0) { throw 'plugin build failed' }
 
 Write-Host 'Publishing TruckPilot' -ForegroundColor Cyan

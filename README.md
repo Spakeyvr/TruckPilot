@@ -23,6 +23,12 @@ A Tesla-style driver-assistance (ADAS) app and driving visualization for **Euro 
 
 ---
 
+## Install
+
+Download `TruckPilot-Setup.exe` from the [latest release](../../releases/latest), run it, and follow the setup. Full steps are in the release notes.
+
+---
+
 ## Requirements
 
 - **OS:** Windows 10 / 11 (x64)

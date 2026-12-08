@@ -95,7 +95,8 @@ public sealed class SpeedKeeper
     /// <param name="speedDt">Actual simulation delta for acceleration estimation (0 on duplicate frames, NaN after a hitch to resync without spiking).</param>
     /// <param name="stopDistance">Optional distance (m) to a required stop (e.g. intersection turn ahead); null when not stopping.</param>
     /// <param name="forceStop">True during active Take Over stopping: decelerates firmly to 0 m/s and holds the brake until the driver takes over.</param>
-    public SpeedOutput Update(float speed, float dt, LaneRoute? route, float s, LeadVehicle? lead = null, bool throttleOverride = false, float speedDt = -1f, float? stopDistance = null, bool forceStop = false)
+    /// <param name="gameCruiseControl">True while the game's own cruise control is active: keep braking normally, but send no throttle and pause throttle learning.</param>
+    public SpeedOutput Update(float speed, float dt, LaneRoute? route, float s, LeadVehicle? lead = null, bool throttleOverride = false, float speedDt = -1f, float? stopDistance = null, bool forceStop = false, bool gameCruiseControl = false)
     {
         float stepDt = float.IsFinite(dt) && dt > 0f ? Math.Clamp(dt, 0f, 0.1f) : 0f;
         if (!_started || float.IsNaN(speedDt)) { _lastSpeed = speed; _started = true; }
@@ -209,13 +210,16 @@ public sealed class SpeedKeeper
         else
         {
             if (pedalDt > 0) _brakeTrim *= MathF.Exp(-pedalDt / 120f);
-            float shape = HoldShape(speed);
-            throttle = Math.Clamp(_hold * shape + wanted / AccelerationPerThrottle, 0, 1);
-            // The holding throttle follows what is left of the speed error near the target (hills, load, speed).
-            float error = target - speed;
-            bool near = limiter == SpeedLimiter.SetSpeed && MathF.Abs(error) < 2.5f && !throttleOverride;
-            bool pushing = (throttle >= 1 && error > 0) || (throttle <= 0 && error < 0);
-            if (pedalDt > 0 && near && !pushing) _hold = Math.Clamp(_hold + 0.04f * error * pedalDt / shape, 0.02f, 0.9f);
+            if (!gameCruiseControl)
+            {
+                float shape = HoldShape(speed);
+                throttle = Math.Clamp(_hold * shape + wanted / AccelerationPerThrottle, 0, 1);
+                // The holding throttle follows what is left of the speed error near the target (hills, load, speed).
+                float error = target - speed;
+                bool near = limiter == SpeedLimiter.SetSpeed && MathF.Abs(error) < 2.5f && !throttleOverride;
+                bool pushing = (throttle >= 1 && error > 0) || (throttle <= 0 && error < 0);
+                if (pedalDt > 0 && near && !pushing) _hold = Math.Clamp(_hold + 0.04f * error * pedalDt / shape, 0.02f, 0.9f);
+            }
         }
         // Standstill hold with hysteresis: stay braked behind stopped traffic or during a takeover stop until released.
         if (forceStop && speed < 0.5f)
@@ -225,6 +229,7 @@ public sealed class SpeedKeeper
         else if (speed < 0.3f && (wanted <= 0 || (lead != null && leadGap <= StandstillGap + 0.5f && leadSpeedActual < 0.5f)))
             _standstillHold = true;
         if (_standstillHold) { brake = MathF.Max(brake, forceStop ? 0.48f : 0.35f); throttle = 0; }
+        if (gameCruiseControl) { throttle = 0; _throttle = 0; }
         if (throttleOverride && !forceStop) { brake = 0; throttle = 0; _brake = 0; }
 
         // no jerks, and never both pedals

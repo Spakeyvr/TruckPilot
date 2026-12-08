@@ -96,6 +96,16 @@ internal static class LaneSimCommand
             ok &= brakeOk;
             Console.WriteLine($"{(brakeOk ? "PASS" : "FAIL")}  brake build-up spread across 30/60/144 fps: {spread * 1000:0} ms (limit {oneFrame * 1000:0} ms)");
         }
+        {
+            // Regression test (B1): with game cruise control active, SpeedKeeper sends no throttle but still brakes for slower traffic.
+            var sk = new SpeedKeeper { SetSpeed = 23.6f };
+            SpeedOutput clear = default, slowed = default;
+            for (int i = 0; i < 30; i++) clear = sk.Update(20f, 0.01f, null, 0f, lead: null, gameCruiseControl: true);
+            for (int i = 0; i < 30; i++) slowed = sk.Update(23.6f, 0.01f, null, 0f, lead: new LeadVehicle(25f, 10f), gameCruiseControl: true);
+            bool ccOk = clear.Throttle == 0f && clear.Brake == 0f && slowed.Throttle == 0f && slowed.Brake > 0.1f;
+            ok &= ccOk;
+            Console.WriteLine($"{(ccOk ? "PASS" : "FAIL")}  braking with game cruise control on: clear (thr {clear.Throttle:0.00} brk {clear.Brake:0.00}), slower lead (thr {slowed.Throttle:0.00} brk {slowed.Brake:0.00})");
+        }
         if (first != null)
         {
             Console.WriteLine("largest offset per 20 s of the first drive:");

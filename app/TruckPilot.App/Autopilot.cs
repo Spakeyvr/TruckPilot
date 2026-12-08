@@ -170,6 +170,9 @@ internal sealed class Autopilot : IDisposable
     private bool _throttleOverride;
     private float _throttleCommand, _brakeCommand;
     private double _cancelCruiseUntil;
+    private double _nextCancelCruiseAt;
+    private int _cancelCruiseAttempts;
+    private bool _cruiseWarned;
     // The driver's pedals are what the game reports minus what we sent. While our own pedal value is changing the two
     // are a frame apart and the difference is not zero, so the limits grow with how fast ours is changing.
     private float _throttleBaseline, _brakeBaseline;
@@ -431,6 +434,9 @@ internal sealed class Autopilot : IDisposable
         _cancelBlinker = 0;
         _cancelBlinkerUntil = 0;
         _cancelCruiseUntil = 0;
+        _nextCancelCruiseAt = 0;
+        _cancelCruiseAttempts = 0;
+        _cruiseWarned = false;
         _nagProgress = 0f;
         _nagOverdue = 0f;
         _handsOnTicks = 0;
@@ -1113,7 +1119,6 @@ internal sealed class Autopilot : IDisposable
                 _speedOffset = MathF.Max(limit > 1f ? Settings.Current.SpeedOffsetKmh / 3.6f : 0, MathF.Round((t.Speed - _speedBase) * 3.6f) / 3.6f);
                 _speedSteps = 0;
                 _cruise.Reset();
-                if (t.CruiseControl > 0.5f) _cancelCruiseUntil = now + 0.15;    // switch off game's cruise control so it won't fight SpeedKeeper
                 // Always engage as normal Autopilot with the normal engage sound; on highways with a route, NoA activates
                 // smoothly afterwards and plays Chime.NoaEngage at that transition.
                 Say("TruckPilot on", false, Chime.Engage);
@@ -1155,9 +1160,35 @@ internal sealed class Autopilot : IDisposable
             _cruise.SetSpeed = Math.Clamp(_speedBase + _speedOffset, 15f / 3.6f, 130f / 3.6f);
             _speedOffset = _cruise.SetSpeed - _speedBase;
             _throttleOverride = !_takeOverStopping && now < _throttleOverrideUntil;
+            bool gameCruise = t.CruiseControl > 0.5f;
+            if (_keeper.Engaged && gameCruise)
+            {
+                // Cancel the game's cruise control (up to 3 short presses ~1 s apart), then ask the driver if it stays on.
+                if (_cancelCruiseUntil == 0)
+                {
+                    if (_cancelCruiseAttempts < 3 && now >= _nextCancelCruiseAt)
+                    {
+                        _cancelCruiseUntil = now + 0.15;
+                        _nextCancelCruiseAt = now + 1.0;
+                        _cancelCruiseAttempts++;
+                    }
+                    else if (_cancelCruiseAttempts >= 3 && !_cruiseWarned && now >= _nextCancelCruiseAt)
+                    {
+                        _cruiseWarned = true;
+                        Say("Switch off the game's cruise control", true, Chime.None);
+                    }
+                }
+            }
+            else if (!gameCruise)
+            {
+                _cancelCruiseUntil = 0;
+                _nextCancelCruiseAt = 0;
+                _cancelCruiseAttempts = 0;
+                _cruiseWarned = false;
+            }
             _cruise.TimeGap = Settings.Current.TimeGap;
-            _speedOut = _cruise.Update(t.Speed, frame.ControllerDt, _keeper.Route, _out.S, _picture.Lead, _throttleOverride || t.CruiseControl > 0.5f,
-                speedDt: frame.SpeedDt, stopDistance: stopDistance, forceStop: _takeOverStopping);
+            _speedOut = _cruise.Update(t.Speed, frame.ControllerDt, _keeper.Route, _out.S, _picture.Lead, _throttleOverride,
+                speedDt: frame.SpeedDt, stopDistance: stopDistance, forceStop: _takeOverStopping, gameCruiseControl: gameCruise);
             _throttleCommand = _speedOut.Throttle; _brakeCommand = _speedOut.Brake;
         }
         else { _throttleCommand = _brakeCommand = 0; _throttleOverride = false; _speedOut = default; }

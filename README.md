@@ -19,7 +19,7 @@ A Tesla-style driver-assistance (ADAS) app and driving visualization for **Euro 
   - Full-screen **"Take Over Immediately"** alert when approaching non-highway intersection turns or on urgent disengagements
   - Optional **"Hands-on-wheel reminder"** (simulates Autopilot's escalating *"Apply slight turning force to steering wheel"* prompt, pulsing top-edge glow, chime, and forced disengage)
 - **Force-Feedback Steering Wheel Support (`WheelFeedback`)** — Optionally drives your DirectInput FFB wheel to follow Autopilot's steering, holds a Tesla-like detent so twisting the wheel naturally takes over, and provides a speed-sensitive driving feel while disengaged. Works with keyboard and gamepad too.
-- **Custom Sound Packs** — Ships with built-in synthesized chimes (no third-party or Tesla audio included) and supports custom `.wav`, `.mp3`, or `.ogg` packs in `Documents\TruckPilot\SoundPacks\`.
+- **Custom Sound Packs** — Ships with built-in synthesized chimes (no third-party or Tesla audio included; picking the optional **Tesla** pack on the Sound page downloads its sounds from Tesla's online owner's manual) and supports custom `.wav`, `.mp3`, or `.ogg` packs in `Documents\TruckPilot\SoundPacks\`.
 
 ---
 
@@ -123,7 +123,7 @@ TruckPilot.exe --sounds <pack-name>
 
 ## Drive Logs & Privacy
 
-While driving, TruckPilot records telemetry and controller data locally to `%LOCALAPPDATA%\TruckPilot\logs\autopilot_*.csv` so issues can be reviewed afterwards. When a new log starts, the oldest `autopilot_*.csv` files are automatically removed to keep the total under 250 MB. Nothing is uploaded or sent over the network.
+While driving, TruckPilot records telemetry and controller data locally to `%LOCALAPPDATA%\TruckPilot\logs\autopilot_*.csv` so issues can be reviewed afterwards. When a new log starts, the oldest `autopilot_*.csv` files are automatically removed to keep the total under 250 MB. Nothing is uploaded. TruckPilot only goes online if you pick the **Tesla** sound pack, to download it from tesla.com.
 
 ---
 

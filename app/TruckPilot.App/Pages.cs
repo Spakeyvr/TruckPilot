@@ -333,15 +333,18 @@ internal sealed class DrivingPage : Page
 internal sealed class SoundPage : Page
 {
     private readonly Select _pack;
+    private readonly Row _packRow;
     private string[] _packs = [];
+    private bool _downloading;
+    private const string PackHint = "Packs are folders in Documents\\TruckPilot\\SoundPacks.";
 
     public SoundPage() : base("Sound")
     {
         var s = Settings.Current;
         var card = Section("Sounds");
         _pack = new Select([], 0, 220);
-        _pack.Changed += i => { Settings.Update(x => x.SoundPack = i == 0 ? "default" : _packs[i - 1]); Sounds.Reload(); Sounds.Play(SoundEvent.Engage); };
-        card.Add(new Row("Sound pack", "Packs are folders in Documents\\TruckPilot\\SoundPacks.", _pack));
+        _pack.Changed += i => PickPack(i == 0 ? "default" : _packs[i - 1]);
+        _packRow = card.Add(new Row("Sound pack", PackHint, _pack));
         static string VolText(float v) => v <= 0.005f ? "Muted" : $"{MathF.Round(v * 100f):0}%";
         var volume = new Slider(s.Volume);
         var volRow = card.Add(new Row("Volume", VolText(s.Volume), volume));
@@ -380,9 +383,33 @@ internal sealed class SoundPage : Page
 
     private void LoadPacks()
     {
-        _packs = Sounds.Packs();
+        // Tesla comes second, also before it has been downloaded.
+        _packs = [TeslaSounds.PackName, .. Sounds.Packs().Where(p => !IsTesla(p))];
         int at = Array.FindIndex(_packs, p => string.Equals(p, Settings.Current.SoundPack, StringComparison.OrdinalIgnoreCase));
-        _pack.SetItems(["Built-in", .. _packs], at + 1);
+        if (at == 0 && !TeslaSounds.Installed) at = -1;                      // the pack was deleted: the built-in sounds are playing
+        _pack.SetItems(["Built-in", .. _packs.Select(p => IsTesla(p) && !TeslaSounds.Installed ? "Tesla (download)" : p)], at + 1);
+    }
+
+    private static bool IsTesla(string pack) => string.Equals(pack, TeslaSounds.PackName, StringComparison.OrdinalIgnoreCase);
+
+    private async void PickPack(string pack)
+    {
+        if (_downloading) { LoadPacks(); return; }
+        _packRow.Description = PackHint;
+        if (IsTesla(pack) && !TeslaSounds.Installed)
+        {
+            _downloading = true;
+            _packRow.Description = "Downloading the sounds from tesla.com...";
+            string? error = await TeslaSounds.Install();
+            _downloading = false;
+            if (IsDisposed) return;
+            _packRow.Description = error ?? PackHint;
+            if (error != null) { LoadPacks(); return; }
+        }
+        Settings.Update(x => x.SoundPack = pack);
+        Sounds.Reload();
+        Sounds.Play(SoundEvent.Engage);
+        LoadPacks();
     }
 
     protected override void OnVisibleChanged(EventArgs e) { if (Visible) LoadPacks(); base.OnVisibleChanged(e); }

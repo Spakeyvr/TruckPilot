@@ -360,6 +360,12 @@ internal static class Sounds
         return ReadAll(resampled, int.MaxValue);
     }
 
+    /// <summary>Throws if a file cannot be used as a sound.</summary>
+    public static void CheckReadable(string path)
+    {
+        if (Decode(path).Length == 0) throw new InvalidDataException($"{Path.GetFileName(path)} has no sound in it");
+    }
+
     private static float[] ReadAll(ISampleProvider source, int max)
     {
         var all = new List<float>();
@@ -591,7 +597,7 @@ internal static class Sounds
 
     // ---------------------------------------------------------------- log and the --sounds test
 
-    private static void Log(string message)
+    internal static void Log(string message)
     {
         _echo?.Invoke("  ! " + message);
         Debug.WriteLine("sounds: " + message);
@@ -621,6 +627,12 @@ internal static class Sounds
             WriteHelpFiles(force: true);
             Console.WriteLine($"wrote {Path.Combine(PacksFolder, "README.txt")} and {Path.Combine(PacksFolder, ExportName)}");
             return 0;
+        }
+        if (string.Equals(arg, "get-tesla", StringComparison.OrdinalIgnoreCase))
+        {
+            string? error = TeslaSounds.Install().GetAwaiter().GetResult();
+            Console.WriteLine(error ?? $"the Tesla sounds are in {PacksFolder}");
+            return error == null ? 0 : 1;
         }
         _packOverride = arg;
         var clips = Load();

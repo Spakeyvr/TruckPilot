@@ -15,6 +15,8 @@
 #include <stdarg.h>
 #include <string.h>
 #include <stdlib.h>
+#include <math.h>
+#include <atomic>
 
 #include "scssdk_telemetry.h"
 #include "scssdk_input.h"
@@ -34,11 +36,12 @@
 // ---------------------------------------------------------------------------------------------
 // Logging (goes to the game's log: Documents\Euro Truck Simulator 2\game.log.txt)
 
-static scs_log_t g_game_log = nullptr;
+static std::atomic<scs_log_t> g_game_log{nullptr};
 
 static void tp_log(const scs_log_type_t type, const char *const fmt, ...)
 {
-	if (!g_game_log) return;
+	scs_log_t log = g_game_log.load(std::memory_order_acquire);
+	if (!log) return;
 	char text[600];
 	int prefix = _snprintf_s(text, sizeof(text), _TRUNCATE, "[TruckPilot] ");
 	if (prefix < 0) prefix = 0;
@@ -46,7 +49,7 @@ static void tp_log(const scs_log_type_t type, const char *const fmt, ...)
 	va_start(args, fmt);
 	vsnprintf_s(text + prefix, sizeof(text) - prefix, _TRUNCATE, fmt, args);
 	va_end(args);
-	g_game_log(type, text);
+	log(type, text);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -115,15 +118,13 @@ static bool shared_acquire()
 	return true;
 }
 
+static void publish_shutdown_state();
+
 static void shared_release()
 {
 	if (g_shared_refcount <= 0) return;
 	if (--g_shared_refcount > 0) return;
-	if (g_shared_telemetry) {
-		g_shared_telemetry->paused = 1;
-		g_shared_telemetry->input_device_active = 0;
-		g_shared_telemetry->control_link_ok = 0;
-	}
+	publish_shutdown_state();
 	g_shared_telemetry = nullptr;
 	g_shared_control = nullptr;
 	g_shared_job = nullptr;
@@ -209,6 +210,31 @@ static void publish_trailers()
 	dst->sequence = seq + 2u;
 }
 
+static void publish_shutdown_state()
+{
+	if (g_shared_telemetry) {
+		AcquireSRWLockExclusive(&g_sent_lock);
+		g_sent_input_active = 0;
+		g_sent_link_ok = 0;
+		g_sent_steering = g_sent_aforward = g_sent_abackward = 0.0f;
+		g_sent_buttons = 0;
+		ReleaseSRWLockExclusive(&g_sent_lock);
+		g_staging.paused = 1;
+		publish_staging();
+	}
+	if (g_shared_job) {
+		g_job_staging.job_active = 0;
+		g_job_staging.trailer_connected = 0;
+		++g_job_staging.job_serial;
+		publish_job();
+	}
+	if (g_shared_trailers) {
+		for (int n = 0; n < TP_MAX_TRAILERS; ++n) g_trailers_staging.trailers[n].connected = 0;
+		++g_trailers_staging.config_serial;
+		publish_trailers();
+	}
+}
+
 #define UNUSED(x)
 
 static SCSAPI_VOID store_float(const scs_string_t UNUSED(name), const scs_u32_t UNUSED(index), const scs_value_t *const value, const scs_context_t context)
@@ -242,6 +268,9 @@ static SCSAPI_VOID store_placement(const scs_string_t UNUSED(name), const scs_u3
 		const scs_value_dplacement_t &p = value->value_dplacement;
 		g_staging.pos_x = p.position.x; g_staging.pos_y = p.position.y; g_staging.pos_z = p.position.z;
 		g_staging.heading = p.orientation.heading; g_staging.pitch = p.orientation.pitch; g_staging.roll = p.orientation.roll;
+	} else {
+		g_staging.pos_x = g_staging.pos_y = g_staging.pos_z = 0.0;
+		g_staging.heading = g_staging.pitch = g_staging.roll = 0.0f;
 	}
 }
 
@@ -251,6 +280,9 @@ static SCSAPI_VOID store_trailer_placement(const scs_string_t UNUSED(name), cons
 		const scs_value_dplacement_t &p = value->value_dplacement;
 		g_job_staging.trailer_x = p.position.x; g_job_staging.trailer_y = p.position.y; g_job_staging.trailer_z = p.position.z;
 		g_job_staging.trailer_heading = p.orientation.heading; g_job_staging.trailer_pitch = p.orientation.pitch; g_job_staging.trailer_roll = p.orientation.roll;
+	} else {
+		g_job_staging.trailer_x = g_job_staging.trailer_y = g_job_staging.trailer_z = 0.0;
+		g_job_staging.trailer_heading = g_job_staging.trailer_pitch = g_job_staging.trailer_roll = 0.0f;
 	}
 }
 
@@ -261,6 +293,9 @@ static SCSAPI_VOID store_trailer_n_placement(const scs_string_t UNUSED(name), co
 		const scs_value_dplacement_t &p = value->value_dplacement;
 		t->x = p.position.x; t->y = p.position.y; t->z = p.position.z;
 		t->heading = p.orientation.heading; t->pitch = p.orientation.pitch; t->roll = p.orientation.roll;
+	} else {
+		t->x = t->y = t->z = 0.0;
+		t->heading = t->pitch = t->roll = 0.0f;
 	}
 }
 
@@ -280,6 +315,7 @@ static void copy_fvector(float *dst, const scs_value_t &v)
 static void on_vehicle_configuration(const scs_telemetry_configuration_t *info)
 {
 	if (strcmp(info->id, SCS_TELEMETRY_CONFIG_truck) == 0) {
+		g_trailers_staging.truck_hook[0] = g_trailers_staging.truck_hook[1] = g_trailers_staging.truck_hook[2] = 0.0f;
 		for (const scs_named_value_t *a = info->attributes; a && a->name; ++a)
 			if (strcmp(a->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_hook_position) == 0) copy_fvector(g_trailers_staging.truck_hook, a->value);
 		++g_trailers_staging.config_serial;
@@ -290,7 +326,14 @@ static void on_vehicle_configuration(const scs_telemetry_configuration_t *info)
 	const size_t prefix = strlen(SCS_TELEMETRY_CONFIG_trailer);
 	if (strncmp(info->id, SCS_TELEMETRY_CONFIG_trailer, prefix) != 0) return;
 	int n = 0;
-	if (info->id[prefix] == '.') n = atoi(info->id + prefix + 1);
+	if (info->id[prefix] == '.') {
+		const char *num = info->id + prefix + 1;
+		if (*num < '0' || *num > '9') return;
+		char *end = nullptr;
+		long parsed = strtol(num, &end, 10);
+		if (!end || *end != 0 || parsed < 0 || parsed >= TP_MAX_TRAILERS) return;
+		n = static_cast<int>(parsed);
+	}
 	else if (info->id[prefix] != 0) return;
 	if (n < 0 || n >= TP_MAX_TRAILERS) return;
 	tp_trailer_t &t = g_trailers_staging.trailers[n];
@@ -311,7 +354,8 @@ static void on_vehicle_configuration(const scs_telemetry_configuration_t *info)
 	}
 	if (t.wheel_count > TP_MAX_TRAILER_WHEELS) t.wheel_count = TP_MAX_TRAILER_WHEELS;
 	++g_trailers_staging.config_serial;
-	tp_log(SCS_LOG_TYPE_message, "Trailer %d: %s, body %s, %u wheels, hook z %.2f", n, t.id, t.body_type, t.wheel_count, t.hook[2]);
+	if (t.has_config)
+		tp_log(SCS_LOG_TYPE_message, "Trailer %d: %s, body %s, %u wheels, hook z %.2f", n, t.id, t.body_type, t.wheel_count, t.hook[2]);
 	publish_trailers();
 }
 
@@ -378,7 +422,7 @@ SCSAPI_RESULT scs_telemetry_init(const scs_u32_t version, const scs_telemetry_in
 {
 	if (version != SCS_TELEMETRY_VERSION_1_00) return SCS_RESULT_unsupported;
 	const scs_telemetry_init_params_v100_t *p = static_cast<const scs_telemetry_init_params_v100_t *>(params);
-	g_game_log = p->common.log;
+	g_game_log.store(p->common.log, std::memory_order_release);
 
 	const bool is_ets2 = strcmp(p->common.game_id, SCS_GAME_ID_EUT2) == 0;
 	const bool is_ats = strcmp(p->common.game_id, SCS_GAME_ID_ATS) == 0;
@@ -388,7 +432,8 @@ SCSAPI_RESULT scs_telemetry_init(const scs_u32_t version, const scs_telemetry_in
 		tp_log(SCS_LOG_TYPE_warning, "Unknown game, not loading");
 		return SCS_RESULT_unsupported;
 	}
-	if (is_ets2 && SCS_GET_MAJOR_VERSION(p->common.game_version) > SCS_GET_MAJOR_VERSION(SCS_TELEMETRY_EUT2_GAME_VERSION_CURRENT)) {
+	const scs_u32_t expected_ver = is_ets2 ? SCS_TELEMETRY_EUT2_GAME_VERSION_CURRENT : SCS_TELEMETRY_ATS_GAME_VERSION_CURRENT;
+	if (SCS_GET_MAJOR_VERSION(p->common.game_version) > SCS_GET_MAJOR_VERSION(expected_ver)) {
 		tp_log(SCS_LOG_TYPE_warning, "Game telemetry major version is newer than this plugin was built for");
 	}
 
@@ -410,14 +455,14 @@ SCSAPI_RESULT scs_telemetry_init(const scs_u32_t version, const scs_telemetry_in
 		p->register_for_event(SCS_TELEMETRY_EVENT_paused, on_pause, nullptr) == SCS_RESULT_ok &&
 		p->register_for_event(SCS_TELEMETRY_EVENT_started, on_pause, nullptr) == SCS_RESULT_ok &&
 		p->register_for_event(SCS_TELEMETRY_EVENT_configuration, on_configuration, nullptr) == SCS_RESULT_ok;
-	// Gameplay events exist since telemetry 1.01 of the game; optional.
-	if (p->register_for_event(SCS_TELEMETRY_EVENT_gameplay, on_gameplay, nullptr) != SCS_RESULT_ok)
-		tp_log(SCS_LOG_TYPE_warning, "Gameplay events not available");
 	if (!events_ok) {
 		tp_log(SCS_LOG_TYPE_error, "Unable to register telemetry events");
 		shared_release();
 		return SCS_RESULT_generic_error;
 	}
+	// Gameplay events exist since telemetry 1.01 of the game; optional.
+	if (p->register_for_event(SCS_TELEMETRY_EVENT_gameplay, on_gameplay, nullptr) != SCS_RESULT_ok)
+		tp_log(SCS_LOG_TYPE_warning, "Gameplay events not available");
 
 	// Missing channels are OK: they just stay at zero (we log which ones fail).
 	int failed = 0;
@@ -467,6 +512,8 @@ SCSAPI_RESULT scs_telemetry_init(const scs_u32_t version, const scs_telemetry_in
 
 	g_telemetry_initialized = true;
 	publish_staging();
+	publish_job();
+	publish_trailers();
 	tp_log(SCS_LOG_TYPE_message, "Telemetry ready (%d channel(s) unavailable)", failed);
 	return SCS_RESULT_ok;
 }
@@ -476,11 +523,18 @@ SCSAPI_VOID scs_telemetry_shutdown(void)
 	if (g_telemetry_initialized) {
 		g_staging.paused = 1;
 		publish_staging();
+		g_job_staging.job_active = 0;
+		g_job_staging.trailer_connected = 0;
+		++g_job_staging.job_serial;
+		publish_job();
+		for (int n = 0; n < TP_MAX_TRAILERS; ++n) g_trailers_staging.trailers[n].connected = 0;
+		++g_trailers_staging.config_serial;
+		publish_trailers();
 		g_telemetry_initialized = false;
 		shared_release();
 	}
 	tp_log(SCS_LOG_TYPE_message, "Telemetry shutdown");
-	if (!g_input_api_initialized) g_game_log = nullptr;  // input API may still be using the log
+	if (!g_input_api_initialized) g_game_log.store(nullptr, std::memory_order_release);  // input API may still be using the log
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -527,6 +581,7 @@ static const uint32_t g_button_bit_for_input[IN_COUNT] = {
 struct input_state_t
 {
 	bool initialized = false;
+	bool last_enable = false;
 	uint32_t last_heartbeat = 0;
 	ULONGLONG last_heartbeat_change_ms = 0;
 	float steering = 0.0f, aforward = 0.0f, abackward = 0.0f;
@@ -537,7 +592,7 @@ static input_state_t g_input;
 
 static float clampf(float v, float lo, float hi)
 {
-	if (!(v == v)) return 0.0f;  // NaN -> neutral
+	if (!isfinite(v)) return 0.0f;  // NaN / Inf -> neutral
 	return v < lo ? lo : (v > hi ? hi : v);
 }
 
@@ -566,7 +621,8 @@ static void refresh_control()
 				g_input.last_heartbeat = c.heartbeat;
 				g_input.last_heartbeat_change_ms = now;
 			}
-			const bool fresh = (now - g_input.last_heartbeat_change_ms) <= TP_CONTROL_TIMEOUT_MS;
+			const bool fresh = g_input.last_heartbeat_change_ms != 0 && (now - g_input.last_heartbeat_change_ms) <= TP_CONTROL_TIMEOUT_MS;
+			g_input.last_enable = (c.enable != 0);
 			if (fresh && c.enable) {
 				link_ok = true;
 				g_input.steering = clampf(c.steering, -1.0f, 1.0f);
@@ -578,6 +634,7 @@ static void refresh_control()
 				g_input.buttons = 0;
 			}
 		} else {
+			g_input.last_enable = false;
 			g_input.steering = g_input.aforward = g_input.abackward = 0.0f;
 			g_input.buttons = 0;
 		}
@@ -586,8 +643,9 @@ static void refresh_control()
 		// instead of dropping steering/pedals to zero for a frame.
 		const bool fresh = g_input.last_heartbeat_change_ms != 0 && (now - g_input.last_heartbeat_change_ms) <= TP_CONTROL_TIMEOUT_MS;
 		if (fresh) {
-			link_ok = true;
+			link_ok = g_input.last_enable;
 		} else {
+			g_input.last_enable = false;
 			g_input.steering = g_input.aforward = g_input.abackward = 0.0f;
 			g_input.buttons = 0;
 		}
@@ -638,7 +696,7 @@ SCSAPI_RESULT scs_input_init(const scs_u32_t version, const scs_input_init_param
 {
 	if (version != SCS_INPUT_VERSION_1_00) return SCS_RESULT_unsupported;
 	const scs_input_init_params_v100_t *p = static_cast<const scs_input_init_params_v100_t *>(params);
-	if (!g_game_log) g_game_log = p->common.log;
+	if (!g_game_log.load(std::memory_order_acquire)) g_game_log.store(p->common.log, std::memory_order_release);
 
 	if (strcmp(p->common.game_id, SCS_GAME_ID_EUT2) != 0 && strcmp(p->common.game_id, SCS_GAME_ID_ATS) != 0) {
 		return SCS_RESULT_unsupported;
@@ -661,6 +719,9 @@ SCSAPI_RESULT scs_input_init(const scs_u32_t version, const scs_input_init_param
 		return SCS_RESULT_generic_error;
 	}
 	g_input = input_state_t{};
+	// Seed last_heartbeat from any pre-existing control block so stale data left by a crashed app is never applied on init.
+	if (g_shared_control && g_shared_control->magic == TP_CONTROL_MAGIC && g_shared_control->layout_version == TP_LAYOUT_VERSION)
+		g_input.last_heartbeat = g_shared_control->heartbeat;
 	g_input.initialized = true;
 	g_input_api_initialized = true;
 	tp_log(SCS_LOG_TYPE_message, "Semantical input device registered (%u inputs)", (unsigned)IN_COUNT);
@@ -681,7 +742,7 @@ SCSAPI_VOID scs_input_shutdown(void)
 		shared_release();
 	}
 	tp_log(SCS_LOG_TYPE_message, "Input shutdown");
-	if (!g_telemetry_initialized) g_game_log = nullptr;
+	if (!g_telemetry_initialized) g_game_log.store(nullptr, std::memory_order_release);
 }
 
 BOOL APIENTRY DllMain(HMODULE UNUSED(module), DWORD UNUSED(reason), LPVOID UNUSED(reserved))

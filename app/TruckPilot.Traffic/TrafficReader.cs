@@ -282,7 +282,12 @@ public sealed class TrafficReader : IDisposable
         if (!ProcessMemory.LooksLikePointer(manager)) { Status = "layout check failed: traffic manager pointer is not a pointer"; return; }
 
         Span<byte> head = stackalloc byte[0x20];
-        if (!pm.Read(manager + ManagerVehicleArray, head)) { Status = "layout check failed: traffic manager not readable"; return; }
+        if (!pm.Read(manager + ManagerVehicleArray, head))
+        {
+            if (!pm.IsAlive) { Detach("game has exited"); return; }
+            Status = "layout check failed: traffic manager not readable";
+            return;
+        }
         ulong arrayVtable = BinaryPrimitives.ReadUInt64LittleEndian(head);
         ulong data = BinaryPrimitives.ReadUInt64LittleEndian(head[8..]);
         ulong count = BinaryPrimitives.ReadUInt64LittleEndian(head[16..]);
@@ -296,7 +301,12 @@ public sealed class TrafficReader : IDisposable
 
         int bytes = (int)count * ArrayEntrySize;
         if (_arrayBuf.Length < bytes) _arrayBuf = new byte[Math.Max(bytes, _arrayBuf.Length * 2)];
-        if (!pm.Read(data, _arrayBuf.AsSpan(0, bytes))) { Status = "vehicle array not readable (changing?)"; return; }
+        if (!pm.Read(data, _arrayBuf.AsSpan(0, bytes)))
+        {
+            if (!pm.IsAlive) { Detach("game has exited"); return; }
+            Status = "vehicle array not readable (changing?)";
+            return;
+        }
 
         long tick = Environment.TickCount64;
         _readCount++;
@@ -362,9 +372,10 @@ public sealed class TrafficReader : IDisposable
             bool jump = tick - k.Tick < 1000 && (Math.Abs(v.OriginX - k.X) > 100 || Math.Abs(v.OriginZ - k.Z) > 100);
             if (!jump) break;
             // Same vehicle but far from where it was a moment ago. A read can land in the middle of the game moving
-            // it across a sector border (local position and sector index are written one after the other): read again.
+            // it across a sector border (local position and sector index are written one after the other): spin briefly and read again.
             // If it is still far away, treat it as a new vehicle.
-            if (attempt >= 1) { sameVehicle = false; break; }
+            if (attempt >= 2) { sameVehicle = false; break; }
+            Thread.SpinWait(50);
         }
 
         if (!sameVehicle)
@@ -378,7 +389,7 @@ public sealed class TrafficReader : IDisposable
         v.Address = addr;
         v.Name = k.Name;
         if (ProcessMemory.LooksLikePointer(physics) && pm.Read(physics + PhysicsSpeed, out SpeedPair sp)
-            && float.IsFinite(sp.Speed) && Math.Abs(sp.Speed) < 120 && float.IsFinite(sp.Acceleration))
+            && float.IsFinite(sp.Speed) && Math.Abs(sp.Speed) < 120 && float.IsFinite(sp.Acceleration) && Math.Abs(sp.Acceleration) < 100)
         {
             v.Speed = sp.Speed;
             v.Acceleration = sp.Acceleration;
@@ -388,22 +399,49 @@ public sealed class TrafficReader : IDisposable
             v.Speed = float.NaN;
         }
 
-        // Trailers.
+        // Trailers (with cycle detection, tractor-proximity check, and sector-border tear retry).
         int slot = into.Count;
         into.Add(v);
         ulong trailer = BinaryPrimitives.ReadUInt64LittleEndian(b[VehicleFirstTrailer..]);
+        Span<ulong> seenTrailers = stackalloc ulong[MaxTrailers];
         int n = 0;
+        double prevX = v.OriginX, prevZ = v.OriginZ;
         while (n < MaxTrailers && ProcessMemory.LooksLikePointer(trailer))
         {
+            bool cycle = false;
+            for (int si = 0; si < n; si++) if (seenTrailers[si] == trailer) { cycle = true; break; }
+            if (cycle) break;
+            seenTrailers[n] = trailer;
+
             Span<byte> tb = _trlBuf;
-            if (!pm.Read(trailer, tb) || !InModule(pm, BinaryPrimitives.ReadUInt64LittleEndian(tb))) break;
             TrafficVehicle t = default;
-            if (!ParseActor(tb, ref t)) break;
+            bool trKnown = _known.TryGetValue(trailer, out Known tk) && tk.SpawnKey == v.Id;
+            bool trOk = false;
+            for (int attempt = 0; ; attempt++)
+            {
+                if (!pm.Read(trailer, tb) || !InModule(pm, BinaryPrimitives.ReadUInt64LittleEndian(tb))) break;
+                t = default;
+                if (!ParseActor(tb, ref t)) break;
+                double dxPrev = t.OriginX - prevX, dzPrev = t.OriginZ - prevZ;
+                bool detached = dxPrev * dxPrev + dzPrev * dzPrev > 60.0 * 60.0;
+                bool jumped = trKnown && tick - tk.Tick < 1000 && (Math.Abs(t.OriginX - tk.X) > 100 || Math.Abs(t.OriginZ - tk.Z) > 100);
+                if (!detached && !jumped) { trOk = true; break; }
+                if (attempt >= 2)
+                {
+                    // Reject detached sector-torn trailer reads rather than teleporting a trailer 512 m into the ego lane.
+                    trOk = !detached;
+                    if (jumped) trKnown = false;
+                    break;
+                }
+                Thread.SpinWait(50);
+            }
+            if (!trOk) break;
+
             n++;
-            if (!_known.TryGetValue(trailer, out Known tk) || tk.SpawnKey != v.Id)
-                tk = new Known { Id = _nextId++, SpawnKey = v.Id, Name = "" };
+            if (!trKnown) tk = new Known { Id = _nextId++, SpawnKey = v.Id, Name = "" };
             tk.X = t.OriginX; tk.Z = t.OriginZ; tk.Tick = tick;
             _known[trailer] = tk;
+            prevX = t.OriginX; prevZ = t.OriginZ;
             t.Id = tk.Id;
             t.Address = trailer;
             t.ParentId = v.Id;
@@ -440,6 +478,8 @@ public sealed class TrafficReader : IDisposable
 
         float minX = ReadF(b, ActorBox), minY = ReadF(b, ActorBox + 4), minZ = ReadF(b, ActorBox + 8);
         float maxX = ReadF(b, ActorBox + 12), maxY = ReadF(b, ActorBox + 16), maxZ = ReadF(b, ActorBox + 20);
+        if (!(MathF.Abs(minX) < 50 && MathF.Abs(maxX) < 50 && MathF.Abs(minY) < 50 && MathF.Abs(maxY) < 50 && MathF.Abs(minZ) < 50 && MathF.Abs(maxZ) < 50))
+            return false;
         float w = maxX - minX, h = maxY - minY, l = maxZ - minZ;
         if (!(w > 0.2f && w < 8 && h > 0.2f && h < 10 && l > 0.5f && l < 40)) return false;
 

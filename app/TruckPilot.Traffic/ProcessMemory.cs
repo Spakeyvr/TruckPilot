@@ -77,18 +77,26 @@ public sealed unsafe class ProcessMemory : IDisposable
 
         try
         {
-            Process p = found[0];
-            ProcessModule? main = p.MainModule;
-            if (main == null) { error = "main module not readable"; return null; }
-            IntPtr h = OpenProcess(ProcessVmRead | ProcessQueryInformation, false, p.Id);
-            if (h == IntPtr.Zero) { error = "OpenProcess failed, error " + Marshal.GetLastWin32Error(); return null; }
-            string version = "";
-            try { version = main.FileVersionInfo.FileVersion ?? ""; } catch { /* version is informational */ }
-            return new ProcessMemory(h, p.Id, (ulong)main.BaseAddress, main.ModuleMemorySize, main.FileName ?? "", version);
-        }
-        catch (Exception e)
-        {
-            error = "attach failed: " + e.Message;
+            foreach (Process p in found)
+            {
+                try
+                {
+                    ProcessModule? main = p.MainModule;
+                    if (main == null) { error = "main module not readable"; continue; }
+                    ulong baseAddr = (ulong)main.BaseAddress;
+                    int modSize = main.ModuleMemorySize;
+                    string modPath = main.FileName ?? "";
+                    string version = "";
+                    try { version = main.FileVersionInfo.FileVersion ?? ""; } catch { /* version is informational */ }
+                    IntPtr h = OpenProcess(ProcessVmRead | ProcessQueryInformation, false, p.Id);
+                    if (h == IntPtr.Zero) { error = "OpenProcess failed, error " + Marshal.GetLastWin32Error(); continue; }
+                    return new ProcessMemory(h, p.Id, baseAddr, modSize, modPath, version);
+                }
+                catch (Exception e)
+                {
+                    error = "attach failed: " + e.Message;
+                }
+            }
             return null;
         }
         finally
@@ -135,7 +143,10 @@ public sealed unsafe class ProcessMemory : IDisposable
     public ulong ReadPtr(ulong address) => Read(address, out ulong v) ? v : 0;
 
     public bool Query(ulong address, out MemoryBasicInformation info)
-        => VirtualQueryEx(_handle, address, out info, (nuint)Unsafe.SizeOf<MemoryBasicInformation>()) != 0;
+    {
+        if (_handle == IntPtr.Zero) { info = default; return false; }
+        return VirtualQueryEx(_handle, address, out info, (nuint)Unsafe.SizeOf<MemoryBasicInformation>()) != 0;
+    }
 
     /// <summary>Committed regions without guard / no-access protection, in address order.</summary>
     public IEnumerable<MemoryBasicInformation> Regions()
@@ -146,19 +157,26 @@ public sealed unsafe class ProcessMemory : IDisposable
             if (!Query(address, out MemoryBasicInformation info) || info.RegionSize == 0) yield break;
             if (info.State == MemCommit && (info.Protect & (PageGuard | PageNoAccess)) == 0 && info.Protect != 0)
                 yield return info;
-            address = info.BaseAddress + info.RegionSize;
+            ulong next = info.BaseAddress + info.RegionSize;
+            if (next <= address) yield break;
+            address = next;
         }
     }
 
     /// <summary>User-mode pointer plausibility (canonical, aligned to 8, not tiny).</summary>
     public static bool LooksLikePointer(ulong p) => p >= 0x10000 && p < 0x7FFF_FFFF_0000 && (p & 7) == 0;
 
+    ~ProcessMemory() => ReleaseHandle();
+
+    private void ReleaseHandle()
+    {
+        IntPtr h = Interlocked.Exchange(ref _handle, IntPtr.Zero);
+        if (h != IntPtr.Zero) CloseHandle(h);
+    }
+
     public void Dispose()
     {
-        if (_handle != IntPtr.Zero)
-        {
-            CloseHandle(_handle);
-            _handle = IntPtr.Zero;
-        }
+        ReleaseHandle();
+        GC.SuppressFinalize(this);
     }
 }

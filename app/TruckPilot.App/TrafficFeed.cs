@@ -23,10 +23,11 @@ internal sealed class TrafficFeed : IDisposable
 
     private readonly Thread _thread;
     private readonly AutoResetEvent _wake = new(false);
+    private readonly ManualResetEventSlim _stop = new(false);
     private volatile bool _quit;
     private long _hintSimUs;
     private long _seq;
-    private volatile Snapshot _latest = new([], [], [], 0, false, "traffic: starting");
+    private volatile Snapshot _latest = new([], [], [], 0, false, "starting");
 
     public Snapshot Latest => _latest;
 
@@ -40,7 +41,7 @@ internal sealed class TrafficFeed : IDisposable
     public void NotifyFrame(ulong simTimeUs)
     {
         Volatile.Write(ref _hintSimUs, (long)simTimeUs);
-        try { _wake.Set(); } catch (ObjectDisposedException) { }
+        if (!_quit) try { _wake.Set(); } catch (ObjectDisposedException) { }
     }
 
     private void Loop()
@@ -54,8 +55,9 @@ internal sealed class TrafficFeed : IDisposable
             int n = reader.Read(list);
             if (!reader.Ok)
             {
-                _latest = new Snapshot([], [], [], started, false, "traffic: " + reader.Status, ++_seq, simTime);
-                _wake.WaitOne(1000);
+                _latest = new Snapshot([], [], [], started, false, reader.Status, ++_seq, simTime);
+                // Wait on _stop (not _wake) so NotifyFrame never busy-spins this AboveNormal thread when traffic is unavailable.
+                if (_stop.Wait(1000)) break;
                 continue;
             }
             var users = new RoadUser[n]; var shown = new ShownVehicle[n]; var ids = new uint[n];
@@ -76,17 +78,22 @@ internal sealed class TrafficFeed : IDisposable
                 shown[i] = new ShownVehicle(position, ground, forward, kind, v.Length, v.Width, v.Height, v.Speed, Id: v.Id);
                 ids[i] = v.Id;
             }
-            _latest = new Snapshot(users, shown, ids, started, true, $"traffic: {n} vehicles", ++_seq, simTime);
+            _latest = new Snapshot(users, shown, ids, started, true, reader.Status, ++_seq, simTime);
             // Wait for the next game frame notification, falling back to ~30 Hz when idle.
-            _wake.WaitOne(33);
+            if (_quit) break;
+            try { _wake.WaitOne(33); } catch (ObjectDisposedException) { break; }
         }
     }
 
     public void Dispose()
     {
         _quit = true;
+        try { _stop.Set(); } catch (ObjectDisposedException) { }
         try { _wake.Set(); } catch (ObjectDisposedException) { }
-        _thread.Join(1500);
-        _wake.Dispose();
+        if (_thread.Join(1500))
+        {
+            _wake.Dispose();
+            _stop.Dispose();
+        }
     }
 }

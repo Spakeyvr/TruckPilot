@@ -38,14 +38,34 @@ internal sealed class NavigationService : IDisposable
     public string Status => _status;
 
     public void SetManualDestination(string company, string city) { lock (_gate) _manual = (company.ToLowerInvariant(), city.ToLowerInvariant()); }
+    public void ClearManualDestination() { lock (_gate) { _manual = null; _lastSerial = uint.MaxValue; } }
 
     private void Loop()
     {
-        while (!_quit)
+        int errorBackoffMs = 500;
+        try
         {
-            try { Step(); }
-            catch (Exception ex) { _status = $"Navigation error: {ex.Message}"; _plan = null; }
-            for (int i = 0; i < 5 && !_quit; i++) Thread.Sleep(100);
+            while (!_quit)
+            {
+                int sleepMs = 500;
+                try
+                {
+                    Step();
+                    errorBackoffMs = 500;
+                }
+                catch (Exception ex)
+                {
+                    _status = $"Navigation error: {ex.Message}";
+                    _plan = null;
+                    sleepMs = errorBackoffMs;
+                    errorBackoffMs = Math.Min(errorBackoffMs * 2, 15000);
+                }
+                for (int i = 0; i < sleepMs / 100 && !_quit; i++) Thread.Sleep(100);
+            }
+        }
+        finally
+        {
+            _jobs?.Dispose();
         }
     }
 
@@ -93,6 +113,5 @@ internal sealed class NavigationService : IDisposable
     {
         _quit = true;
         _thread.Join(1000);
-        _jobs?.Dispose();
     }
 }

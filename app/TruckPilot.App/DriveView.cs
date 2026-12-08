@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Text;
 using System.Numerics;
 using TruckPilot.Map;
 using Sectors = TruckPilot.Map.Sectors;
@@ -66,12 +67,29 @@ internal sealed class DriveView(LaneMap map) : IDisposable
     private int _cachedRouteLength;
     private readonly Dictionary<Sectors.PrefabItem, List<Strip>> _prefabMarks = new();
 
-    // the truck's picture, made once per window size
+    // the truck's picture, made once per window size (debounced during live resize / camera ease)
     private readonly TruckMesh _mesh = TruckMesh.BuiltIn();
     private Bitmap? _sprite;
     private Point _spriteOffset;
     private float _spriteFocal;
     private TruckMesh? _spriteMesh;
+    private bool _spriteLight;
+    private double _spriteDirtyAt;
+    private float _lastWantFocal;
+    private CameraSetup _lastWantCamera;
+    private bool _lastWantLight;
+
+    // cached static footprints & reusable GDI+ objects (zero per-frame Pen / Font / StringFormat leaks)
+    private Vector2[]? _shadowFootprint, _ghostFootprint;
+    private readonly Pen _roadPen = new(Color.Gray, 1f);
+    private readonly StringFormat _centerFmt = new() { Alignment = StringAlignment.Center };
+    private readonly StringFormat _hintFmt = new() { Alignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
+    private float _hudFontScale = -1f;
+    private Font? _fHuge, _fMid, _fSmall, _fSet, _fTiny, _fSign, _fNav, _fNag;
+
+    // smooth Solo <-> Towing camera easing
+    private float _camBlend;
+    private bool _camInit;
 
     // lane change display and normal-Autopilot <-> highway path-planner merge/split animation
     private float _changeShown;
@@ -149,22 +167,35 @@ internal sealed class DriveView(LaneMap map) : IDisposable
     public void Draw(Graphics g, int width, int height, DriveState s)
     {
         g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
         _pos = s.Position; _fwd = s.Forward; _right = new Vector2(-_fwd.Y, _fwd.X);
         // Ground level of the picture: the exact interpolated route height at the truck's S, tracking smoothly without multi-meter hill lag.
         float ground = s.Lane.HasLane && float.IsFinite(s.RouteGroundHeight) ? s.RouteGroundHeight
             : s.Lane.HasLane && s.RouteHeights.Length == s.RoutePoints.Length && s.RoutePoints.Length > 0 ? s.RouteHeights[RouteIndexFor(s)]
             : s.Height;
         _height = Instant || MathF.Abs(ground - _height) > 2.5f ? ground : _height + (ground - _height) * 0.35f;
-        _camera = s.Connected && s.Trailers.Length > 0 ? Towing : Solo;
+
+        double wallNow = Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
+        float wallDt = _lastDrawWall > 0 ? Math.Clamp((float)(wallNow - _lastDrawWall), 0.001f, 0.05f) : 0.016f;
+        _lastDrawWall = wallNow;
+
+        float targetCam = s.Connected && s.Trailers.Length > 0 ? 1f : 0f;
+        if (Instant || !_camInit) { _camBlend = targetCam; _camInit = true; }
+        else _camBlend += (targetCam - _camBlend) * (1f - MathF.Exp(-wallDt / 0.22f));
+        if (MathF.Abs(_camBlend - targetCam) < 0.002f) _camBlend = targetCam;
+        float cb = _camBlend * _camBlend * (3f - 2f * _camBlend);
+        _camera = new CameraSetup(
+            Solo.Back + (Towing.Back - Solo.Back) * cb,
+            Solo.Up + (Towing.Up - Solo.Up) * cb,
+            Solo.PitchDegrees + (Towing.PitchDegrees - Solo.PitchDegrees) * cb,
+            Solo.Focal + (Towing.Focal - Solo.Focal) * cb,
+            Solo.Center + (Towing.Center - Solo.Center) * cb);
+
         float pitch = _camera.PitchDegrees * MathF.PI / 180f;
         _sin = MathF.Sin(pitch); _cos = MathF.Cos(pitch);
         _focal = height * _camera.Focal;             // set by the height, so the truck sits at the same place in any window shape
         _cx = width / 2f; _cy = height * _camera.Center;
         g.Clear(Back);
-
-        double wallNow = Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
-        float wallDt = _lastDrawWall > 0 ? Math.Clamp((float)(wallNow - _lastDrawWall), 0.001f, 0.05f) : 0.016f;
-        _lastDrawWall = wallNow;
 
         if (s.Connected)
         {
@@ -230,7 +261,38 @@ internal sealed class DriveView(LaneMap map) : IDisposable
         if (s.Connected && s.TakeOverNow) DrawTakeOverOverlay(g, width, height, s);
     }
 
-    public void Dispose() => _sprite?.Dispose();
+    private void DisposeHudFonts()
+    {
+        _fHuge?.Dispose(); _fMid?.Dispose(); _fSmall?.Dispose(); _fSet?.Dispose();
+        _fTiny?.Dispose(); _fSign?.Dispose(); _fNav?.Dispose(); _fNag?.Dispose();
+        _fHuge = _fMid = _fSmall = _fSet = _fTiny = _fSign = _fNav = _fNag = null;
+        _hudFontScale = -1f;
+    }
+
+    private void EnsureHudFonts(float scale)
+    {
+        if (MathF.Abs(scale - _hudFontScale) < 0.01f && _fHuge != null) return;
+        DisposeHudFonts();
+        _hudFontScale = scale;
+        // GraphicsUnit.Pixel prevents Windows DPI from double-scaling fonts against pixel-laid-out HUD boxes.
+        _fHuge = new Font("Segoe UI", 58f * scale, FontStyle.Bold, GraphicsUnit.Pixel);
+        _fMid = new Font("Segoe UI", 17.5f * scale, FontStyle.Regular, GraphicsUnit.Pixel);
+        _fSmall = new Font("Segoe UI", 13.5f * scale, FontStyle.Regular, GraphicsUnit.Pixel);
+        _fSet = new Font("Segoe UI", 21.5f * scale, FontStyle.Bold, GraphicsUnit.Pixel);
+        _fTiny = new Font("Segoe UI", 10f * scale, FontStyle.Bold, GraphicsUnit.Pixel);
+        _fSign = new Font("Segoe UI", 21.5f * scale, FontStyle.Bold, GraphicsUnit.Pixel);
+        _fNav = new Font("Segoe UI", 20f * scale, FontStyle.Bold, GraphicsUnit.Pixel);
+        _fNag = new Font("Segoe UI", 16.5f * scale, FontStyle.Bold, GraphicsUnit.Pixel);
+    }
+
+    public void Dispose()
+    {
+        _sprite?.Dispose();
+        _roadPen.Dispose();
+        _centerFmt.Dispose();
+        _hintFmt.Dispose();
+        DisposeHudFonts();
+    }
 
     // ---- what to show ---------------------------------------------------------------------------------------
 
@@ -458,8 +520,9 @@ internal sealed class DriveView(LaneMap map) : IDisposable
         float strength = weight * Visibility(depth);
         if (MathF.Max(ca.Z, cb.Z) < Near || strength < 0.03f || MathF.Abs(ca.X) > MathF.Max(depth, 0) * 1.6f + 40) return;
         if (!ProjectSegment(ca, cb, out var pa, out var pb)) return;
-        using var pen = new Pen(Mix(Back, Line, strength), Math.Clamp(_focal * 0.2f / MathF.Max(depth, Near), 1f, 7f));
-        g.DrawLine(pen, pa, pb);
+        _roadPen.Color = Mix(Back, Line, strength);
+        _roadPen.Width = Math.Clamp(_focal * 0.2f / MathF.Max(depth, Near), 1f, 7f);
+        g.DrawLine(_roadPen, pa, pb);
     }
 
     /// <summary>
@@ -840,7 +903,7 @@ internal sealed class DriveView(LaneMap map) : IDisposable
         var delta = s.LanePoints[i1] - s.LanePoints[i0];
         var dir = delta.LengthSquared() >= 1e-6f ? Vector2.Normalize(delta) : s.Forward;
         var side = new Vector2(-dir.Y, dir.X);
-        var shape = Footprint(0.05f);
+        var shape = _ghostFootprint ??= Footprint(0.05f);
         var screen = new PointF[shape.Length];
         for (int i = 0; i < shape.Length; i++)
         {
@@ -1141,14 +1204,25 @@ internal sealed class DriveView(LaneMap map) : IDisposable
     /// <summary>The truck: a soft shadow on the ground, the picture of its 3D model, and its rear lamps.</summary>
     private void DrawTruck(Graphics g, DriveState s)
     {
-        if (_sprite == null || _spriteFocal != _focal || !ReferenceEquals(_spriteMesh, _mesh) || _spriteCamera != _camera)
+        bool lightMode = Colors.Back.GetBrightness() >= 0.5f;
+        bool wantDiff = _sprite == null || !ReferenceEquals(_spriteMesh, _mesh)
+            || MathF.Abs(_spriteFocal - _focal) > 0.5f || _spriteCamera != _camera || _spriteLight != lightMode;
+        if (wantDiff)
         {
-            _sprite?.Dispose();
-            (_sprite, _spriteOffset) = TruckSprite.Render(_mesh, ToCamera, _focal, new Vector3(0, -_camera.Back, _camera.Up));
-            _spriteFocal = _focal; _spriteMesh = _mesh; _spriteCamera = _camera;
+            double now = Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
+            bool targetMoved = MathF.Abs(_lastWantFocal - _focal) > 0.5f || _lastWantCamera != _camera || _lastWantLight != lightMode;
+            if (targetMoved) { _lastWantFocal = _focal; _lastWantCamera = _camera; _lastWantLight = lightMode; _spriteDirtyAt = now; }
+            bool shouldRenderNow = Instant || _sprite == null || !ReferenceEquals(_spriteMesh, _mesh)
+                || _spriteLight != lightMode || (now - _spriteDirtyAt >= 0.12);
+            if (shouldRenderNow)
+            {
+                _sprite?.Dispose();
+                (_sprite, _spriteOffset) = TruckSprite.Render(_mesh, ToCamera, _focal, new Vector3(0, -_camera.Back, _camera.Up), lightMode);
+                _spriteFocal = _focal; _spriteMesh = _mesh; _spriteCamera = _camera; _spriteLight = lightMode;
+            }
         }
 
-        var shape = Footprint(0.5f);
+        var shape = _shadowFootprint ??= Footprint(0.5f);
         var shadow = new PointF[shape.Length];
         for (int i = 0; i < shape.Length; i++) shadow[i] = Project(ToCamera(new Vector3(shape[i].X, shape[i].Y, 0.01f)));
         using (var path = new GraphicsPath())
@@ -1158,7 +1232,21 @@ internal sealed class DriveView(LaneMap map) : IDisposable
             g.FillPath(brush, path);
         }
 
-        g.DrawImageUnscaled(_sprite, (int)MathF.Round(_cx) + _spriteOffset.X, (int)MathF.Round(_cy) + _spriteOffset.Y);
+        if (_sprite != null)
+        {
+            if (MathF.Abs(_spriteFocal - _focal) > 0.5f && _spriteFocal > 1f)
+            {
+                float ratio = _focal / _spriteFocal;
+                var prevInterp = g.InterpolationMode;
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.DrawImage(_sprite, _cx + _spriteOffset.X * ratio, _cy + _spriteOffset.Y * ratio, _sprite.Width * ratio, _sprite.Height * ratio);
+                g.InterpolationMode = prevInterp;
+            }
+            else
+            {
+                g.DrawImageUnscaled(_sprite, (int)MathF.Round(_cx) + _spriteOffset.X, (int)MathF.Round(_cy) + _spriteOffset.Y);
+            }
+        }
 
         bool blinkOn = Environment.TickCount64 / 400 % 2 == 0;
         for (int i = 0; i < _mesh.TailLights.Count; i++)
@@ -1180,113 +1268,155 @@ internal sealed class DriveView(LaneMap map) : IDisposable
         }
     }
 
+    private float HudScale(Graphics g, int width, int height)
+    {
+        float dpiScale = Math.Clamp(g.DpiY / 96f, 0.9f, 2.0f);
+        float fitScale = Math.Clamp(MathF.Min(width / 760f, height / 520f), 0.75f, 1.35f);
+        return MathF.Min(dpiScale, fitScale * 1.15f);
+    }
+
     private void DrawHud(Graphics g, int width, int height, DriveState s)
     {
-        using var huge = new Font("Segoe UI", 44, FontStyle.Bold);
-        using var mid = new Font("Segoe UI", 13);
-        using var small = new Font("Segoe UI", 10);
+        float sc = HudScale(g, width, height);
+        EnsureHudFonts(sc);
+        var huge = _fHuge!; var mid = _fMid!; var small = _fSmall!;
         using var white = new SolidBrush(Colors.Text);
         using var dim = new SolidBrush(Colors.Dim);
-        var center = new StringFormat { Alignment = StringAlignment.Center };
 
         if (!s.Connected)
         {
-            g.DrawString("Waiting for Euro Truck Simulator 2", mid, white, width / 2f, height * 0.18f, center);
-            g.DrawString("Start the game with the TruckPilot plugin and load into the truck.", small, dim, width / 2f, height * 0.18f + 30, center);
+            g.DrawString("Waiting for Euro Truck Simulator 2", mid, white, width / 2f, height * 0.18f, _centerFmt);
+            g.DrawString("Start the game with the TruckPilot plugin and load into the truck.", small, dim, width / 2f, height * 0.18f + 30f * sc, _centerFmt);
             return;
         }
 
         // Speed, top center; under it what is holding the speed down, if anything
-        g.DrawString($"{MathF.Abs(s.Speed) * 3.6f:0}", huge, white, width / 2f, 14, center);
+        g.DrawString($"{MathF.Abs(s.Speed) * 3.6f:0}", huge, white, width / 2f, 14f * sc, _centerFmt);
         string unit = !s.Engaged ? "km/h" : s.ThrottleOverride ? "km/h  ·  accelerator" : s.Limiter == TruckPilot.Core.SpeedLimiter.Curve ? "km/h  ·  slowing for a curve"
             : s.Limiter == TruckPilot.Core.SpeedLimiter.Vehicle ? "km/h  ·  following" : "km/h";
-        g.DrawString(unit, small, dim, width / 2f, 86, center);
+        g.DrawString(unit, small, dim, width / 2f, 84f * sc, _centerFmt);
+
+        // Turn signal arrows flanking the speed readout for instant peripheral feedback
+        bool blinkPhase = Instant || Environment.TickCount64 / 400 % 2 == 0;
+        if (blinkPhase && (s.LeftBlinker || s.RightBlinker))
+        {
+            using var blinkBrush = new SolidBrush(Green);
+            float ay = 55f * sc, aw = 14f * sc, ah = 10f * sc;
+            if (s.LeftBlinker)
+            {
+                float ax = width / 2f - 78f * sc;
+                g.FillPolygon(blinkBrush, [new PointF(ax - aw, ay), new PointF(ax, ay - ah), new PointF(ax, ay - ah * 0.42f), new PointF(ax + aw * 0.65f, ay - ah * 0.42f), new PointF(ax + aw * 0.65f, ay + ah * 0.42f), new PointF(ax, ay + ah * 0.42f), new PointF(ax, ay + ah)]);
+            }
+            if (s.RightBlinker)
+            {
+                float ax = width / 2f + 78f * sc;
+                g.FillPolygon(blinkBrush, [new PointF(ax + aw, ay), new PointF(ax, ay - ah), new PointF(ax, ay - ah * 0.42f), new PointF(ax - aw * 0.65f, ay - ah * 0.42f), new PointF(ax - aw * 0.65f, ay + ah * 0.42f), new PointF(ax, ay + ah * 0.42f), new PointF(ax, ay + ah)]);
+            }
+        }
 
         // Set speed, right of the speed limit: grey while off, blue while it is being held
         if (s.Engaged || s.SetSpeed > 0)
         {
-            var box = new RectangleF(width / 2f + 158, 28, 62, 54);
-            using var frame = new Pen(s.Engaged ? Blue : Colors.Inactive, 2.5f);
+            var box = new RectangleF(width / 2f + 162f * sc, 28f * sc, 64f * sc, 54f * sc);
+            float arc = 16f * sc;
+            using var frame = new Pen(s.Engaged ? Blue : Colors.Inactive, 2.5f * sc);
             using var boxPath = new GraphicsPath();
-            boxPath.AddArc(box.X, box.Y, 16, 16, 180, 90); boxPath.AddArc(box.Right - 16, box.Y, 16, 16, 270, 90);
-            boxPath.AddArc(box.Right - 16, box.Bottom - 16, 16, 16, 0, 90); boxPath.AddArc(box.X, box.Bottom - 16, 16, 16, 90, 90);
+            boxPath.AddArc(box.X, box.Y, arc, arc, 180, 90); boxPath.AddArc(box.Right - arc, box.Y, arc, arc, 270, 90);
+            boxPath.AddArc(box.Right - arc, box.Bottom - arc, arc, arc, 0, 90); boxPath.AddArc(box.X, box.Bottom - arc, arc, arc, 90, 90);
             boxPath.CloseFigure();
             g.DrawPath(frame, boxPath);
-            using var setFont = new Font("Segoe UI", 16, FontStyle.Bold);
-            using var tiny = new Font("Segoe UI", 7.5f, FontStyle.Bold);
             using var ink = new SolidBrush(s.Engaged ? Blue : Colors.Dim);
-            g.DrawString("SET", tiny, dim, box.X + box.Width / 2, box.Y + 5, center);
-            g.DrawString($"{s.SetSpeed * 3.6f:0}", setFont, ink, box.X + box.Width / 2, box.Y + 18, center);
+            g.DrawString("SET", _fTiny!, dim, box.X + box.Width / 2, box.Y + 5f * sc, _centerFmt);
+            g.DrawString($"{s.SetSpeed * 3.6f:0}", _fSet!, ink, box.X + box.Width / 2, box.Y + 19f * sc, _centerFmt);
         }
 
         // Speed limit sign, right of the speed
         if (s.SpeedLimit > 0)
         {
-            var sign = new RectangleF(width / 2f + 92, 28, 54, 54);
-            using var red = new Pen(Color.FromArgb(226, 52, 52), 5);
+            var sign = new RectangleF(width / 2f + 96f * sc, 28f * sc, 54f * sc, 54f * sc);
+            using var red = new Pen(Color.FromArgb(226, 52, 52), 5f * sc);
             using var face = new SolidBrush(Color.White);
             using var ink = new SolidBrush(Color.FromArgb(24, 26, 30));
-            using var signFont = new Font("Segoe UI", 16, FontStyle.Bold);
             g.FillEllipse(face, sign);
             g.DrawEllipse(red, sign);
-            g.DrawString($"{s.SpeedLimit * 3.6f:0}", signFont, ink, sign.X + sign.Width / 2, sign.Y + 13, center);
+            g.DrawString($"{s.SpeedLimit * 3.6f:0}", _fSign!, ink, sign.X + sign.Width / 2, sign.Y + 14f * sc, _centerFmt);
         }
 
         // Steering wheel, left of the speed: white on a blue disc = steering, grey = available, dark = not available
         {
-            var icon = new RectangleF(width / 2f - 146, 28, 54, 54);
+            var icon = new RectangleF(width / 2f - 150f * sc, 28f * sc, 54f * sc, 54f * sc);
             float mx = icon.X + icon.Width / 2, my = icon.Y + icon.Height / 2;
             if (s.Engaged) { using var disc = new SolidBrush(Blue); g.FillEllipse(disc, icon); }
             var c = s.Engaged ? Color.White : s.CanEngage ? Colors.Dim : Colors.Inactive;
-            float r = s.Engaged ? 15.5f : 22f;
-            using var pen = new Pen(c, s.Engaged ? 4f : 4.5f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+            float r = (s.Engaged ? 15.5f : 22f) * sc;
+            using var pen = new Pen(c, (s.Engaged ? 4f : 4.5f) * sc) { StartCap = LineCap.Round, EndCap = LineCap.Round };
             g.DrawEllipse(pen, mx - r, my - r, 2 * r, 2 * r);
-            g.DrawLine(pen, mx - r + 2, my + 1, mx + r - 2, my + 1);
-            g.DrawLine(pen, mx, my + 1, mx, my + r - 2);
+            g.DrawLine(pen, mx - r + 2f * sc, my + 1f * sc, mx + r - 2f * sc, my + 1f * sc);
+            g.DrawLine(pen, mx, my + 1f * sc, mx, my + r - 2f * sc);
             using var hub = new SolidBrush(c);
-            g.FillEllipse(hub, mx - r * 0.3f, my - r * 0.3f + 1, r * 0.6f, r * 0.6f);
+            g.FillEllipse(hub, mx - r * 0.3f, my - r * 0.3f + 1f * sc, r * 0.6f, r * 0.6f);
         }
 
-        // Message line, below the speed (suppressed while Take Over or Hands-On-Wheel nag prompt is active)
+        // Message line, below the speed (suppressed while Take Over or Hands-On-Wheel nag prompt is active; fades smoothly in/out)
         bool nagActive = s.Engaged && s.NagStage > 0;
-        string message = s.TakeOverNow || nagActive ? "" : s.MessageAgeSeconds < 6 && s.Message.Length > 0 ? s.Message
+        bool timedMsg = !s.TakeOverNow && !nagActive && s.MessageAgeSeconds < 6 && s.Message.Length > 0;
+        string message = s.TakeOverNow || nagActive ? "" : timedMsg ? s.Message
             : s.Engaged ? "" : s.CanEngage ? $"TruckPilot available: press {KeyNames.Describe(Settings.Current.KeyFor(BindAction.Engage))}" : s.Paused ? "Paused" : "";
         if (message.Length > 0)
         {
-            bool warn = s.MessageIsWarning && s.MessageAgeSeconds < 6;
+            float alpha = 1f;
+            if (timedMsg && !Instant)
+            {
+                if (s.MessageAgeSeconds < 0.2) alpha = Math.Clamp((float)(s.MessageAgeSeconds / 0.2), 0f, 1f);
+                else if (s.MessageAgeSeconds > 5.4) alpha = Math.Clamp((float)((6.0 - s.MessageAgeSeconds) / 0.6), 0f, 1f);
+            }
+            bool warn = s.MessageIsWarning && timedMsg;
             var size = g.MeasureString(message, mid);
-            var box = new RectangleF(width / 2f - size.Width / 2 - 18, 118, size.Width + 36, 40);
-            using var back = new SolidBrush(warn ? Color.FromArgb(235, 196, 40, 40) : Colors.MessageBack);
+            float padX = 18f * sc, pillH = 40f * sc, arc = 20f * sc;
+            var box = new RectangleF(width / 2f - size.Width / 2 - padX, 116f * sc, size.Width + 2 * padX, pillH);
+            var baseBack = warn ? Color.FromArgb(235, 196, 40, 40) : Colors.MessageBack;
+            using var back = new SolidBrush(Color.FromArgb((int)(baseBack.A * alpha), baseBack));
             using var path = new GraphicsPath();
-            path.AddArc(box.X, box.Y, 20, 20, 180, 90); path.AddArc(box.Right - 20, box.Y, 20, 20, 270, 90);
-            path.AddArc(box.Right - 20, box.Bottom - 20, 20, 20, 0, 90); path.AddArc(box.X, box.Bottom - 20, 20, 20, 90, 90);
+            path.AddArc(box.X, box.Y, arc, arc, 180, 90); path.AddArc(box.Right - arc, box.Y, arc, arc, 270, 90);
+            path.AddArc(box.Right - arc, box.Bottom - arc, arc, arc, 0, 90); path.AddArc(box.X, box.Bottom - arc, arc, arc, 90, 90);
             path.CloseFigure();
             g.FillPath(back, path);
-            using var messageInk = new SolidBrush(warn ? Color.White : Colors.MessageText);
-            g.DrawString(message, mid, messageInk, width / 2f, box.Y + 8, center);
+            var baseInk = warn ? Color.White : Colors.MessageText;
+            using var messageInk = new SolidBrush(Color.FromArgb((int)(baseInk.A * alpha), baseInk));
+            g.DrawString(message, mid, messageInk, width / 2f, box.Y + (pillH - size.Height) / 2f, _centerFmt);
         }
+
         // Navigation, top left: the next thing the route does, and the route itself
         {
-            float navWidth = MathF.Max(160, width / 2f - 175), y = 16;
+            float navWidth = MathF.Max(140f * sc, width / 2f - 178f * sc), y = 16f * sc;
             if (s.Maneuver.Length > 0)
             {
-                using var navFont = new Font("Segoe UI", 15, FontStyle.Bold);
                 using var navInk = new SolidBrush(s.NoaOn ? Blue : white.Color);
-                var box = new RectangleF(16, y, navWidth, 60);
-                g.DrawString(s.Maneuver, navFont, navInk, box);
-                y += g.MeasureString(s.Maneuver, navFont, (int)navWidth).Height + 2;
+                var box = new RectangleF(16f * sc, y, navWidth, 64f * sc);
+                g.DrawString(s.Maneuver, _fNav!, navInk, box);
+                y += g.MeasureString(s.Maneuver, _fNav!, (int)navWidth).Height + 2f * sc;
             }
-            if (s.NavStatus.Length > 0) g.DrawString((s.NoaOn ? "Navigate on Autopilot  ·  " : "") + s.NavStatus, small, dim, new RectangleF(18, y, navWidth, 60));
+            if (s.NavStatus.Length > 0) g.DrawString((s.NoaOn ? "Navigate on Autopilot  ·  " : "") + s.NavStatus, small, dim, new RectangleF(18f * sc, y, navWidth, 64f * sc));
         }
+
+        // Only surface traffic problems (e.g. unsupported game version), never normal vehicle counts.
+        bool showTrafficWarn = !s.TrafficOk && s.TrafficStatus.Length > 0 && !s.TrafficStatus.Equals("starting", StringComparison.OrdinalIgnoreCase);
+        float bottomY = height - 26f * sc;
         if (ShowKeyHint)
         {
             var keys = Settings.Current;
             string K(BindAction a) => KeyNames.Describe(keys.KeyFor(a));
-            g.DrawString($"{K(BindAction.Engage)} on / off    {K(BindAction.SpeedDown)} / {K(BindAction.SpeedUp)} set speed    blinker changes lane    brake or steer to take over",
-                small, dim, width / 2f, height - 26, center);
+            string hint = width < 820
+                ? $"{K(BindAction.Engage)} on/off  ·  {K(BindAction.SpeedDown)}/{K(BindAction.SpeedUp)} speed  ·  blinker = lane"
+                : $"{K(BindAction.Engage)} on / off    {K(BindAction.SpeedDown)} / {K(BindAction.SpeedUp)} set speed    blinker changes lane    brake or steer to take over";
+            float margin = 64f * sc;
+            g.DrawString(hint, small, dim, new RectangleF(margin, bottomY, MathF.Max(100f, width - 2 * margin), 22f * sc), _hintFmt);
         }
-        // only problems with reading traffic, not the vehicle count
-        if (s.TrafficStatus.Length > 0 && !s.TrafficStatus.StartsWith("traffic:", StringComparison.Ordinal)) g.DrawString(s.TrafficStatus, small, dim, 12, height - 26);
+        if (showTrafficWarn)
+        {
+            float warnY = ShowKeyHint ? bottomY - 22f * sc : bottomY;
+            g.DrawString($"Traffic offline: {s.TrafficStatus}", small, dim, 14f * sc, warnY);
+        }
     }
 
     /// <summary>
@@ -1323,17 +1453,18 @@ internal sealed class DriveView(LaneMap map) : IDisposable
     /// </summary>
     private void DrawNagCard(Graphics g, int width, DriveState s)
     {
+        float sc = _hudFontScale > 0 ? _hudFontScale : 1f;
         bool dark = Colors.Back.GetBrightness() < 0.5f;
         var accent = s.NagRed ? Color.FromArgb(232, 46, 42) : Blue;
         float freq = s.NagRed ? 2.8f : s.NagStage >= 3 ? 2.1f : 1.15f;
         float pulse = Instant || s.NagStage < 2 ? 1f : 0.65f + 0.35f * (0.5f + 0.5f * MathF.Sin((float)(s.NagAgeSeconds * freq * MathF.Tau)));
 
         const string text = "Apply slight turning force to steering wheel";
-        using var font = new Font("Segoe UI", 12.5f, FontStyle.Bold);
+        var font = _fNag!;
         var textSize = g.MeasureString(text, font);
-        float iconArea = 42f, padX = 18f, cardH = 50f;
+        float iconArea = 42f * sc, padX = 18f * sc, cardH = 50f * sc;
         float cardW = padX + iconArea + textSize.Width + padX;
-        var box = new RectangleF(width / 2f - cardW / 2f, 114f, cardW, cardH);
+        var box = new RectangleF(width / 2f - cardW / 2f, 114f * sc, cardW, cardH);
 
         Color fillColor = s.NagRed
             ? (dark ? Color.FromArgb(238, 62, 24, 26) : Color.FromArgb(248, 255, 242, 242))
@@ -1345,7 +1476,7 @@ internal sealed class DriveView(LaneMap map) : IDisposable
 
         using (var path = new GraphicsPath())
         {
-            float d = 24f;
+            float d = 24f * sc;
             path.AddArc(box.X, box.Y, d, d, 180, 90);
             path.AddArc(box.Right - d, box.Y, d, d, 270, 90);
             path.AddArc(box.Right - d, box.Bottom - d, d, d, 0, 90);
@@ -1353,34 +1484,34 @@ internal sealed class DriveView(LaneMap map) : IDisposable
             path.CloseFigure();
             using var fill = new SolidBrush(fillColor);
             g.FillPath(fill, path);
-            using var border = new Pen(borderColor, s.NagStage >= 2 ? 2.2f : 1.5f);
+            using var border = new Pen(borderColor, (s.NagStage >= 2 ? 2.2f : 1.5f) * sc);
             g.DrawPath(border, path);
         }
 
         // Mini steering wheel with subtle turning-force wiggle & curved rotation arrows
-        float wx = box.X + padX + 16f, wy = box.Y + cardH / 2f, wr = 11.5f;
+        float wx = box.X + padX + 16f * sc, wy = box.Y + cardH / 2f, wr = 11.5f * sc;
         float wiggleDeg = Instant || s.NagStage < 2 ? 0f : 7f * MathF.Sin((float)(s.NagAgeSeconds * freq * MathF.Tau));
         var saved = g.Save();
         g.TranslateTransform(wx, wy);
         g.RotateTransform(wiggleDeg);
-        using (var wheelPen = new Pen(accent, 2.7f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+        using (var wheelPen = new Pen(accent, 2.7f * sc) { StartCap = LineCap.Round, EndCap = LineCap.Round })
         {
             g.DrawEllipse(wheelPen, -wr, -wr, wr * 2, wr * 2);
-            g.DrawLine(wheelPen, -wr + 1.5f, 0.8f, wr - 1.5f, 0.8f);
-            g.DrawLine(wheelPen, 0, 0.8f, 0, wr - 1.5f);
+            g.DrawLine(wheelPen, -wr + 1.5f * sc, 0.8f * sc, wr - 1.5f * sc, 0.8f * sc);
+            g.DrawLine(wheelPen, 0, 0.8f * sc, 0, wr - 1.5f * sc);
         }
-        using (var hub = new SolidBrush(accent)) g.FillEllipse(hub, -3.2f, -2.4f, 6.4f, 6.4f);
+        using (var hub = new SolidBrush(accent)) g.FillEllipse(hub, -3.2f * sc, -2.4f * sc, 6.4f * sc, 6.4f * sc);
         // Two minimal gripping hands on the 9-and-3 positions of the rim
         using (var handBrush = new SolidBrush(dark ? Color.FromArgb(230, 236, 246) : Color.FromArgb(52, 58, 68)))
         {
-            g.FillEllipse(handBrush, -wr - 3.0f, -3.8f, 5.4f, 8.2f);
-            g.FillEllipse(handBrush, wr - 2.4f, -3.8f, 5.4f, 8.2f);
+            g.FillEllipse(handBrush, -wr - 3.0f * sc, -3.8f * sc, 5.4f * sc, 8.2f * sc);
+            g.FillEllipse(handBrush, wr - 2.4f * sc, -3.8f * sc, 5.4f * sc, 8.2f * sc);
         }
         g.Restore(saved);
 
         // Subtle curved turning arrows above/below the wheel rim
-        float ar = wr + 5.2f;
-        using (var arrowPen = new Pen(Color.FromArgb(200, accent), 1.5f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+        float ar = wr + 5.2f * sc;
+        using (var arrowPen = new Pen(Color.FromArgb(200, accent), 1.5f * sc) { StartCap = LineCap.Round, EndCap = LineCap.Round })
         {
             g.DrawArc(arrowPen, wx - ar, wy - ar, ar * 2, ar * 2, 232, 76);
             // Tiny arrowheads on both ends of the top arc to indicate slight left/right turning force
@@ -1413,7 +1544,6 @@ internal sealed class DriveView(LaneMap map) : IDisposable
         var red = Color.FromArgb(228, 42, 38);
         var redDark = Color.FromArgb(186, 26, 24);
         var redLight = Color.FromArgb(245, 92, 82);
-        var centerFmt = new StringFormat { Alignment = StringAlignment.Center };
 
         // 1. Small red warning triangle with exclamation mark at top
         float triY = wheelCy - wheelR - 92f * scale;
@@ -1425,10 +1555,10 @@ internal sealed class DriveView(LaneMap map) : IDisposable
         using (var dotBrush = new SolidBrush(red))
             g.FillEllipse(dotBrush, cx - 1.6f * scale, triY + triH * 0.76f, 3.2f * scale, 3.2f * scale);
 
-        // 2. "Take Over Immediately" heading in crimson red
-        using (var titleFont = new Font("Segoe UI", 21f * scale, FontStyle.Bold))
+        // 2. "Take Over Immediately" heading in crimson red (pixel-sized to match scale cleanly at any Windows DPI)
+        using (var titleFont = new Font("Segoe UI", 28f * scale, FontStyle.Bold, GraphicsUnit.Pixel))
         using (var titleBrush = new SolidBrush(red))
-            g.DrawString("Take Over Immediately", titleFont, titleBrush, cx, triY + triH + 10f * scale, centerFmt);
+            g.DrawString("Take Over Immediately", titleFont, titleBrush, cx, triY + triH + 10f * scale, _centerFmt);
 
         // 3. Soft pulsing red aura behind the wheel
         float glowR = wheelR * (1.28f + 0.08f * pulse);
@@ -1583,9 +1713,9 @@ internal sealed class DriveView(LaneMap map) : IDisposable
         // 6. Concise reason subtitle underneath the wheel
         if (s.TakeOverReason.Length > 0)
         {
-            using var subFont = new Font("Segoe UI", 13.5f * scale, FontStyle.Regular);
+            using var subFont = new Font("Segoe UI", 18f * scale, FontStyle.Regular, GraphicsUnit.Pixel);
             using var subBrush = new SolidBrush(Colors.Text);
-            g.DrawString(s.TakeOverReason, subFont, subBrush, cx, wheelCy + wheelR + 28f * scale, centerFmt);
+            g.DrawString(s.TakeOverReason, subFont, subBrush, cx, wheelCy + wheelR + 28f * scale, _centerFmt);
         }
     }
 }

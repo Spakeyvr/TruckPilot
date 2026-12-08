@@ -44,51 +44,64 @@ public sealed class GameDefs : IDisposable
     /// <param name="gameDir">The game's install folder (def.scs, base.scs, base_share.scs, and any DLC archives are read from it).</param>
     public GameDefs(string gameDir)
     {
-        void LoadWorldDefs(HashFsArchive archive)
+        try
         {
-            var world = archive.ListDirectory("def/world");
-            if (world == null) return;
-            string? Include(string path) => archive.ReadFile(path.TrimStart('/')) is byte[] b ? SiiReader.Decode(b) : null;
-            foreach (string file in world.Value.Files.Order())
+            using var def = new HashFsArchive(Path.Combine(gameDir, "def.scs"));
+            if (def.ListDirectory("def/world") == null) throw new InvalidDataException("def.scs has no def/world");
+
+            void LoadWorldDefs(HashFsArchive archive)
             {
-                bool roads = file.StartsWith("road_look.", StringComparison.Ordinal) && file.EndsWith(".sii", StringComparison.Ordinal);
-                bool prefabs = file.StartsWith("prefab.", StringComparison.Ordinal) && file.EndsWith(".sii", StringComparison.Ordinal);
-                if (!roads && !prefabs) continue;
-                byte[] data = archive.ReadFile($"def/world/{file}") ?? [];
-                foreach (var unit in SiiReader.Parse(SiiReader.Decode(data), Include))
+                var world = archive.ListDirectory("def/world");
+                if (world == null) return;
+                string? Include(string path)
                 {
-                    if (unit.Type == "road_look" && unit.Name.StartsWith("road.", StringComparison.Ordinal)) AddRoadLook(unit);
-                    else if (unit.Type == "prefab_model" && unit.Name.StartsWith("prefab.", StringComparison.Ordinal) && unit.Get("prefab_desc") is string desc)
-                        PrefabDescriptorPaths[Token.FromString(unit.Name["prefab.".Length..])] = desc.TrimStart('/');
+                    string normalized = path.Replace('\\', '/');
+                    string key = normalized.StartsWith('/') ? normalized.TrimStart('/') : $"def/world/{normalized}";
+                    byte[]? b = archive.ReadFile(key) ?? (ReferenceEquals(archive, def) ? null : def.ReadFile(key));
+                    return b != null ? SiiReader.Decode(b) : null;
+                }
+                foreach (string file in world.Value.Files.Order())
+                {
+                    bool roads = file.StartsWith("road_look.", StringComparison.Ordinal) && file.EndsWith(".sii", StringComparison.Ordinal);
+                    bool prefabs = file.StartsWith("prefab.", StringComparison.Ordinal) && file.EndsWith(".sii", StringComparison.Ordinal);
+                    if (!roads && !prefabs) continue;
+                    byte[] data = archive.ReadFile($"def/world/{file}") ?? [];
+                    foreach (var unit in SiiReader.Parse(SiiReader.Decode(data), Include))
+                    {
+                        if (unit.Type == "road_look" && unit.Name.StartsWith("road.", StringComparison.Ordinal)) AddRoadLook(unit);
+                        else if (unit.Type == "prefab_model" && unit.Name.StartsWith("prefab.", StringComparison.Ordinal) && unit.Get("prefab_desc") is string desc)
+                            PrefabDescriptorPaths[Token.FromString(unit.Name["prefab.".Length..])] = desc.TrimStart('/');
+                    }
                 }
             }
-        }
 
-        using (var def = new HashFsArchive(Path.Combine(gameDir, "def.scs")))
-        {
-            if (def.ListDirectory("def/world") == null) throw new InvalidDataException("def.scs has no def/world");
             LoadWorldDefs(def);
-        }
 
-        // Load DLC world definitions and keep DLC archives that carry prefab descriptors (checked before base archives).
-        foreach (string dlcPath in Directory.EnumerateFiles(gameDir, "dlc_*.scs").Order(StringComparer.OrdinalIgnoreCase))
-        {
-            HashFsArchive? dlc = null;
-            try
+            // Load DLC world definitions and keep DLC archives that carry prefab descriptors (checked before base archives).
+            foreach (string dlcPath in Directory.EnumerateFiles(gameDir, "dlc_*.scs").Order(StringComparer.OrdinalIgnoreCase))
             {
-                dlc = new HashFsArchive(dlcPath);
-                if (dlc.Exists("def/world")) LoadWorldDefs(dlc);
-                if (dlc.Exists("prefab") || dlc.Exists("prefab2")) { _assetArchives.Add(dlc); dlc = null; }
+                HashFsArchive? dlc = null;
+                try
+                {
+                    dlc = new HashFsArchive(dlcPath);
+                    if (dlc.Exists("def/world")) LoadWorldDefs(dlc);
+                    if (dlc.Exists("prefab") || dlc.Exists("prefab2")) { _assetArchives.Add(dlc); dlc = null; }
+                }
+                catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or IOException) { }
+                finally { dlc?.Dispose(); }
             }
-            catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or IOException) { }
-            finally { dlc?.Dispose(); }
-        }
-        _assetArchives.Reverse(); // later DLCs override earlier ones
+            _assetArchives.Reverse(); // later DLCs override earlier ones
 
-        foreach (string name in new[] { "base.scs", "base_share.scs" })
+            foreach (string name in new[] { "base.scs", "base_share.scs" })
+            {
+                string path = Path.Combine(gameDir, name);
+                if (File.Exists(path)) _assetArchives.Add(new HashFsArchive(path));
+            }
+        }
+        catch
         {
-            string path = Path.Combine(gameDir, name);
-            if (File.Exists(path)) _assetArchives.Add(new HashFsArchive(path));
+            Dispose();
+            throw;
         }
     }
 

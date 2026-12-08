@@ -252,7 +252,7 @@ internal sealed class Segmented : UiControl
     protected override void PaintContent(Graphics g)
     {
         var c = Theme.C;
-        Theme.Fill(g, c.IsDark ? c.Hover : c.Hover, new RectangleF(0, 0, Width, Height), S(7));
+        Theme.Fill(g, c.Hover, new RectangleF(0, 0, Width, Height), S(7));
         float total = _items.Sum(i => Theme.Measure(i, Theme.Body).Width + S(28));
         float x = S(4), scale = (Width - S(8)) / total;
         _edges = new float[_items.Length + 1];
@@ -284,6 +284,7 @@ internal sealed class Segmented : UiControl
     protected override void OnMouseLeave(EventArgs e) { _hover = -1; base.OnMouseLeave(e); }
     protected override void OnMouseClick(MouseEventArgs e)
     {
+        if (e.Button != MouseButtons.Left) { base.OnMouseClick(e); return; }
         int i = At(e.X);
         if (i >= 0 && i != _selected) { _selected = i; Invalidate(); Changed?.Invoke(i); }
         base.OnMouseClick(e);
@@ -303,7 +304,12 @@ internal sealed class UiButton : UiControl
 
     protected override void OnTextChanged(EventArgs e)
     {
-        Width = Theme.Measure(Text, Theme.Strong).Width + Si(32);
+        int next = Theme.Measure(Text, Theme.Strong).Width + Si(32);
+        if (Width != next)
+        {
+            Width = next;
+            Parent?.PerformLayout();
+        }
         base.OnTextChanged(e);
     }
 
@@ -313,7 +319,7 @@ internal sealed class UiButton : UiControl
         var r = new RectangleF(0.5f, 0.5f, Width - 1, Height - 1);
         Color fill = _primary ? (Hovered ? c.AccentHover : c.Accent) : (Hovered ? c.Selected : c.Hover);
         Color ink = _primary ? Color.White : c.Text;
-        if (Pressed) fill = Toggle.Blend(fill, c.IsDark ? Color.Black : Color.Black, 0.08f);
+        if (Pressed) fill = Toggle.Blend(fill, Color.Black, 0.08f);
         if (!Enabled) { fill = Toggle.Blend(fill, Under, 0.55f); ink = Toggle.Blend(ink, Under, 0.5f); }
         Theme.Fill(g, fill, r, S(6));
         if (!_primary && !c.IsDark) Theme.Stroke(g, c.Border, r, S(6));
@@ -378,6 +384,7 @@ internal sealed class Stepper : UiControl
 
     protected override void OnMouseClick(MouseEventArgs e)
     {
+        if (e.Button != MouseButtons.Left) { base.OnMouseClick(e); return; }
         int side = e.X < Height ? -1 : e.X > Width - Height ? 1 : 0;
         int next = Math.Clamp(_value + side * _step, _min, _max);
         if (side != 0 && next != _value) { _value = next; Invalidate(); Changed?.Invoke(next); }
@@ -422,9 +429,9 @@ internal sealed class Slider : UiControl
         Moved?.Invoke(_value);
     }
 
-    protected override void OnMouseDown(MouseEventArgs e) { _dragging = true; SetFrom(e.X); base.OnMouseDown(e); }
+    protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) { _dragging = true; SetFrom(e.X); } base.OnMouseDown(e); }
     protected override void OnMouseMove(MouseEventArgs e) { if (_dragging) SetFrom(e.X); base.OnMouseMove(e); }
-    protected override void OnMouseUp(MouseEventArgs e) { if (_dragging) { _dragging = false; Committed?.Invoke(_value); } base.OnMouseUp(e); }
+    protected override void OnMouseUp(MouseEventArgs e) { if (_dragging && e.Button == MouseButtons.Left) { _dragging = false; Committed?.Invoke(_value); } base.OnMouseUp(e); }
 }
 
 /// <summary>A drop-down choice: shows the current item, opens a small themed menu.</summary>
@@ -466,7 +473,11 @@ internal sealed class Select : UiControl
             menu.Items.Add(item);
         }
         menu.MinimumSize = new Size(Width, 0);
-        menu.Closed += (_, _) => BeginInvoke(menu.Dispose);
+        menu.Closed += (_, _) =>
+        {
+            if (!IsDisposed && IsHandleCreated) try { BeginInvoke(menu.Dispose); } catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException) { menu.Dispose(); }
+            else menu.Dispose();
+        };
         menu.Show(this, new Point(0, Height + Si(4)));
         base.OnClick(e);
     }
@@ -502,8 +513,13 @@ internal sealed class KeyChip : UiControl
     private readonly System.Windows.Forms.Timer _poll = new() { Interval = 20 };
     private int _startButton = -2;
 
-    /// <summary>True while any chip waits for a key: the bindings must not act on it.</summary>
-    public static bool AnyCapturing { get; private set; }
+    private static volatile KeyChip? _activeChip;
+    private static long _cooldownUntilTick;
+
+    /// <summary>True while any chip waits for a key.</summary>
+    public static bool AnyCapturing => _activeChip != null;
+    /// <summary>True while any chip is capturing or within 300 ms after capture ended (thread-safe for the 100 Hz control loop).</summary>
+    public static bool IsCapturingOrCoolingDown => _activeChip != null || Environment.TickCount64 < Interlocked.Read(ref _cooldownUntilTick);
     /// <summary>Where wheel buttons come from (-1 = none held).</summary>
     public static Func<int>? WheelButtonSource;
     public event Action<Binding>? Changed;
@@ -548,7 +564,9 @@ internal sealed class KeyChip : UiControl
     protected override void OnClick(EventArgs e)
     {
         if (Capturing) { Stop(); return; }
-        Capturing = AnyCapturing = true;
+        _activeChip?.Stop();
+        Capturing = true;
+        _activeChip = this;
         _startButton = -2;
         Focus();
         if (_wheel) _poll.Start();
@@ -563,17 +581,18 @@ internal sealed class KeyChip : UiControl
         if (!Capturing) return base.ProcessCmdKey(ref msg, keyData);
         var key = keyData & Keys.KeyCode;
         if (key == Keys.Escape) { Stop(); return true; }
+        if (key is Keys.Back or Keys.Delete)
+        {
+            Finish(_wheel ? _binding with { WheelButton = -1 } : _binding with { Key = 0 });
+            return true;
+        }
         if (_wheel) return true;
-        if (key is Keys.Back or Keys.Delete) { Finish(_binding with { Key = 0 }); return true; }
-        if (key is Keys.Menu or Keys.LWin or Keys.RWin or Keys.None) return true;
+        if (key is Keys.Menu or Keys.LMenu or Keys.RMenu or Keys.LWin or Keys.RWin or Keys.None
+            or Keys.ShiftKey or Keys.LShiftKey or Keys.RShiftKey or Keys.ControlKey or Keys.LControlKey or Keys.RControlKey
+            or Keys.F11)
+            return true;
         Finish(_binding with { Key = (int)key });
         return true;
-    }
-
-    protected override void OnKeyDown(KeyEventArgs e)
-    {
-        if (Capturing && _wheel && e.KeyCode is Keys.Back or Keys.Delete) { Finish(_binding with { WheelButton = -1 }); e.Handled = true; return; }
-        base.OnKeyDown(e);
     }
 
     protected override void OnLostFocus(EventArgs e) { if (Capturing) Stop(); base.OnLostFocus(e); }
@@ -589,14 +608,21 @@ internal sealed class KeyChip : UiControl
     {
         Capturing = false;
         _poll.Stop();
-        // the key that ended the capture is still down: keep the bindings quiet a moment longer
-        var t = new System.Windows.Forms.Timer { Interval = 300 };
-        t.Tick += (_, _) => { t.Dispose(); if (!Capturing) AnyCapturing = false; };
-        t.Start();
+        // Keep hotkeys quiet for 300 ms so the key that ended capture doesn't trigger a live binding on release.
+        Interlocked.Exchange(ref _cooldownUntilTick, Environment.TickCount64 + 300);
+        if (ReferenceEquals(_activeChip, this)) _activeChip = null;
         Invalidate();
     }
 
-    protected override void Dispose(bool disposing) { if (disposing) { _poll.Dispose(); if (Capturing) AnyCapturing = false; } base.Dispose(disposing); }
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _poll.Dispose();
+            if (ReferenceEquals(_activeChip, this)) _activeChip = null;
+        }
+        base.Dispose(disposing);
+    }
 }
 
 /// <summary>A small status dot with text.</summary>

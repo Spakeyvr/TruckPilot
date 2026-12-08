@@ -7,7 +7,7 @@ namespace TruckPilot.Ipc;
 /// </summary>
 public sealed class SharedMemoryLink : IDisposable
 {
-    private readonly TelemetryReader _telemetry = new();
+    private readonly TelemetryReader _telemetry;
     private readonly MemoryMappedFile _controlFile;
     private readonly MemoryMappedViewAccessor _control;
     private uint _heartbeat;
@@ -15,9 +15,27 @@ public sealed class SharedMemoryLink : IDisposable
 
     public SharedMemoryLink()
     {
-        _controlFile = MemoryMappedFile.CreateOrOpen(SharedNames.ControlMapping, SharedNames.ControlSize);
-        _control = _controlFile.CreateViewAccessor(0, SharedNames.ControlSize);
-        _controlSequence = _control.ReadUInt32(8) & ~1u;
+        TelemetryReader? telemetry = null;
+        MemoryMappedFile? controlFile = null;
+        MemoryMappedViewAccessor? control = null;
+        try
+        {
+            telemetry = new TelemetryReader();
+            controlFile = MemoryMappedFile.CreateOrOpen(SharedNames.ControlMapping, SharedNames.ControlSize);
+            control = controlFile.CreateViewAccessor(0, SharedNames.ControlSize);
+            _telemetry = telemetry;
+            _controlFile = controlFile;
+            _control = control;
+            _controlSequence = _control.ReadUInt32(8) & ~1u;
+            _heartbeat = _control.ReadUInt32(12);
+        }
+        catch
+        {
+            control?.Dispose();
+            controlFile?.Dispose();
+            telemetry?.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Seqlock read. Returns false if nothing valid has been published yet.</summary>

@@ -48,7 +48,7 @@ public static class TrafficLogic
         float rightCenter = rightOffset ?? laneWidth;
         float maxLat = MathF.Max(MathF.Abs(leftCenter), MathF.Abs(rightCenter)) + laneWidth * 1.2f;
         var (startPt, startDir, startHeight) = route.Sample(route.StartS);
-        bool nearRouteStart = s - route.StartS < 70f;
+        bool nearRouteStart = s - route.StartS < 130f;
 
         LeadVehicle? lead = null;
         int leadIndex = -1;
@@ -59,7 +59,7 @@ public static class TrafficLogic
             var u = users[i];
             float us, lateral, height;
             Vector2 direction;
-            if (route.Project(u.Position, s - 70f, s + 280f, maxLat) is var (ps, plat, pdir, ph))
+            if (route.Project(u.Position, s - 130f, s + 280f, maxLat) is var (ps, plat, pdir, ph))
             {
                 us = ps; lateral = plat; direction = pdir; height = ph;
             }
@@ -69,7 +69,7 @@ public static class TrafficLogic
                 // so fast-approaching rear traffic is not dropped.
                 var rel = u.Position - startPt;
                 float back = Vector2.Dot(rel, startDir);
-                if (back > 0.5f || back < -70f) continue;
+                if (back > 0.5f || back < -130f) continue;
                 lateral = startDir.X * rel.Y - startDir.Y * rel.X;
                 if (MathF.Abs(lateral) > maxLat) continue;
                 us = route.StartS + back;
@@ -95,7 +95,7 @@ public static class TrafficLogic
             float currentLaneLookahead = MathF.Max(40f, speed * 3.5f);
             bool inTarget = MathF.Abs(lateral) - halfWidth < Corridor;
             bool inCurrent = gapAhead < currentLaneLookahead && MathF.Abs(lateral - offset) - halfWidth < Corridor;
-            if ((inTarget || inCurrent) && us > s + 1f)
+            if ((inTarget || inCurrent) && us > s - 1f && us + halfLength > s + FrontOverhang - 0.5f)
             {
                 bool followable = along > 0.3f;
                 // Also brake for crossing, turning, sideways, or oncoming obstacles in either the target lane or current lane.

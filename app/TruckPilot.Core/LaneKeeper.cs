@@ -87,7 +87,7 @@ public sealed class LaneKeeper(LaneMap map)
     public float LaneChangeSeconds = 5.5f;
     private int _changeDirection, _completedChange;
     private bool _abortingChange;
-    private float _changeFrom, _changeTime;
+    private float _changeFrom, _changeTime, _changeDuration = 5.5f;
     private Lane? _changeOriginLane;
     private RoutePose _pose;
     private float _error, _errorRate, _speed;
@@ -115,6 +115,7 @@ public sealed class LaneKeeper(LaneMap map)
         Engaged = false;
         _steering = 0;
         _changeDirection = 0;
+        _completedChange = 0;
         _abortingChange = false;
         _changeOriginLane = null;
         _xFiltered = _yFiltered = 0;
@@ -138,10 +139,12 @@ public sealed class LaneKeeper(LaneMap map)
     /// <summary>Aborts an early lane change back into the original lane (e.g. if a vehicle cuts into the target lane).</summary>
     public bool TryAbortLaneChange(Vector2 position, Vector2 forward)
     {
-        if (!Engaged || _changeDirection == 0 || _abortingChange || _changeTime > LaneChangeSeconds * 0.45f) return false;
+        if (!Engaged || _changeDirection == 0 || _abortingChange || _changeTime > _changeDuration * 0.45f) return false;
         Lane? back = AdjacentLane(-_changeDirection) ?? _changeOriginLane;
         if (back == null) return false;
         var route = new LaneRoute(map, back) { Choose = _chooser };
+        // Extend before Track when falling back to _changeOriginLane in case the truck already crossed onto the next lane piece.
+        route.Extend(0f, MathF.Max(320f, _speed * _speed + 60f));
         if (route.Track(position, forward, 7f) is not RoutePose pose) return false;
         route.Extend(pose.S, MathF.Max(320f, _speed * _speed + 60f));
         if (route.Length - pose.S < MathF.Max(25f, _speed * 2.5f)) return false;
@@ -151,6 +154,7 @@ public sealed class LaneKeeper(LaneMap map)
         _abortingChange = true;
         _changeDirection = -_changeDirection;
         _changeFrom = pose.Offset;
+        _changeDuration = Math.Clamp(MathF.Abs(pose.Offset) / 1.5f, 1.4f, 3.5f);
         _changeTime = 0;
         _integral = 0;
         return true;
@@ -178,6 +182,7 @@ public sealed class LaneKeeper(LaneMap map)
         _pose = pose;
         _changeDirection = direction;
         _changeFrom = pose.Offset;
+        _changeDuration = LaneChangeSeconds;
         _changeTime = 0;
         _integral = 0;
         return LaneChangeResult.Started;
@@ -187,7 +192,7 @@ public sealed class LaneKeeper(LaneMap map)
     private (float Offset, float Rate, float Acceleration) ChangeReference(float time)
     {
         if (_changeDirection == 0) return (0, 0, 0);
-        float T = LaneChangeSeconds, u = Math.Clamp(time / T, 0, 1), u2 = u * u, u3 = u2 * u;
+        float T = MathF.Max(0.5f, _changeDuration), u = Math.Clamp(time / T, 0, 1), u2 = u * u, u3 = u2 * u;
         float smooth = 10 * u3 - 15 * u3 * u + 6 * u3 * u2;         // 0 to 1 with no jerk at either end
         float rate = (30 * u2 - 60 * u3 + 30 * u2 * u2) / T;
         float acceleration = (60 * u - 180 * u2 + 120 * u3) / (T * T);
@@ -237,13 +242,19 @@ public sealed class LaneKeeper(LaneMap map)
         float curvature = Route.CurvatureAt(p.S + v * PreviewSeconds, curvWindow);
 
         float vGain = MathF.Max(v, 5f);
-        if (_changeDirection != 0) _changeTime += dt;
+        float stepDt = float.IsFinite(dt) && dt > 0 ? Math.Clamp(dt, 0f, 0.05f) : 0f;
+        if (_changeDirection != 0) _changeTime += stepDt;
         var (reference, referenceRate, referenceAcceleration) = ChangeReference(_changeTime);
         int changing = _changeDirection;
-        float progress = changing != 0 ? Math.Clamp(_changeTime / LaneChangeSeconds, 0, 1) : 0;
+        float progress = changing != 0 ? Math.Clamp(_changeTime / MathF.Max(0.5f, _changeDuration), 0, 1) : 0;
         if (changing != 0 && progress >= 1) { if (!_abortingChange) _completedChange = changing; _changeDirection = 0; _abortingChange = false; _changeOriginLane = null; }
         float error = p.Offset - reference;                 // distance from where the truck should be right now
         float angle = p.Angle - referenceRate / vGain;      // and how far it points away from where it should point
+        if (!float.IsFinite(error) || !float.IsFinite(angle) || !float.IsFinite(curvature))
+        {
+            if (Engaged) Disengage("lost the lane");
+            return new LaneKeepOutput(false, 0, 0, 0, 0, 0, null);
+        }
         _error = error; _errorRate = vGain * angle;
 
         if (Engaged)
@@ -254,31 +265,37 @@ public sealed class LaneKeeper(LaneMap map)
         }
         if (!Engaged) return new LaneKeepOutput(true, p.Offset, p.Angle, curvature, 0, ahead, p.Lane) { S = p.S };
 
-        if (LearnSteeringGain) Learn(v, yawRate, totalSteering, learnDt < 0 ? dt : learnDt);
+        if (LearnSteeringGain) Learn(v, yawRate, totalSteering, learnDt < 0 ? stepDt : learnDt);
 
-        _engageTime += dt;
+        _engageTime += stepDt;
         float engageRamp = Math.Clamp(_engageTime / EngageRampSeconds, 0f, 1f);
         float engageEase = engageRamp * engageRamp * (3f - 2f * engageRamp);
-        _curvFiltered += (curvature - _curvFiltered) * (1f - MathF.Exp(-dt / 0.06f));
+        if (stepDt > 0) _curvFiltered += (curvature - _curvFiltered) * (1f - MathF.Exp(-stepDt / 0.06f));
 
         float k1 = Stiffness * Stiffness / (vGain * vGain);
         float k2 = 2 * Damping * Stiffness / vGain;
         float ki = IntegralRatio * Stiffness * k1;
         // Gently ramp lateral centering gain right after engaging so an off-center engage glides smoothly instead of flicking the wheel.
         float centerScale = 0.35f + 0.65f * engageEase;
-        // The sum only builds up while the truck is close to settled, and is capped at what 1.5 m of offset would command.
-        if (MathF.Abs(error) < 1.5f && v > 5f && engageRamp > 0.5f) _integral = Math.Clamp(_integral + error * dt, -1.5f * k1 / ki, 1.5f * k1 / ki);
-        float wanted = _curvFiltered - referenceAcceleration / (vGain * vGain) + k1 * centerScale * error + k2 * angle + ki * _integral;
         float maxCurvature = MaxLateralAcceleration / (vGain * vGain);
+        float rawUnsat = _curvFiltered - referenceAcceleration / (vGain * vGain) + k1 * centerScale * error + k2 * angle + ki * _integral;
+        bool saturated = MathF.Abs(rawUnsat) >= maxCurvature || MathF.Abs(rawUnsat / SteeringGain) >= MaxSteering;
+        bool windingUp = saturated && MathF.Sign(error) == MathF.Sign(rawUnsat);
+        // The sum only builds up while settled, not changing lanes, and not saturated, capped at what 1.5 m of offset would command.
+        if (stepDt > 0 && _changeDirection == 0 && !windingUp && MathF.Abs(error) < 1.5f && v > 5f && engageRamp > 0.5f)
+            _integral = Math.Clamp(_integral + error * stepDt, -1.5f * k1 / ki, 1.5f * k1 / ki);
+        float wanted = _curvFiltered - referenceAcceleration / (vGain * vGain) + k1 * centerScale * error + k2 * angle + ki * _integral;
         wanted = Math.Clamp(wanted, -maxCurvature, maxCurvature);
         float raw = Math.Clamp(wanted / SteeringGain, -MaxSteering, MaxSteering);
+        if (!float.IsFinite(raw)) raw = 0f;
 
         float target = Math.Clamp(_steering, raw - Backlash, raw + Backlash);
         float normalRate = LowSpeedMaxSteeringRate + (MaxSteeringRate - LowSpeedMaxSteeringRate) * Math.Clamp((v - 10f) / 10f, 0f, 1f);
         // Start with a calm slew rate on engage (~0.10/s = ~45 deg/s) and smoothly open up to full rate over 1.2 s.
         float rateLimit = 0.10f + (normalRate - 0.10f) * engageEase;
-        float maxStep = rateLimit * Math.Clamp(dt, 0, 0.05f);
+        float maxStep = rateLimit * stepDt;
         _steering += Math.Clamp(target - _steering, -maxStep, maxStep);
+        if (!float.IsFinite(_steering)) _steering = 0f;
         return new LaneKeepOutput(true, p.Offset, p.Angle, _curvFiltered, _steering, ahead, p.Lane) { Reference = reference, LaneChange = changing, LaneChangeProgress = progress, S = p.S };
     }
 
@@ -289,8 +306,14 @@ public sealed class LaneKeeper(LaneMap map)
     private void Learn(float v, float yawRate, float totalSteering, float dt)
     {
         float hiW = Math.Clamp((v - 10f) / 12f, 0f, 1f);
-        if (v < 8f || dt <= 0)
+        if (v < 8f || dt <= 0 || !float.IsFinite(yawRate) || !float.IsFinite(totalSteering))
         {
+            if (v < 8f && dt > 0)
+            {
+                float decay = MathF.Exp(-dt / 0.5f);
+                _xFiltered *= decay;
+                _yFiltered *= decay;
+            }
             SteeringGain = _gainLow + (_gainHigh - _gainLow) * hiW;
             return;
         }

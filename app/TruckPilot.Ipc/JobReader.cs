@@ -49,7 +49,8 @@ public sealed class JobReader : IDisposable
     {
         if (Marshal.SizeOf<TpJob>() != TpJob.Size) throw new InvalidOperationException($"TpJob is {Marshal.SizeOf<TpJob>()} bytes, expected {TpJob.Size}");
         _file = MemoryMappedFile.CreateOrOpen(TpJob.Mapping, TpJob.Size);
-        _view = _file.CreateViewAccessor(0, TpJob.Size);
+        try { _view = _file.CreateViewAccessor(0, TpJob.Size, MemoryMappedFileAccess.Read); }
+        catch { _file.Dispose(); throw; }
     }
 
     /// <summary>True once a plugin that knows about jobs has written the block.</summary>
@@ -65,6 +66,7 @@ public sealed class JobReader : IDisposable
             _view.Read(0, out job);
             Thread.MemoryBarrier();
             if (_view.ReadUInt32(8) == s1) return job.Magic == TpJob.MagicValue && job.LayoutVersion == TpJob.Layout;
+            Thread.SpinWait(20);
         }
         job = default;
         return false;

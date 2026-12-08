@@ -79,14 +79,21 @@ public sealed class LaneRoute
         var cur = _laneOfPoint[idx];
         if (cur.Road != null) return RoutePlan.IsHighway(cur);
         // Inside a prefab: look to the nearest road lane behind and ahead along the route.
+        // Staying true when prevHw is true keeps NoA guiding cleanly through motorway exit ramps until reaching the local road.
         bool prevHw = false, hasPrev = false;
-        for (int i = idx - 1; i >= 0 && _s[idx] - _s[i] <= 200f; i--)
+        for (int i = idx - 1; i >= 0 && _s[idx] - _s[i] <= 500f; i--)
             if (_laneOfPoint[i].Road != null) { prevHw = RoutePlan.IsHighway(_laneOfPoint[i]); hasPrev = true; break; }
         bool nextHw = false, hasNext = false;
-        for (int i = idx + 1; i < _laneOfPoint.Count && _s[i] - _s[idx] <= 200f; i++)
+        for (int i = idx + 1; i < _laneOfPoint.Count && _s[i] - _s[idx] <= 500f; i++)
             if (_laneOfPoint[i].Road != null) { nextHw = RoutePlan.IsHighway(_laneOfPoint[i]); hasNext = true; break; }
-        if (hasPrev && hasNext) return prevHw && nextHw;
-        return hasPrev ? prevHw : hasNext && nextHw;
+        if (hasPrev) return prevHw;
+        return hasNext && nextHw;
+    }
+
+    private static Vector2 SafeNormalize(Vector2 v, Vector2 fallback)
+    {
+        float len2 = v.LengthSquared();
+        return len2 > 1e-10f ? v / MathF.Sqrt(len2) : fallback;
     }
 
     /// <summary>
@@ -99,7 +106,7 @@ public sealed class LaneRoute
         if (_points.Count < 3) return default;
         int start = IndexAt(s);
         float maxS = s + lookahead;
-        bool onHighway = RoutePlan.IsHighway(_laneOfPoint[start]);
+        bool onHighway = IsHighwayAt(s);
         int i = start;
         while (i + 1 < _points.Count && _s[i] <= maxS)
         {
@@ -183,7 +190,8 @@ public sealed class LaneRoute
     {
         if (Choose?.Invoke(lane) is Lane chosen) return chosen;
         var end = lane.Points[^1];
-        var endDir = Vector2.Normalize(end - lane.Points[^2]);
+        if (lane.Points.Length < 2) return null;
+        var endDir = SafeNormalize(end - lane.Points[^2], new Vector2(0, -1));
         float endHeight = lane.Heights[^1];
         Lane? best = null;
         float bestScore = float.MaxValue;
@@ -192,9 +200,9 @@ public sealed class LaneRoute
             if (ReferenceEquals(c, lane) || !c.Drivable || c.Points.Length < 2) continue;
             float gap = Vector2.Distance(c.Points[0], end);
             if (gap > 0.75f || MathF.Abs(c.Heights[0] - endHeight) > 3f) continue;
-            var startDir = Vector2.Normalize(c.Points[1] - c.Points[0]);
+            var startDir = SafeNormalize(c.Points[1] - c.Points[0], endDir);
             if (Vector2.Dot(startDir, endDir) < 0.85f) continue;
-            var exitDir = Vector2.Normalize(c.Points[^1] - c.Points[^2]);
+            var exitDir = SafeNormalize(c.Points[^1] - c.Points[^2], startDir);
             float score = (1 - Vector2.Dot(exitDir, endDir)) * 50f + gap;      // straight on beats turning off
             if (score < bestScore) { bestScore = score; best = c; }
         }
@@ -238,13 +246,15 @@ public sealed class LaneRoute
     /// <summary>Point, direction and height of the route at distance s (clamped to the route).</summary>
     public (Vector2 Point, Vector2 Direction, float Height) Sample(float s)
     {
+        if (_points.Count == 0) return (Vector2.Zero, new Vector2(0, -1), 0f);
+        if (_points.Count == 1) return (_points[0], new Vector2(0, -1), _heights[0]);
         s = Math.Clamp(s, StartS, Length);
         int i = _s.BinarySearch(s);
         if (i < 0) i = ~i;
         i = Math.Clamp(i, 1, _points.Count - 1);
         float denom = _s[i] - _s[i - 1];
         float t = denom > 1e-5f ? (s - _s[i - 1]) / denom : 0f;
-        return (Vector2.Lerp(_points[i - 1], _points[i], t), Vector2.Normalize(_points[i] - _points[i - 1]), _heights[i - 1] + (_heights[i] - _heights[i - 1]) * t);
+        return (Vector2.Lerp(_points[i - 1], _points[i], t), SafeNormalize(_points[i] - _points[i - 1], new Vector2(0, -1)), _heights[i - 1] + (_heights[i] - _heights[i - 1]) * t);
     }
 
     /// <summary>Smoothly interpolated unit direction of the route at distance s (no kinks at polyline vertices).</summary>
@@ -283,10 +293,10 @@ public sealed class LaneRoute
     /// <summary>Direction of the route at point i: halfway between the pieces before and after it.</summary>
     private Vector2 CornerDirection(int i)
     {
-        var before = i > 0 ? Vector2.Normalize(_points[i] - _points[i - 1]) : Vector2.Normalize(_points[1] - _points[0]);
-        var after = i < _points.Count - 1 ? Vector2.Normalize(_points[i + 1] - _points[i]) : before;
-        var sum = before + after;
-        return sum.LengthSquared() > 1e-6f ? Vector2.Normalize(sum) : after;
+        var fallback = new Vector2(0, -1);
+        var before = i > 0 ? SafeNormalize(_points[i] - _points[i - 1], fallback) : SafeNormalize(_points[1] - _points[0], fallback);
+        var after = i < _points.Count - 1 ? SafeNormalize(_points[i + 1] - _points[i], before) : before;
+        return SafeNormalize(before + after, after);
     }
 
     /// <summary>
@@ -305,14 +315,16 @@ public sealed class LaneRoute
         for (int i = lo; i <= _points.Count - 2 && _s[i] <= sTo; i++)
         {
             var ab = _points[i + 1] - _points[i];
-            float t = Math.Clamp(Vector2.Dot(p - _points[i], ab) / ab.LengthSquared(), 0, 1);
+            float len2 = ab.LengthSquared();
+            if (len2 < 1e-10f) continue;
+            float t = Math.Clamp(Vector2.Dot(p - _points[i], ab) / len2, 0, 1);
             float d = Vector2.DistanceSquared(p, _points[i] + ab * t);
             if (d < best) { best = d; bestI = i; bestT = t; }
             last = i;
         }
         if (bestI < 0 || (bestI == lo && bestT <= 0) || (bestI == last && bestT >= 1)) return null;
         var seg = _points[bestI + 1] - _points[bestI];
-        var dir = Vector2.Normalize(seg);
+        var dir = SafeNormalize(seg, new Vector2(0, -1));
         var closest = _points[bestI] + seg * bestT;
         return (_s[bestI] + seg.Length() * bestT, dir.X * (p.Y - closest.Y) - dir.Y * (p.X - closest.X), dir, _heights[bestI] + (_heights[bestI + 1] - _heights[bestI]) * bestT);
     }
@@ -343,7 +355,9 @@ public sealed class LaneRoute
         for (int i = lo; i <= hi; i++)
         {
             var ab = _points[i + 1] - _points[i];
-            float t = Math.Clamp(Vector2.Dot(p - _points[i], ab) / ab.LengthSquared(), 0, 1);
+            float len2 = ab.LengthSquared();
+            if (len2 < 1e-10f) continue;
+            float t = Math.Clamp(Vector2.Dot(p - _points[i], ab) / len2, 0, 1);
             float d = Vector2.DistanceSquared(p, _points[i] + ab * t);
             if (d < best) { best = d; bestI = i; bestT = t; }
         }
@@ -351,14 +365,14 @@ public sealed class LaneRoute
         _cursor = bestI;
         _tracked = true;
         var seg = _points[bestI + 1] - _points[bestI];
-        var chord = Vector2.Normalize(seg);
+        var chord = SafeNormalize(seg, new Vector2(0, -1));
         var closest = _points[bestI] + seg * bestT;
         float offset = chord.X * (p.Y - closest.Y) - chord.Y * (p.X - closest.X);
         // The lane is a chain of short straight pieces. Its direction is taken as turning smoothly from one
         // corner to the next (each corner pointing halfway between its two pieces), not as the direction of the
         // piece the truck is on: that one jumps at every corner (about 1 degree in a gentle curve), and each jump
         // went straight into the steering as a small jerk.
-        var dir = Vector2.Normalize(Vector2.Lerp(CornerDirection(bestI), CornerDirection(bestI + 1), bestT));
+        var dir = SafeNormalize(Vector2.Lerp(CornerDirection(bestI), CornerDirection(bestI + 1), bestT), chord);
         float angle = MathF.Atan2(dir.X * forward.Y - dir.Y * forward.X, Vector2.Dot(dir, forward));
         return new RoutePose(offset, angle, _s[bestI] + seg.Length() * bestT, closest, dir, _laneOfPoint[bestI + 1]);    // a segment belongs to the lane of its end point: joint points are stored with the lane before them
     }

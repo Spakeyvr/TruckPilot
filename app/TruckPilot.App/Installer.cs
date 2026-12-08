@@ -1,7 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Reflection;
-using System.Security.Cryptography;
 using Microsoft.Win32;
 
 namespace TruckPilot.App;
@@ -40,11 +39,34 @@ internal static class Installer
 
     public static bool AppInstalled => File.Exists(InstalledExe);
 
-    public static bool GameRunning() => Process.GetProcessesByName("eurotrucks2").Length > 0;
+    private static bool IsProcessRunning(string name, int excludePid = -1)
+    {
+        Process[] procs;
+        try { procs = Process.GetProcessesByName(name); }
+        catch { return false; }
+        bool found = false;
+        try
+        {
+            foreach (var p in procs) if (p.Id != excludePid) { found = true; break; }
+        }
+        finally
+        {
+            foreach (var p in procs) p.Dispose();
+        }
+        return found;
+    }
+
+    public static bool GameRunning() => IsProcessRunning("eurotrucks2") || IsProcessRunning("amtrucks");
 
     // ---- the game plugin ----------------------------------------------------------------------------------
 
     private static byte[]? _plugin;
+    private static readonly object StatusGate = new();
+    private static string? _cachedPluginPath;
+    private static long _cachedPluginLen;
+    private static DateTime _cachedPluginWriteUtc;
+    private static PluginState _cachedPluginState;
+
     /// <summary>The plugin carried in this exe (null in a build without it).</summary>
     public static byte[]? EmbeddedPlugin
     {
@@ -59,14 +81,50 @@ internal static class Installer
         }
     }
 
+    public static void InvalidatePluginStatusCache() { lock (StatusGate) _cachedPluginPath = null; }
+
     public static PluginState PluginStatus(string gameDir)
     {
         string path = Path.Combine(GameFolder.PluginFolder(gameDir), PluginFile);
-        if (!File.Exists(path)) return PluginState.Missing;
+        var info = new FileInfo(path);
+        if (!info.Exists) return PluginState.Missing;
         var mine = EmbeddedPlugin;
         if (mine == null) return PluginState.Unknown;
-        try { return SHA256.HashData(File.ReadAllBytes(path)).AsSpan().SequenceEqual(SHA256.HashData(mine)) ? PluginState.Current : PluginState.Outdated; }
-        catch { return PluginState.Outdated; }
+        lock (StatusGate)
+        {
+            if (string.Equals(_cachedPluginPath, path, StringComparison.OrdinalIgnoreCase)
+                && _cachedPluginLen == info.Length && _cachedPluginWriteUtc == info.LastWriteTimeUtc)
+                return _cachedPluginState;
+        }
+        PluginState state;
+        try
+        {
+            state = info.Length == mine.Length && File.ReadAllBytes(path).AsSpan().SequenceEqual(mine)
+                ? PluginState.Current : PluginState.Outdated;
+        }
+        catch { state = PluginState.Outdated; }
+        lock (StatusGate)
+        {
+            _cachedPluginPath = path;
+            _cachedPluginLen = info.Length;
+            _cachedPluginWriteUtc = info.LastWriteTimeUtc;
+            _cachedPluginState = state;
+        }
+        return state;
+    }
+
+    private static void WritePluginAtomic(string folder, byte[] bytes)
+    {
+        Directory.CreateDirectory(folder);
+        string target = Path.Combine(folder, PluginFile);
+        if (File.Exists(target))
+        {
+            var attrs = File.GetAttributes(target);
+            if ((attrs & FileAttributes.ReadOnly) != 0) File.SetAttributes(target, attrs & ~FileAttributes.ReadOnly);
+        }
+        string temp = target + ".tmp";
+        File.WriteAllBytes(temp, bytes);
+        File.Move(temp, target, overwrite: true);
     }
 
     /// <summary>Puts the plugin into the game. Returns null when done, else what went wrong (for the user).</summary>
@@ -78,13 +136,15 @@ internal static class Installer
         string folder = GameFolder.PluginFolder(gameDir);
         try
         {
-            Directory.CreateDirectory(folder);
-            File.WriteAllBytes(Path.Combine(folder, PluginFile), bytes);
+            WritePluginAtomic(folder, bytes);
+            InvalidatePluginStatusCache();
             return null;
         }
         catch (UnauthorizedAccessException)
         {
-            return Elevated("--install-plugin", gameDir, "The plugin could not be copied into the game folder.");
+            var err = Elevated("--install-plugin", gameDir, "The plugin could not be copied into the game folder.");
+            InvalidatePluginStatusCache();
+            return err;
         }
         catch (Exception ex) { return $"The plugin could not be copied: {ex.Message}"; }
     }
@@ -92,9 +152,12 @@ internal static class Installer
     /// <summary>The game folder needs administrator rights here: asks Windows to run just this step elevated.</summary>
     private static string? Elevated(string command, string gameDir, string failed)
     {
+        string? exe = Environment.ProcessPath;
+        if (string.IsNullOrEmpty(exe)) return failed;
+        string cleanDir = gameDir.TrimEnd('\\', '/');
         try
         {
-            using var p = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, $"{command} \"{gameDir}\"") { UseShellExecute = true, Verb = "runas" });
+            using var p = Process.Start(new ProcessStartInfo(exe, $"{command} \"{cleanDir}\"") { UseShellExecute = true, Verb = "runas" });
             p?.WaitForExit();
             return p?.ExitCode == 0 ? null : failed;
         }
@@ -106,11 +169,10 @@ internal static class Installer
     {
         var bytes = EmbeddedPlugin;
         if (bytes == null || !GameFolder.Looks(gameDir)) return 2;
+        if (GameRunning()) return 3;
         try
         {
-            string folder = GameFolder.PluginFolder(gameDir);
-            Directory.CreateDirectory(folder);
-            File.WriteAllBytes(Path.Combine(folder, PluginFile), bytes);
+            WritePluginAtomic(GameFolder.PluginFolder(gameDir), bytes);
             return 0;
         }
         catch { return 1; }
@@ -122,8 +184,20 @@ internal static class Installer
         string path = Path.Combine(GameFolder.PluginFolder(gameDir), PluginFile);
         if (!File.Exists(path)) return null;
         if (GameRunning()) return "Close Euro Truck Simulator 2 first: the game keeps the plugin file locked while it runs.";
-        try { File.Delete(path); return null; }
-        catch (UnauthorizedAccessException) when (elevate) { return Elevated("--remove-plugin", gameDir, "The plugin could not be removed from the game folder."); }
+        try
+        {
+            var attrs = File.GetAttributes(path);
+            if ((attrs & FileAttributes.ReadOnly) != 0) File.SetAttributes(path, attrs & ~FileAttributes.ReadOnly);
+            File.Delete(path);
+            InvalidatePluginStatusCache();
+            return null;
+        }
+        catch (UnauthorizedAccessException) when (elevate)
+        {
+            var err = Elevated("--remove-plugin", gameDir, "The plugin could not be removed from the game folder.");
+            InvalidatePluginStatusCache();
+            return err;
+        }
         catch (Exception ex) { return $"The plugin could not be removed: {ex.Message}"; }
     }
 
@@ -138,11 +212,11 @@ internal static class Installer
     {
         string source = Environment.ProcessPath ?? "";
         if (!File.Exists(source)) return "Cannot find the setup file itself.";
+        string temp = InstalledExe + ".new";
         try
         {
             CloseRunningApp();
             Directory.CreateDirectory(InstallFolder);
-            string temp = InstalledExe + ".new";
             File.Copy(source, temp, overwrite: true);
             File.Move(temp, InstalledExe, overwrite: true);
 
@@ -162,24 +236,42 @@ internal static class Installer
             key.SetValue("EstimatedSize", (int)(new FileInfo(InstalledExe).Length / 1024), RegistryValueKind.DWord);
             return null;
         }
-        catch (Exception ex) { return ex.Message; }
+        catch (Exception ex)
+        {
+            try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+            return ex.Message;
+        }
     }
 
     /// <summary>--uninstall: removes the plugin from the game (if it can), the shortcuts, the entry in installed apps and
     /// the program folder (after this process has ended). Settings and logs stay unless asked.</summary>
-    public static int Uninstall(bool removeSettings)
+    public static int Uninstall(bool removeSettings, bool allowElevate = true)
     {
         CloseRunningApp();
-        if (GameFolder.Find() is string game) RemovePlugin(game, elevate: false);
+        int exitCode = 0;
+        if (GameFolder.Find() is string game)
+        {
+            if (RemovePlugin(game, elevate: allowElevate) != null) exitCode = 1;
+        }
         try { if (File.Exists(StartMenuLink)) File.Delete(StartMenuLink); } catch { }
         try { if (File.Exists(DesktopLink)) File.Delete(DesktopLink); } catch { }
         try { Registry.CurrentUser.DeleteSubKeyTree(UninstallKey, throwOnMissingSubKey: false); } catch { }
         if (removeSettings) try { Directory.Delete(Settings.Folder, recursive: true); } catch { }
-        // a running exe cannot delete itself: a short-lived command does it once we are gone
-        string folder = InstallFolder;
+        // A running exe cannot delete itself: wait ~2 s using ping (works in WinExe with no console, unlike timeout)
+        // and pass the path via environment variable so special characters in the folder name cannot break cmd.exe.
+        string folder = InstallFolder.TrimEnd('\\', '/');
         if (Directory.Exists(folder))
-            Process.Start(new ProcessStartInfo("cmd.exe", $"/c timeout /t 2 /nobreak >nul & rmdir /s /q \"{folder}\"") { CreateNoWindow = true, UseShellExecute = false, WorkingDirectory = Path.GetTempPath() });
-        return 0;
+        {
+            var psi = new ProcessStartInfo("cmd.exe", "/c ping -n 3 127.0.0.1 >nul & rmdir /s /q \"%TP_DEL_DIR%\"")
+            {
+                CreateNoWindow = true,
+                UseShellExecute = false,
+                WorkingDirectory = Path.GetTempPath(),
+            };
+            psi.Environment["TP_DEL_DIR"] = folder;
+            Process.Start(psi);
+        }
+        return exitCode;
     }
 
     /// <summary>Asks a running TruckPilot to close (it listens for this) and waits a moment for it.</summary>
@@ -189,7 +281,7 @@ internal static class Installer
         {
             using var quit = EventWaitHandle.OpenExisting(@"Local\TruckPilot.App.Quit");
             quit.Set();
-            for (int i = 0; i < 50 && Process.GetProcessesByName("TruckPilot").Any(p => p.Id != Environment.ProcessId); i++) Thread.Sleep(100);
+            for (int i = 0; i < 50 && IsProcessRunning("TruckPilot", Environment.ProcessId); i++) Thread.Sleep(100);
         }
         catch (WaitHandleCannotBeOpenedException) { }
         catch (Exception) { }
@@ -203,11 +295,15 @@ internal static class Installer
         try
         {
             dynamic shortcut = shell.CreateShortcut(link);
-            shortcut.TargetPath = target;
-            shortcut.WorkingDirectory = Path.GetDirectoryName(target);
-            shortcut.IconLocation = target + ",0";
-            shortcut.Description = "TruckPilot: driver assist for Euro Truck Simulator 2";
-            shortcut.Save();
+            try
+            {
+                shortcut.TargetPath = target;
+                shortcut.WorkingDirectory = Path.GetDirectoryName(target);
+                shortcut.IconLocation = target + ",0";
+                shortcut.Description = "TruckPilot: driver assist for Euro Truck Simulator 2";
+                shortcut.Save();
+            }
+            finally { System.Runtime.InteropServices.Marshal.FinalReleaseComObject(shortcut); }
         }
         finally { System.Runtime.InteropServices.Marshal.FinalReleaseComObject(shell); }
     }

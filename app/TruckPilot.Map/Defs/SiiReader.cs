@@ -52,26 +52,43 @@ public static class SiiReader
             }
             if (line == "}") { current = null; pending = null; continue; }
 
+            bool closeAfter = false;
+            if (current != null && line.EndsWith('}') && !line.EndsWith("\"\"", StringComparison.Ordinal))
+            {
+                closeAfter = true;
+                line = line[..^1].TrimEnd();
+                if (line.Length == 0) { current = null; continue; }
+            }
+
             int colon = line.IndexOf(':');
-            if (colon <= 0) continue;
+            if (colon <= 0) { if (closeAfter) current = null; continue; }
             string left = line[..colon].Trim();
             string right = line[(colon + 1)..].Trim();
 
             if (current == null)
             {
-                // unit header: "type : name" optionally followed by '{' on the same line
-                bool open = right.EndsWith('{');
-                if (open) right = right[..^1].Trim();
+                // unit header: "type : name" optionally followed by '{' or '{}' on the same line
+                bool emptyUnit = right.EndsWith("{}", StringComparison.Ordinal);
+                bool open = !emptyUnit && right.EndsWith('{');
+                if (emptyUnit) right = right[..^2].Trim();
+                else if (open) right = right[..^1].Trim();
                 var unit = new SiiUnit { Type = left, Name = right };
-                if (open) { current = unit; units.Add(unit); } else pending = unit;
+                if (emptyUnit) units.Add(unit);
+                else if (open) { current = unit; units.Add(unit); }
+                else pending = unit;
                 continue;
             }
 
             int bracket = left.IndexOf('[');
-            string key = bracket >= 0 ? left[..bracket] : left;
+            bool indexed = bracket >= 0;
+            string key = indexed ? left[..bracket] : left;
             if (right.Length >= 2 && right[0] == '"' && right[^1] == '"') right = right[1..^1];
             if (!current.Attributes.TryGetValue(key, out var list)) current.Attributes[key] = list = new List<string>();
+            // If an explicit array count line ("lanes_left: 2") preceded indexed entries ("lanes_left[0]: ..."), replace the count.
+            if (indexed && list.Count == 1 && int.TryParse(list[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out _) && !right.All(char.IsDigit))
+                list.Clear();
             list.Add(right);
+            if (closeAfter) current = null;
         }
     }
 
@@ -110,6 +127,11 @@ public static class SiiReader
 
     public static string Decode(byte[] data)
     {
+        // Reject binary/encrypted SII files (BSII, ScsC, 3nK) instead of returning garbage UTF-8.
+        if (data.Length >= 4 && ((data[0] == 'B' && data[1] == 'S' && data[2] == 'I' && data[3] == 'I')
+            || (data[0] == 'S' && data[1] == 'c' && data[2] == 's' && data[3] == 'C')
+            || (data[0] == '3' && data[1] == 'n' && data[2] == 'K')))
+            return "";
         // UTF-8, optional BOM
         int skip = data.Length >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF ? 3 : 0;
         return Encoding.UTF8.GetString(data, skip, data.Length - skip);

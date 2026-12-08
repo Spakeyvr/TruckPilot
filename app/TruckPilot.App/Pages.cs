@@ -123,16 +123,18 @@ internal sealed class Card : UiPanel, IMeasured
         return row;
     }
 
+    private int CardInset => Si(4);
+
     public int HeightFor(int width)
     {
-        int h = LabelHeight;
+        int h = LabelHeight + 2 * CardInset;
         foreach (var r in _rows) if (r.Visible) h += r.HeightFor(width - 2) + 1;
         return h + 1;
     }
 
     protected override void OnLayout(LayoutEventArgs e)
     {
-        int y = LabelHeight + 1;
+        int y = LabelHeight + 1 + CardInset;
         foreach (var r in _rows)
         {
             if (!r.Visible) continue;
@@ -213,8 +215,9 @@ internal sealed class Row : UiPanel, IMeasured
         Theme.Prepare(g);
         g.Clear(Theme.C.Surface);
         int tw = TextWidth(Width);
+        int descW = tw - (Dot.IsEmpty ? 0 : Si(14));
         int th = Theme.Measure(_title, Theme.Body, tw).Height;
-        int dh = _description.Length > 0 ? Si(2) + Theme.Measure(_description, Theme.Small, tw).Height : 0;
+        int dh = _description.Length > 0 ? Si(2) + Theme.Measure(_description, Theme.Small, descW).Height : 0;
         int y = (Height - th - dh) / 2;
         TextRenderer.DrawText(g, _title, Theme.Body, new Rectangle(Si(16), y, tw, th), Theme.C.Text, TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
         if (_description.Length > 0)
@@ -339,14 +342,32 @@ internal sealed class SoundPage : Page
         _pack = new Select([], 0, 220);
         _pack.Changed += i => { Settings.Update(x => x.SoundPack = i == 0 ? "default" : _packs[i - 1]); Sounds.Reload(); Sounds.Play(SoundEvent.Engage); };
         card.Add(new Row("Sound pack", "Packs are folders in Documents\\TruckPilot\\SoundPacks.", _pack));
+        static string VolText(float v) => v <= 0.005f ? "Muted" : $"{MathF.Round(v * 100f):0}%";
         var volume = new Slider(s.Volume);
-        volume.Committed += v => { Settings.Update(x => x.Volume = v); Sounds.Reload(); Sounds.Play(SoundEvent.Engage); };
-        card.Add(new Row("Volume", null, volume));
+        var volRow = card.Add(new Row("Volume", VolText(s.Volume), volume));
+        volume.Moved += v => { volRow.Description = VolText(v); Sounds.SetVolume(v); };
+        volume.Committed += v => { volRow.Description = VolText(v); Settings.Update(x => x.Volume = v); Sounds.SetVolume(v); Sounds.Play(SoundEvent.Engage); };
+
         var play = new UiButton("Play");
         int next = 0;
-        SoundEvent[] samples = [SoundEvent.Engage, SoundEvent.NoaEngage, SoundEvent.NagBeep, SoundEvent.Disengage, SoundEvent.TakeOver];
-        play.Click += (_, _) => { Sounds.Play(samples[next]); next = (next + 1) % samples.Length; };
-        card.Add(new Row("Try the sounds", "Plays them one after another.", play));
+        (SoundEvent Event, string Label)[] samples =
+        [
+            (SoundEvent.Engage, "Engage"),
+            (SoundEvent.NoaEngage, "Navigate on Autopilot"),
+            (SoundEvent.NoaEnding, "Navigation ending"),
+            (SoundEvent.Arrived, "Arrived"),
+            (SoundEvent.NagBeep, "Hands-on-wheel chime"),
+            (SoundEvent.Disengage, "Disengage"),
+            (SoundEvent.TakeOver, "Take over alarm"),
+        ];
+        var tryRow = card.Add(new Row("Try the sounds", "Plays them one after another.", play));
+        play.Click += (_, _) =>
+        {
+            var (ev, label) = samples[next];
+            tryRow.Description = $"Playing: {label}";
+            Sounds.Play(ev);
+            next = (next + 1) % samples.Length;
+        };
         var open = new UiButton("Open folder");
         open.Click += (_, _) =>
         {
@@ -372,6 +393,9 @@ internal sealed class GeneralPage : Page
     private readonly Row _folder, _plugin, _wheel, _motor;
     private readonly UiButton _install, _remove;
     private readonly Func<WheelFeedback?> _wheelSource;
+    private bool _pluginBusy;
+    private string? _lastDir, _lastWheelTitle, _lastWheelDesc;
+    private PluginState _lastPluginState = (PluginState)(-1);
     public event Action? RunSetup;
     public event Action? GameFolderChanged;
 
@@ -383,6 +407,9 @@ internal sealed class GeneralPage : Page
         var theme = new Segmented(["System", "Dark", "Light"], (int)s.Theme);
         theme.Changed += i => Settings.Update(x => x.Theme = (ThemeChoice)i);
         look.Add(new Row("Theme", "The app and the driving view.", theme));
+        var onTop = new Toggle(s.AlwaysOnTop);
+        onTop.Changed += on => Settings.Update(x => x.AlwaysOnTop = on);
+        look.Add(new Row("Always on top", "Keeps TruckPilot visible above borderless-windowed games.", onTop));
 
         var game = Section("Game");
         var change = new UiButton("Change");
@@ -401,18 +428,33 @@ internal sealed class GeneralPage : Page
         _motor = wheelCard.Add(new Row("Wheel motor on at start", "TruckPilot turns a force feedback wheel while it steers. The wheel motor key switches it while driving.", motor));
 
         var about = Section("About");
+        var openData = new UiButton("Open folder");
+        openData.Click += (_, _) =>
+        {
+            try { Directory.CreateDirectory(Settings.Folder); Process.Start(new ProcessStartInfo(Settings.Folder) { UseShellExecute = true }); }
+            catch (Exception ex) { MessageBox.Show(FindForm(), ex.Message, "TruckPilot"); }
+        };
         var setup = new UiButton("Run setup again");
         setup.Click += (_, _) => RunSetup?.Invoke();
-        about.Add(new Row($"TruckPilot {Installer.Version}", $"Settings and drive logs are in {Settings.Folder}.", setup));
+        about.Add(new Row($"TruckPilot {Installer.Version}", $"Settings and drive logs are in {Settings.Folder}.", openData, setup));
         Tick();
     }
 
     public override void Tick()
     {
         string? dir = GameFolder.Find();
+        var state = dir == null ? PluginState.NoGame : Installer.PluginStatus(dir);
+        var w = _wheelSource();
+        bool found = w != null && w.DeviceName.Length > 0;
+        string wheelTitle = found ? w!.DeviceName : "No force feedback wheel found";
+        string wheelDesc = found ? Sentence(w!.Status.StartsWith(w.DeviceName + ": ") ? w.Status[(w.DeviceName.Length + 2)..] : w.Status) : "TruckPilot works with a keyboard or gamepad too.";
+
+        bool changed = dir != _lastDir || state != _lastPluginState || wheelTitle != _lastWheelTitle || wheelDesc != _lastWheelDesc;
+        if (!changed) return;
+        _lastDir = dir; _lastPluginState = state; _lastWheelTitle = wheelTitle; _lastWheelDesc = wheelDesc;
+
         _folder.Description = dir ?? "Not found. Choose the folder the game is installed in.";
         _folder.Dot = dir != null ? Theme.C.Good : Theme.C.Bad;
-        var state = dir == null ? PluginState.NoGame : Installer.PluginStatus(dir);
         (_plugin.Description, _plugin.Dot) = state switch
         {
             PluginState.Current => ("Installed and up to date.", Theme.C.Good),
@@ -421,13 +463,15 @@ internal sealed class GeneralPage : Page
             PluginState.Unknown => ("Installed (this build has no plugin to compare with).", Theme.C.Good),
             _ => ("Find the game first.", Theme.C.SubText),
         };
-        _install.Text = state switch { PluginState.Outdated => "Update", PluginState.Missing => "Install", _ => "Reinstall" };
-        _install.Visible = state != PluginState.NoGame;
-        _remove.Visible = state is PluginState.Current or PluginState.Outdated or PluginState.Unknown;
-        var w = _wheelSource();
-        bool found = w != null && w.DeviceName.Length > 0;
-        _wheel.Title = found ? w!.DeviceName : "No force feedback wheel found";
-        _wheel.Description = found ? Sentence(w!.Status.StartsWith(w.DeviceName + ": ") ? w.Status[(w.DeviceName.Length + 2)..] : w.Status) : "TruckPilot works with a keyboard or gamepad too.";
+        if (!_pluginBusy)
+        {
+            _install.Text = state switch { PluginState.Outdated => "Update", PluginState.Missing => "Install", _ => "Reinstall" };
+            _install.Visible = state != PluginState.NoGame;
+            _remove.Visible = state is PluginState.Current or PluginState.Outdated or PluginState.Unknown;
+            _plugin.PerformLayout();
+        }
+        _wheel.Title = wheelTitle;
+        _wheel.Description = wheelDesc;
         _wheel.Dot = found ? Theme.C.Good : Theme.C.SubText;
         _folder.Invalidate(); _plugin.Invalidate(); _wheel.Invalidate(); _motor.Invalidate();
         PerformLayout();
@@ -441,25 +485,58 @@ internal sealed class GeneralPage : Page
         if (dialog.ShowDialog(FindForm()) != DialogResult.OK) return;
         if (!GameFolder.Looks(dialog.SelectedPath)) { MessageBox.Show(FindForm(), "That folder does not have the game's files (base_map.scs, def.scs).", "TruckPilot"); return; }
         Settings.Update(x => x.GameFolder = dialog.SelectedPath);
+        _lastDir = null;
         Tick();
         GameFolderChanged?.Invoke();
     }
 
-    private void InstallPlugin()
+    private async void InstallPlugin()
     {
+        if (_pluginBusy) return;
         string? dir = GameFolder.Find();
         if (dir == null) return;
-        string? error = Installer.InstallPlugin(dir);
-        if (error != null) MessageBox.Show(FindForm(), error, "TruckPilot");
-        Tick();
+        _pluginBusy = true;
+        _install.Enabled = _remove.Enabled = false;
+        try
+        {
+            string? error = await Task.Run(() => Installer.InstallPlugin(dir));
+            if (IsDisposed) return;
+            if (error != null) MessageBox.Show(FindForm(), error, "TruckPilot");
+        }
+        finally
+        {
+            _pluginBusy = false;
+            if (!IsDisposed)
+            {
+                _install.Enabled = _remove.Enabled = true;
+                _lastPluginState = (PluginState)(-1);
+                Tick();
+            }
+        }
     }
 
-    private void RemovePlugin()
+    private async void RemovePlugin()
     {
+        if (_pluginBusy) return;
         string? dir = GameFolder.Find();
         if (dir == null) return;
-        string? error = Installer.RemovePlugin(dir);
-        if (error != null) MessageBox.Show(FindForm(), error, "TruckPilot");
-        Tick();
+        _pluginBusy = true;
+        _install.Enabled = _remove.Enabled = false;
+        try
+        {
+            string? error = await Task.Run(() => Installer.RemovePlugin(dir));
+            if (IsDisposed) return;
+            if (error != null) MessageBox.Show(FindForm(), error, "TruckPilot");
+        }
+        finally
+        {
+            _pluginBusy = false;
+            if (!IsDisposed)
+            {
+                _install.Enabled = _remove.Enabled = true;
+                _lastPluginState = (PluginState)(-1);
+                Tick();
+            }
+        }
     }
 }

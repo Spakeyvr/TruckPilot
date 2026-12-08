@@ -259,7 +259,8 @@ public sealed class RoutePlan
         int change = 0; float deadline = 0;
         string? maneuver = null; float maneuverIn = 0;
         int guard = 0;
-        while (guard++ < 200000)
+        var visited = new HashSet<int>();
+        while (guard++ < 200000 && visited.Add(cur))
         {
             float len = Graph.Length[cur];
             if (_target[cur]) { dist += len; break; }
@@ -305,16 +306,22 @@ public sealed class RoutePlan
     {
         var lanes = Graph.Map.Lanes;
         var a = lanes[from];
-        var dir = Vector2.Normalize(a.Points[^1] - a.Points[^2]);
-        float Heading(Lane l) { var d = Vector2.Normalize(l.Points[^1] - l.Points[^2]); return MathF.Atan2(dir.X * d.Y - dir.Y * d.X, Vector2.Dot(dir, d)); }
+        static Vector2 SafeDir(Lane l)
+        {
+            if (l.Points.Length < 2) return new Vector2(0, -1);
+            var v = l.Points[^1] - l.Points[^2];
+            return v.LengthSquared() > 1e-8f ? Vector2.Normalize(v) : new Vector2(0, -1);
+        }
+        var dir = SafeDir(a);
+        float Heading(Lane l) { var d = SafeDir(l); return MathF.Atan2(dir.X * d.Y - dir.Y * d.X, Vector2.Dot(dir, d)); }
         int straight = Graph.Next[from].OrderBy(s => MathF.Abs(Heading(lanes[s]))).First();
         if (straight == chosen) return null;
         float turn = Heading(lanes[chosen]);                 // positive = to the right (y is south)
         string side = turn > 0 ? "right" : "left";
-        static bool Motorway(Lane l) => l.Road != null && l.Slot.Type.Contains("motorway");
-        bool fromMotorway = Motorway(a) || Motorway(lanes[straight]) || (a.Road == null && Graph.Prev[from].Any(p => Motorway(lanes[p])));
+        bool fromHighway = IsHighway(a) || IsHighway(lanes[straight]) || (a.Road == null && Graph.Prev[from].Any(p => IsHighway(lanes[p])));
+        if (fromHighway) return $"Exit {side}";
         if (MathF.Abs(turn) > 1.0f) return $"Turn {side}";
-        return fromMotorway ? $"Exit {side}" : $"Keep {side}";
+        return $"Keep {side}";
     }
 
     /// <summary>
@@ -362,14 +369,15 @@ public sealed class RoutePlan
                     foreach (var l in map.LanesNear(sp.X, sp.Y, 120f))
                     {
                         if (!l.Drivable || graph.Next[l.Index].Length == 0 || graph.Prev[l.Index].Length == 0) continue;
-                        float d = float.MaxValue;
+                        float d = float.MaxValue, hAtClosest = l.Heights[0];
                         for (int k = 0; k + 1 < l.Points.Length; k++)
                         {
                             var ab = l.Points[k + 1] - l.Points[k]; float len2 = ab.LengthSquared(); if (len2 < 1e-6f) continue;
                             float u = Math.Clamp(Vector2.Dot(sp - l.Points[k], ab) / len2, 0, 1);
-                            d = MathF.Min(d, Vector2.Distance(sp, l.Points[k] + ab * u));
+                            float dk = Vector2.Distance(sp, l.Points[k] + ab * u);
+                            if (dk < d) { d = dk; hAtClosest = l.Heights[k] + (l.Heights[k + 1] - l.Heights[k]) * u; }
                         }
-                        if (d < 120f && MathF.Abs(l.Heights[0] - spot.Y) < 8f) near.Add((l.Index, d));
+                        if (d < 120f && MathF.Abs(hAtClosest - spot.Y) < 8f) near.Add((l.Index, d));
                     }
                     if (near.Count == 0) continue;
                     float best = near.Min(x => x.D);

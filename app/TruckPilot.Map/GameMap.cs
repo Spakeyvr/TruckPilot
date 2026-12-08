@@ -8,6 +8,7 @@ namespace TruckPilot.Map;
 public sealed class GameMap
 {
     public const string MapDirectory = "map/europe";
+    private string? _detectedMapDir;
 
     public readonly List<Sector> Sectors = new();
     public readonly Dictionary<ulong, MapNode> Nodes = new();
@@ -37,13 +38,15 @@ public sealed class GameMap
     private void LoadArchive(string archivePath, bool rebuild)
     {
         using var archive = new HashFsArchive(archivePath);
-        var listing = archive.ListDirectory(MapDirectory);
+        string? mapDir = FindMapDirectory(archive);
+        if (mapDir == null) return;
+        var listing = archive.ListDirectory(mapDir);
         if (listing == null) return;
         foreach (var file in listing.Value.Files.Where(f => f.EndsWith(".base", StringComparison.OrdinalIgnoreCase)).Order())
         {
             try
             {
-                byte[] data = archive.ReadFile($"{MapDirectory}/{file}") ?? throw new InvalidDataException("unreadable");
+                byte[] data = archive.ReadFile($"{mapDir}/{file}") ?? throw new InvalidDataException("unreadable");
                 var sector = SectorReader.Parse(file, data);
                 _sectorsByName[file] = sector;
             }
@@ -53,6 +56,26 @@ public sealed class GameMap
             }
         }
         if (rebuild) Rebuild();
+    }
+
+    private string? FindMapDirectory(HashFsArchive archive)
+    {
+        if (_detectedMapDir != null && archive.ListDirectory(_detectedMapDir) != null) return _detectedMapDir;
+        foreach (string candidate in new[] { MapDirectory, "map/usa" })
+        {
+            if (archive.ListDirectory(candidate) is { Files: var f } && f.Any(x => x.EndsWith(".base", StringComparison.OrdinalIgnoreCase)))
+                return _detectedMapDir ??= candidate;
+        }
+        if (archive.ListDirectory("map") is { Dirs: var dirs })
+        {
+            foreach (string sub in dirs)
+            {
+                string path = $"map/{sub}";
+                if (archive.ListDirectory(path) is { Files: var f } && f.Any(x => x.EndsWith(".base", StringComparison.OrdinalIgnoreCase)))
+                    return _detectedMapDir ??= path;
+            }
+        }
+        return null;
     }
 
     private void Rebuild()

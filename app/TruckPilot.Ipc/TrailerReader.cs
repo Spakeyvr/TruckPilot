@@ -32,7 +32,8 @@ public sealed class TrailerReader : IDisposable
     public TrailerReader()
     {
         _file = MemoryMappedFile.CreateOrOpen(Mapping, Size);
-        _view = _file.CreateViewAccessor(0, Size);
+        try { _view = _file.CreateViewAccessor(0, Size, MemoryMappedFileAccess.Read); }
+        catch { _file.Dispose(); throw; }
     }
 
     public bool PluginHasTrailers => _view.ReadUInt32(0) == MagicValue;
@@ -49,6 +50,7 @@ public sealed class TrailerReader : IDisposable
             _view.ReadArray(0, _buffer, 0, Size);
             Thread.MemoryBarrier();
             copied = _view.ReadUInt32(8) == s1;
+            if (!copied) Thread.SpinWait(20);
         }
         if (!copied) return false;
         set = Parse(_buffer);

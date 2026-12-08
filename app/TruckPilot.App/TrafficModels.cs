@@ -363,7 +363,7 @@ internal static class VehiclePainter
     private static readonly Vector3 Light = Vector3.Normalize(new Vector3(-0.3f, -0.55f, 0.8f));
     private static readonly Color Grey = Color.FromArgb(160, 164, 172), Red = Color.FromArgb(236, 62, 56);
     private static readonly List<(ModelPart Part, float Key)> Order = new();       // drawing happens on one thread
-    private static readonly Vector3[] Buffer = new Vector3[16];
+    private static Vector3[] Buffer = new Vector3[16];
 
     /// <param name="origin">Where the model's origin is, in the viewer's ground coordinates (x right, y ahead, z up).</param>
     /// <param name="forward">The way the vehicle points in those coordinates (unit, x and y).</param>
@@ -404,6 +404,7 @@ internal static class VehiclePainter
         void Fill(ModelFace face, bool seal)
         {
             var c = face.Corners;
+            if (c.Length > Buffer.Length) Buffer = new Vector3[c.Length];
             for (int i = 0; i < c.Length; i++) Buffer[i] = Place(c[i]);
             var n = Vector3.Cross(Buffer[1] - Buffer[0], Buffer[2] - Buffer[0]);
             if (Vector3.Dot(n, camera - Buffer[0]) <= 0) return;                 // facing away

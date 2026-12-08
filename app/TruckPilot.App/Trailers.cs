@@ -27,23 +27,26 @@ internal sealed record TrailerShape(float Front, float Rear, float HalfWidth, fl
     public static TrailerShape From(TrailerInfo t)
     {
         if (!t.HasConfig) return Standard;
-        float hook = -t.Hook.Z;
+        float hook = float.IsFinite(t.Hook.Z) ? -t.Hook.Z : Standard.Hook;
         if (MathF.Abs(hook) < 0.1f) hook = Standard.Hook;
         string name = (t.BodyType + " " + t.Id).ToLowerInvariant();
 
         // axles: wheels with the same position along the trailer (left and right) are one axle
         var axles = new List<float>();
-        float radius = 0;
+        float radius = 0, maxWheelX = 0;
+        bool hasValidWheels = false;
         foreach (var w in t.Wheels)
         {
+            if (!float.IsFinite(w.X) || !float.IsFinite(w.Y) || !float.IsFinite(w.Z)) continue;
+            hasValidWheels = true;
             float y = -w.Z;
             if (!axles.Any(a => MathF.Abs(a - y) < 0.2f)) axles.Add(y);
             radius = MathF.Max(radius, w.Y);
+            maxWheelX = MathF.Max(maxWheelX, MathF.Abs(w.X));
         }
         axles.Sort((a, b) => b.CompareTo(a));
         radius = radius > 0.25f ? Math.Clamp(radius, 0.3f, 0.65f) : 0.5f;
-        float halfWidth = t.Wheels.Length > 0 ? Math.Clamp(t.Wheels.Max(w => MathF.Abs(w.X)) + 0.3f, 1.0f, 1.3f) : 1.275f;
-        if (halfWidth < 1.2f) halfWidth = 1.275f;                      // wheel centers sit well inside the body
+        float halfWidth = hasValidWheels ? Math.Clamp(maxWheelX + 0.3f, 1.2f, 1.3f) : 1.275f;
 
         if (name.Contains("dolly"))
         {
@@ -84,7 +87,11 @@ internal sealed class TrailerFeed : IDisposable
 {
     private readonly TrailerReader? _reader;
     private readonly JobReader? _jobs;
-    private readonly Dictionary<string, TrailerShape> _shapes = new();
+    private readonly object _lock = new();
+    private bool _disposed;
+    private uint _cachedConfigSerial = uint.MaxValue;
+    private TrailerShape[] _cachedShapes = [];
+    private ShownTrailer[] _lastDetailed = [];
 
     public TrailerFeed()
     {
@@ -100,12 +107,12 @@ internal sealed class TrailerFeed : IDisposable
 
     public ShownTrailer[] Read()
     {
-        lock (_shapes) return ReadLocked();
+        lock (_lock) return ReadLocked();
     }
 
     public (ShownTrailer[] Trailers, Vector3 TruckHook) ReadWithHook()
     {
-        lock (_shapes) return (ReadLocked(), TruckHook);
+        lock (_lock) return (ReadLocked(), TruckHook);
     }
 
     /// <summary>How far the end of the last trailer is behind the truck's reference point, meters (0 = no trailer).</summary>
@@ -118,33 +125,37 @@ internal sealed class TrailerFeed : IDisposable
 
     private ShownTrailer[] ReadLocked()
     {
-        if (_reader != null && _reader.PluginHasTrailers && _reader.TryRead(out var set))
+        if (_disposed) return [];
+        if (_reader != null && _reader.PluginHasTrailers)
         {
-            Detailed = true;
-            TruckHook = set.TruckHook;
-            var list = new List<ShownTrailer>();
-            foreach (var t in set.Trailers)
+            if (!_reader.TryRead(out var set))
             {
-                if (!t.Connected || (t.X == 0 && t.Z == 0)) break;           // the chain ends at the first one not hitched
-                list.Add(Shown(t.X, t.Y, t.Z, t.Heading, Shape(t)));
+                // Transient seqlock contention: hold last detailed trailers instead of dropping multi-trailers to JobReader.
+                return _lastDetailed;
             }
-            return list.ToArray();
+            Detailed = true;
+            TruckHook = float.IsFinite(set.TruckHook.X) && float.IsFinite(set.TruckHook.Y) && float.IsFinite(set.TruckHook.Z) ? set.TruckHook : Vector3.Zero;
+            if (set.ConfigSerial != _cachedConfigSerial || _cachedShapes.Length != set.Trailers.Length)
+            {
+                _cachedConfigSerial = set.ConfigSerial;
+                _cachedShapes = new TrailerShape[set.Trailers.Length];
+                for (int i = 0; i < set.Trailers.Length; i++) _cachedShapes[i] = TrailerShape.From(set.Trailers[i]);
+            }
+            var list = new List<ShownTrailer>();
+            for (int i = 0; i < set.Trailers.Length; i++)
+            {
+                var t = set.Trailers[i];
+                if (!t.Connected || (t.X == 0 && t.Z == 0)) break;           // the chain ends at the first one not hitched
+                if (!double.IsFinite(t.X) || !double.IsFinite(t.Y) || !double.IsFinite(t.Z) || !float.IsFinite(t.Heading)) continue;
+                list.Add(Shown(t.X, t.Y, t.Z, t.Heading, _cachedShapes[i]));
+            }
+            return _lastDetailed = list.ToArray();
         }
         Detailed = false;
-        if (_jobs != null && _jobs.TryRead(out var job) && job.TrailerConnected != 0 && (job.TrailerX != 0 || job.TrailerZ != 0))
+        if (_jobs != null && _jobs.TryRead(out var job) && job.TrailerConnected != 0 && (job.TrailerX != 0 || job.TrailerZ != 0)
+            && double.IsFinite(job.TrailerX) && double.IsFinite(job.TrailerY) && double.IsFinite(job.TrailerZ) && float.IsFinite(job.TrailerHeading))
             return [Shown(job.TrailerX, job.TrailerY, job.TrailerZ, job.TrailerHeading, TrailerShape.Standard)];
         return [];
-    }
-
-    private TrailerShape Shape(TrailerInfo t)
-    {
-        string key = $"{t.Id}|{t.BodyType}|{t.Hook}|{string.Join(";", t.Wheels)}|{t.HasConfig}";
-        if (!_shapes.TryGetValue(key, out var shape))
-        {
-            if (_shapes.Count > 64) _shapes.Clear();
-            _shapes[key] = shape = TrailerShape.From(t);
-        }
-        return shape;
     }
 
     private static ShownTrailer Shown(double x, double y, double z, float heading, TrailerShape shape)
@@ -155,7 +166,12 @@ internal sealed class TrailerFeed : IDisposable
 
     public void Dispose()
     {
-        _reader?.Dispose();
-        _jobs?.Dispose();
+        lock (_lock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _reader?.Dispose();
+            _jobs?.Dispose();
+        }
     }
 }

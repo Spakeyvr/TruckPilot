@@ -14,7 +14,8 @@ public sealed class TelemetryReader : IDisposable
         if (Unsafe.SizeOf<TpTelemetry>() != SharedNames.TelemetrySize)
             throw new InvalidOperationException($"TpTelemetry is {Unsafe.SizeOf<TpTelemetry>()} bytes, expected {SharedNames.TelemetrySize}");
         _file = MemoryMappedFile.CreateOrOpen(SharedNames.TelemetryMapping, SharedNames.TelemetrySize);
-        _view = _file.CreateViewAccessor(0, SharedNames.TelemetrySize);
+        try { _view = _file.CreateViewAccessor(0, SharedNames.TelemetrySize, MemoryMappedFileAccess.Read); }
+        catch { _file.Dispose(); throw; }
     }
 
     /// <summary>Seqlock read. Returns false if nothing valid has been published yet.</summary>
@@ -29,6 +30,7 @@ public sealed class TelemetryReader : IDisposable
             Thread.MemoryBarrier();
             if (_view.ReadUInt32(8) == s1)
                 return t.Magic == SharedNames.TelemetryMagic && t.LayoutVersion == SharedNames.LayoutVersion;
+            Thread.SpinWait(20);
         }
         t = default;
         return false;

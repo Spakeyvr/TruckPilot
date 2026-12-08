@@ -22,7 +22,7 @@ public static class SectorReader
         if (sector.Version != SupportedVersion)
             throw new NotSupportedException($"{name}: map format version {sector.Version}, this reader supports {SupportedVersion}");
         r.Skip(8 + 4);                         // game id token, game map version
-        sector.ItemCount = (int)r.U32();
+        sector.ItemCount = r.Count();
 
         int prevType = 0, prevStart = 0;
         for (int i = 0; i < sector.ItemCount; i++)
@@ -40,27 +40,27 @@ public static class SectorReader
             switch (type)
             {
                 case 1:  // Terrain (only here when parented by a far model)
-                    r.Skip(0xEE); r.Skip(r.Count() * VegetationSphereSize); QuadInfo(ref r); QuadInfo(ref r); r.Skip(0x20); break;
+                    r.Skip(0xEE); r.SkipItems(r.Count(), VegetationSphereSize); QuadInfo(ref r); QuadInfo(ref r); r.Skip(0x20); break;
                 case 2:  // Buildings
-                    r.Skip(0x2C); r.Skip(r.Count() * 4); break;
+                    r.Skip(0x2C); r.SkipItems(r.Count(), 4); break;
                 case 3:  // Road
                     sector.Roads.Add(ReadRoad(ref r, uid, flags)); break;
                 case 4:  // Prefab
                     sector.Prefabs.Add(ReadPrefab(ref r, uid, flags)); break;
                 case 5:  // Model
-                    r.Skip(0x18); r.Skip(r.Count() * 8); r.Skip(0x24); break;
+                    r.Skip(0x18); r.SkipItems(r.Count(), 8); r.Skip(0x24); break;
                 case 6:  // Company: city token, prefab uid, company token, node uid (order checked on the 1.62 map), then spots
                 {
                     var company = new CompanyItem { Uid = uid, City = r.U64(), PrefabUid = r.U64() };
                     company.Company = r.U64(); company.NodeUid = r.U64();
                     sector.Companies.Add(company);
-                    r.Skip(r.Count() * 12); break;
+                    r.SkipItems(r.Count(), 12); break;
                 }
                 case 7:  // Service
                 case 35: // Fuel pump
-                    r.Skip(0x10); r.Skip(r.Count() * 8); break;
+                    r.Skip(0x10); r.SkipItems(r.Count(), 8); break;
                 case 8:  // Cut plane
-                    r.Skip(r.Count() * 8); break;
+                    r.SkipItems(r.Count(), 8); break;
                 case 12: // City
                     r.Skip(8 + 4 + 4 + 8); break;
                 case 18: // Map overlay
@@ -68,23 +68,23 @@ public static class SectorReader
                 case 19: // Ferry
                     r.Skip(8 + 8 + 8 + 12); break;
                 case 22: // Garage
-                    r.Skip(0x1C); r.Skip(r.Count() * 8); break;
+                    r.Skip(0x1C); r.SkipItems(r.Count(), 8); break;
                 case 34: SkipTrigger(ref r); break;
                 case 36: SkipSign(ref r); break;
                 case 37: // Bus stop: city token, linked prefab uid, node uid
                     r.Skip(8 + 8 + 8); break;
                 case 38: // Traffic area
-                    r.Skip(r.Count() * 8); r.Skip(r.Count() * 8); r.Skip(12); break;
+                    r.SkipItems(r.Count(), 8); r.SkipItems(r.Count(), 8); r.Skip(12); break;
                 case 39: // Bezier patch
-                    r.Skip(0xF1); r.Skip(r.Count() * VegetationSphereSize); QuadInfo(ref r); break;
+                    r.Skip(0xF1); r.SkipItems(r.Count(), VegetationSphereSize); QuadInfo(ref r); break;
                 case 41: // Trajectory
-                    r.Skip(r.Count() * 8); r.Skip(8); r.Skip(r.Count() * 0x1C); r.Skip(r.Count() * 0x10); r.Skip(r.Count() * 8); break;
+                    r.SkipItems(r.Count(), 8); r.Skip(8); r.SkipItems(r.Count(), 0x1C); r.SkipItems(r.Count(), 0x10); r.SkipItems(r.Count(), 8); break;
                 case 42: // Map area
-                    r.Skip(r.Count() * 8); r.Skip(4); break;
+                    r.SkipItems(r.Count(), 8); r.Skip(4); break;
                 case 44: SkipCurve(ref r); break;
                 case 46: SkipCutscene(ref r); break;
                 case 48: // Visibility area
-                    r.Skip(0x10); r.Skip(r.Count() * 8); break;
+                    r.Skip(0x10); r.SkipItems(r.Count(), 8); break;
                 default:
                     throw new InvalidDataException($"{name}: item {i} at 0x{start:X} has unhandled type {type}; previous item was type {prevType} at 0x{prevStart:X}");
             }
@@ -104,7 +104,7 @@ public static class SectorReader
             n.Flags = r.U32();
             sector.Nodes.Add(n);
         }
-        r.Skip(r.Count() * 8);                 // UIDs of items shown only inside a visibility area
+        r.SkipItems(r.Count(), 8);             // UIDs of items shown only inside a visibility area
 
         if (r.Pos != data.Length)
             throw new InvalidDataException($"{name}: parse ended at 0x{r.Pos:X} but the file is 0x{data.Length:X} bytes");
@@ -138,43 +138,43 @@ public static class SectorReader
         var p = new PrefabItem { Uid = uid, Flags = flags };
         p.Model = r.U64();
         p.Variant = r.U64();
-        r.Skip(r.Count() * 8);                 // additional parts
+        r.SkipItems(r.Count(), 8);             // additional parts
         int nodeCount = r.Count();
         p.NodeUids = new ulong[nodeCount];
         for (int i = 0; i < nodeCount; i++) p.NodeUids[i] = r.U64();
-        r.Skip(r.Count() * 8);                 // slave items (company, fuel pump, ...)
+        r.SkipItems(r.Count(), 8);             // slave items (company, fuel pump, ...)
         p.FerryLinkUid = r.U64();
         p.OriginIndex = r.U16();
-        r.Skip(nodeCount * (8 + 4));           // terrain profile + coefficient per node
+        r.SkipItems(nodeCount, 8 + 4);         // terrain profile + coefficient per node
         p.Semaphores = r.U64();
         return p;
     }
 
     private static void QuadInfo(ref Cursor r)
     {
-        r.Skip(r.U16() * 0x0A);                // materials
-        r.Skip(r.U16() * 4);                   // colors
+        r.SkipItems(r.U16(), 0x0A);            // materials
+        r.SkipItems(r.U16(), 4);               // colors
         r.Skip(4);                             // size x, y
-        r.Skip(r.Count() * 4);                 // storage
-        r.Skip(r.Count() * 0x10);              // offsets
-        r.Skip(r.Count() * 0x10);              // normals
+        r.SkipItems(r.Count(), 4);             // storage
+        r.SkipItems(r.Count(), 0x10);          // offsets
+        r.SkipItems(r.Count(), 0x10);          // normals
     }
 
     private static void SkipTrigger(ref Cursor r)
     {
-        r.Skip(r.Count() * 8);                 // tags
+        r.SkipItems(r.Count(), 8);             // tags
         int nodeCount = r.Count();
-        r.Skip(nodeCount * 8);
+        r.SkipItems(nodeCount, 8);
         int actionCount = r.Count();
         for (int i = 0; i < actionCount; i++)
         {
             r.Skip(8);                         // action token
             int overrideCount = r.S32();
             if (overrideCount < 0) continue;
-            r.Skip(overrideCount * 4);
+            r.SkipItems(overrideCount, 4);
             int paramCount = r.Count();
             for (int j = 0; j < paramCount; j++) r.Skip(checked((int)r.U64()));   // u64-prefixed string
-            r.Skip(r.Count() * 8);             // target tags
+            r.SkipItems(r.Count(), 8);         // target tags
             r.Skip(8);                         // range + type
         }
         if (nodeCount == 1) r.Skip(4);         // radius
@@ -222,22 +222,22 @@ public static class SectorReader
         for (int i = 0; i < subCurves; i++)
         {
             r.Skip(0x4C);
-            r.Skip(r.Count() * 4);             // height offsets
+            r.SkipItems(r.Count(), 4);         // height offsets
             r.Skip(0x14);
         }
     }
 
     private static void SkipCutscene(ref Cursor r)
     {
-        r.Skip(r.Count() * 8);                 // tags
+        r.SkipItems(r.Count(), 8);             // tags
         r.Skip(8);                             // node uid
         int actions = r.Count();
         for (int i = 0; i < actions; i++)
         {
-            r.Skip(r.Count() * 4);             // numeric params
+            r.SkipItems(r.Count(), 4);         // numeric params
             int strings = r.Count();
             for (int s = 0; s < strings; s++) r.Skip(checked((int)r.U64()));
-            r.Skip(r.Count() * 8);             // target tags
+            r.SkipItems(r.Count(), 8);         // target tags
             r.Skip(8);                         // range + flags
         }
     }
@@ -264,8 +264,15 @@ public static class SectorReader
 
         public void Skip(int bytes)
         {
-            if (bytes < 0 || Pos + bytes > _d.Length) throw new InvalidDataException($"skip of {bytes} bytes at 0x{Pos:X} runs past the end");
+            if (bytes < 0 || (long)Pos + bytes > _d.Length) throw new InvalidDataException($"skip of {bytes} bytes at 0x{Pos:X} runs past the end");
             Pos += bytes;
+        }
+
+        public void SkipItems(int count, int itemSize)
+        {
+            long bytes = (long)count * itemSize;
+            if (count < 0 || itemSize < 0 || Pos + bytes > _d.Length) throw new InvalidDataException($"skip of {count}x{itemSize} bytes at 0x{Pos:X} runs past the end");
+            Pos += (int)bytes;
         }
     }
 }

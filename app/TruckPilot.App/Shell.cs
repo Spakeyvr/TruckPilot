@@ -1,6 +1,7 @@
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Windows.Forms;
+using Microsoft.Win32;
 using TruckPilot.Map;
 using TruckPilot.Map.Defs;
 
@@ -90,9 +91,11 @@ internal sealed class Sidebar : UiControl
         [("Drive", IconKind.Wheel), ("Controls", IconKind.Keys), ("Driving", IconKind.Gauge), ("Sound", IconKind.Speaker), ("General", IconKind.Sliders)];
 
     private int _selected, _hover = -1;
+    private bool _hoverStatus;
     private string _status = "";
     private Color _dot;
     public event Action<int>? SelectedChanged;
+    public event Action? StatusClicked;
 
     public Sidebar() { Cursor = Cursors.Default; }
 
@@ -106,6 +109,7 @@ internal sealed class Sidebar : UiControl
     }
 
     private RectangleF ItemRect(int i) => new(S(10), S(70) + i * S(40), Width - S(20), S(36));
+    private Rectangle StatusRect => new(Si(10), Height - Si(56), Width - Si(20), Si(46));
 
     protected override void PaintContent(Graphics g)
     {
@@ -127,11 +131,12 @@ internal sealed class Sidebar : UiControl
 
         if (_status.Length > 0)
         {
+            if (_hoverStatus) Theme.Fill(g, Toggle.Blend(c.Sidebar, c.Selected, 0.5f), StatusRect, S(7));
             var box = new Rectangle(Si(22), Height - Si(52), Width - Si(34), Si(40));
             using var b = new SolidBrush(_dot);
             float d = S(8);
             g.FillEllipse(b, box.X, box.Y + (Si(20) - d) / 2, d, d);
-            TextRenderer.DrawText(g, _status, Theme.Small, new Rectangle(box.X + Si(16), box.Y + Si(2), box.Width - Si(16), box.Height), c.SubText, TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, _status, Theme.Small, new Rectangle(box.X + Si(16), box.Y + Si(2), box.Width - Si(16), box.Height), _hoverStatus ? c.Text : c.SubText, TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
         }
     }
 
@@ -144,17 +149,20 @@ internal sealed class Sidebar : UiControl
     protected override void OnMouseMove(MouseEventArgs e)
     {
         int h = At(e.Location);
-        Cursor = h >= 0 ? Cursors.Hand : Cursors.Default;
-        if (h != _hover) { _hover = h; Invalidate(); }
+        bool st = h < 0 && _status.Length > 0 && StatusRect.Contains(e.Location);
+        Cursor = h >= 0 || st ? Cursors.Hand : Cursors.Default;
+        if (h != _hover || st != _hoverStatus) { _hover = h; _hoverStatus = st; Invalidate(); }
         base.OnMouseMove(e);
     }
 
-    protected override void OnMouseLeave(EventArgs e) { _hover = -1; base.OnMouseLeave(e); }
+    protected override void OnMouseLeave(EventArgs e) { _hover = -1; _hoverStatus = false; base.OnMouseLeave(e); }
 
     protected override void OnMouseClick(MouseEventArgs e)
     {
+        if (e.Button != MouseButtons.Left) { base.OnMouseClick(e); return; }
         int i = At(e.Location);
         if (i >= 0 && i != _selected) { _selected = i; Invalidate(); SelectedChanged?.Invoke(i); }
+        else if (i < 0 && _status.Length > 0 && StatusRect.Contains(e.Location)) StatusClicked?.Invoke();
         base.OnMouseClick(e);
     }
 }
@@ -165,6 +173,7 @@ internal sealed class DriveSurface : Control
     private DriveView? _view;
     private Autopilot? _autopilot;
     private string _message = "Loading the map", _detail = "";
+    private bool _showSpinner;
     private bool _hoverButton;
     public bool Fullscreen;
     public event Action? FullscreenClicked;
@@ -177,11 +186,11 @@ internal sealed class DriveSurface : Control
 
     public void Attach(DriveView view, Autopilot autopilot)
     {
-        _view = view; _autopilot = autopilot;
+        _view = view; _autopilot = autopilot; _showSpinner = false;
         ThemeChanged();
     }
 
-    public void Waiting(string message, string detail = "") { _message = message; _detail = detail; Invalidate(); }
+    public void Waiting(string message, string detail = "", bool spinner = false) { _message = message; _detail = detail; _showSpinner = spinner; Invalidate(); }
 
     private void ThemeChanged()
     {
@@ -201,9 +210,19 @@ internal sealed class DriveSurface : Control
             g.Clear(Theme.C.IsDark ? DriveView.Dark.Back : DriveView.Light.Back);
             var r = ClientRectangle;
             int mid = r.Height / 2;
-            Theme.Text(g, _message, Theme.Title, Theme.C.Text, new Rectangle(0, mid - (int)S(40), r.Width, (int)S(40)), TextFormatFlags.HorizontalCenter | TextFormatFlags.Bottom | TextFormatFlags.NoPrefix);
+            if (_showSpinner)
+            {
+                float rad = S(16);
+                float sx = r.Width / 2f - rad, sy = mid - S(76);
+                using var trackPen = new Pen(Theme.C.Track, S(3f));
+                g.DrawEllipse(trackPen, sx, sy, rad * 2, rad * 2);
+                float angle = (Environment.TickCount64 % 900) * (360f / 900f);
+                using var arcPen = new Pen(Theme.C.Accent, S(3f)) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+                g.DrawArc(arcPen, sx, sy, rad * 2, rad * 2, angle, 95f);
+            }
+            Theme.Text(g, _message, Theme.Title, Theme.C.Text, new Rectangle(0, mid - (int)S(36), r.Width, (int)S(40)), TextFormatFlags.HorizontalCenter | TextFormatFlags.Bottom | TextFormatFlags.NoPrefix);
             if (_detail.Length > 0)
-                Theme.Text(g, _detail, Theme.Body, Theme.C.SubText, new Rectangle((int)S(40), mid + (int)S(8), r.Width - (int)S(80), (int)S(60)), TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+                Theme.Text(g, _detail, Theme.Body, Theme.C.SubText, new Rectangle((int)S(40), mid + (int)S(10), r.Width - (int)S(80), (int)S(60)), TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
             return;
         }
         _view.ShowKeyHint = true;
@@ -228,11 +247,11 @@ internal sealed class DriveSurface : Control
 
     protected override void OnMouseClick(MouseEventArgs e)
     {
-        if (ButtonRect.Contains(e.Location)) FullscreenClicked?.Invoke();
+        if (e.Button == MouseButtons.Left && ButtonRect.Contains(e.Location)) FullscreenClicked?.Invoke();
         base.OnMouseClick(e);
     }
 
-    protected override void OnMouseDoubleClick(MouseEventArgs e) { if (!ButtonRect.Contains(e.Location)) FullscreenClicked?.Invoke(); base.OnMouseDoubleClick(e); }
+    protected override void OnMouseDoubleClick(MouseEventArgs e) { if (e.Button == MouseButtons.Left && !ButtonRect.Contains(e.Location)) FullscreenClicked?.Invoke(); base.OnMouseDoubleClick(e); }
 
     protected override void Dispose(bool disposing) { if (disposing) Theme.Changed -= ThemeChanged; base.Dispose(disposing); }
 }
@@ -269,11 +288,12 @@ internal sealed class MainForm : Form
         float k = DeviceDpi / 96f;
         ClientSize = new Size((int)(1180 * k), (int)(740 * k));
         MinimumSize = new Size((int)(860 * k), (int)(560 * k));
-        StartPosition = FormStartPosition.CenterScreen;
+        RestoreWindowBounds();
         KeyPreview = true;
         Font = Theme.Body;
 
         ApplyTheme();
+        TopMost = Settings.Current.AlwaysOnTop;
         _sidebar.Dock = DockStyle.Left;
         _sidebar.Width = (int)(210 * k);
         _content.Dock = DockStyle.Fill;
@@ -284,17 +304,23 @@ internal sealed class MainForm : Form
         foreach (var p in _pages) { p.Dock = DockStyle.Fill; p.Visible = false; _content.Controls.Add(p); }
         _drive.FullscreenClicked += ToggleFullscreen;
         _sidebar.SelectedChanged += ShowPage;
+        _sidebar.StatusClicked += () => ShowPage(4);
         Controls.Add(_content);
         Controls.Add(_sidebar);
         ShowPage(0);
 
         Settings.Changed += OnSettingsChanged;
+        SystemEvents.UserPreferenceChanged += OnSystemPreferenceChanged;
         KeyChip.WheelButtonSource = () => _autopilot?.Wheel?.AnyButton() ?? -1;
 
         _frame.Tick += (_, _) =>
         {
-            if (_autopilot == null) return;
-            _autopilot.HotkeysPaused = KeyChip.AnyCapturing;
+            if (_autopilot == null)
+            {
+                if (_loading && _drive.Visible && WindowState != FormWindowState.Minimized) _drive.Invalidate();
+                return;
+            }
+            _autopilot.HotkeysPaused = KeyChip.IsCapturingOrCoolingDown;
             Sounds.Play(_autopilot.TakeChime());
             if (_drive.Visible && WindowState != FormWindowState.Minimized) _drive.Invalidate();
         };
@@ -302,16 +328,60 @@ internal sealed class MainForm : Form
         _frame.Start(); _slow.Start();
 
         if (!Settings.Current.SetupDone || GameFolder.Find() == null) ShowSetup();
-        StartLoading();
         SlowTick();
+    }
+
+    private void RestoreWindowBounds()
+    {
+        var s = Settings.Current;
+        if (s.WindowX is int x && s.WindowY is int y && s.WindowWidth is int w && s.WindowHeight is int h
+            && w >= MinimumSize.Width && h >= MinimumSize.Height)
+        {
+            var saved = new Rectangle(x, y, w, h);
+            // Ensure at least a 120x80 region of the saved window sits on a currently connected display.
+            bool visible = Screen.AllScreens.Any(sc =>
+            {
+                var inter = Rectangle.Intersect(sc.WorkingArea, saved);
+                return inter.Width >= 120 && inter.Height >= 80;
+            });
+            if (visible)
+            {
+                StartPosition = FormStartPosition.Manual;
+                Bounds = saved;
+                if (s.WindowMaximized) WindowState = FormWindowState.Maximized;
+                return;
+            }
+        }
+        StartPosition = FormStartPosition.CenterScreen;
+    }
+
+    protected override void OnShown(EventArgs e)
+    {
+        base.OnShown(e);
+        StartLoading();
     }
 
     protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Theme.TitleBar(this); }
 
+    private void UiPost(Action action)
+    {
+        if (IsDisposed || Disposing || !IsHandleCreated) return;
+        try { BeginInvoke(() => { if (!IsDisposed && !Disposing) action(); }); }
+        catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException) { }
+    }
+
     private void OnSettingsChanged()
     {
-        if (InvokeRequired) { BeginInvoke(OnSettingsChanged); return; }
+        if (InvokeRequired) { UiPost(OnSettingsChanged); return; }
+        if (IsDisposed || Disposing) return;
         ApplyTheme();
+        if (TopMost != Settings.Current.AlwaysOnTop) TopMost = Settings.Current.AlwaysOnTop;
+    }
+
+    private void OnSystemPreferenceChanged(object? sender, UserPreferenceChangedEventArgs e)
+    {
+        if (e.Category is UserPreferenceCategory.General or UserPreferenceCategory.Color && Settings.Current.Theme == ThemeChoice.System)
+            UiPost(ApplyTheme);
     }
 
     private void ApplyTheme()
@@ -332,10 +402,10 @@ internal sealed class MainForm : Form
     private void StartLoading()
     {
         string? dir = GameFolder.Find();
-        if (dir == null) { _drive.Waiting("Euro Truck Simulator 2 not found", "Choose the game's folder under General."); return; }
+        if (dir == null) { _drive.Waiting("Euro Truck Simulator 2 not found", "Choose the game's folder under General.", spinner: false); return; }
         if (_loading || dir == _loadedFrom) return;
         _loading = true;
-        _drive.Waiting("Loading the map", "Reading the roads from the game's files. This takes a few seconds.");
+        _drive.Waiting("Loading the map", "Reading the roads from the game's files. This takes a few seconds.", spinner: true);
         var thread = new Thread(() =>
         {
             try
@@ -344,11 +414,11 @@ internal sealed class MainForm : Form
                 gameMap.LoadGame(dir);
                 LaneMap lanes;
                 using (var defs = new GameDefs(dir)) lanes = new LaneMap(gameMap, defs);
-                BeginInvoke(() => Loaded(dir, lanes));
+                UiPost(() => Loaded(dir, lanes));
             }
             catch (Exception ex)
             {
-                BeginInvoke(() => { _loading = false; _drive.Waiting("Could not read the map", ex.Message); });
+                UiPost(() => { _loading = false; _drive.Waiting("Could not read the map", ex.Message, spinner: false); });
             }
         }) { IsBackground = true, Name = "map loading" };
         thread.Start();
@@ -356,6 +426,7 @@ internal sealed class MainForm : Form
 
     private void Loaded(string dir, LaneMap lanes)
     {
+        if (IsDisposed || Disposing) return;
         _loading = false;
         _loadedFrom = dir;
         _autopilot?.Dispose();
@@ -392,7 +463,7 @@ internal sealed class MainForm : Form
     {
         if (_fullscreen) ToggleFullscreen();
         _setup?.Dispose();
-        _setup = new SetupFlow(() => _autopilot?.Wheel) { Dock = DockStyle.Fill };
+        _setup = new SetupFlow(() => _autopilot?.Wheel, () => MapReady) { Dock = DockStyle.Fill };
         _setup.GameFolderChanged += StartLoading;
         _setup.Finished += () =>
         {
@@ -418,13 +489,14 @@ internal sealed class MainForm : Form
         SuspendLayout();
         if (_fullscreen)
         {
+            var screen = Screen.FromControl(this);
             _restoreState = WindowState;
             _restoreBounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
             ShowPage(0);
             _sidebar.Visible = false;
             WindowState = FormWindowState.Normal;
             FormBorderStyle = FormBorderStyle.None;
-            WindowState = FormWindowState.Maximized;
+            Bounds = screen.Bounds;
         }
         else
         {
@@ -451,8 +523,26 @@ internal sealed class MainForm : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        // Release the wheel motor BEFORE the window closes and returns focus to ETS2 so the game is not blocked by Exclusive priority.
-        _autopilot?.ReleaseWheel();
+        if (!e.Cancel)
+        {
+            _frame.Stop();
+            _slow.Stop();
+            var saveBounds = _fullscreen ? _restoreBounds : (WindowState == FormWindowState.Normal ? Bounds : RestoreBounds);
+            bool saveMax = _fullscreen ? _restoreState == FormWindowState.Maximized : WindowState == FormWindowState.Maximized;
+            if (saveBounds.Width >= MinimumSize.Width && saveBounds.Height >= MinimumSize.Height)
+            {
+                Settings.Update(s =>
+                {
+                    s.WindowX = saveBounds.X;
+                    s.WindowY = saveBounds.Y;
+                    s.WindowWidth = saveBounds.Width;
+                    s.WindowHeight = saveBounds.Height;
+                    s.WindowMaximized = saveMax;
+                });
+            }
+            // Release the wheel motor BEFORE the window closes and returns focus to ETS2 so the game is not blocked by Exclusive priority.
+            _autopilot?.ReleaseWheel();
+        }
         base.OnFormClosing(e);
     }
 
@@ -461,6 +551,7 @@ internal sealed class MainForm : Form
         if (disposing)
         {
             Settings.Changed -= OnSettingsChanged;
+            SystemEvents.UserPreferenceChanged -= OnSystemPreferenceChanged;
             _frame.Dispose(); _slow.Dispose();
             _autopilot?.Dispose();
             _view?.Dispose();

@@ -35,6 +35,14 @@ internal sealed class Settings
     public string? GameFolder { get; set; }
     /// <summary>The first-start setup was finished.</summary>
     public bool SetupDone { get; set; }
+    /// <summary>Keep the TruckPilot window above other windows (handy for borderless-windowed single-monitor setups).</summary>
+    public bool AlwaysOnTop { get; set; }
+    /// <summary>Persisted window placement across launches.</summary>
+    public int? WindowX { get; set; }
+    public int? WindowY { get; set; }
+    public int? WindowWidth { get; set; }
+    public int? WindowHeight { get; set; }
+    public bool WindowMaximized { get; set; }
 
     public static Dictionary<BindAction, Binding> DefaultKeys() => new()
     {
@@ -53,17 +61,21 @@ internal sealed class Settings
     private static readonly JsonSerializerOptions Json = new()
     {
         WriteIndented = true,
+        ReadCommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true,
         Converters = { new JsonStringEnumConverter() },
         DefaultIgnoreCondition = JsonIgnoreCondition.Never,
     };
 
-    private static Settings? _current;
+    private static volatile Settings? _current;
     private static readonly object Gate = new();
 
-    /// <summary>The settings in use (loaded on first use).</summary>
-    public static Settings Current
+    /// <summary>The settings in use (loaded on first use). Lock-free fast path for the 100 Hz control loop.</summary>
+    public static Settings Current => _current ?? Init();
+
+    private static Settings Init()
     {
-        get { lock (Gate) return _current ??= Load(); }
+        lock (Gate) return _current ??= Load();
     }
 
     /// <summary>Raised on the thread that changed something, after saving.</summary>
@@ -72,17 +84,22 @@ internal sealed class Settings
     /// <summary>Changes the settings, saves them and lets everyone know.</summary>
     public static void Update(Action<Settings> change)
     {
+        Settings updated;
+        bool folderChanged;
         lock (Gate)
         {
-            var s = Current.Clone();
-            change(s);
-            _current = s;
-            Save(s);
+            var prev = _current ??= Load();
+            updated = prev.Clone();
+            change(updated);
+            folderChanged = !string.Equals(prev.GameFolder, updated.GameFolder, StringComparison.OrdinalIgnoreCase);
+            _current = updated;
+            Save(updated);
         }
+        if (folderChanged) TruckPilot.App.GameFolder.InvalidateCache();
         Changed?.Invoke();
     }
 
-    public Binding KeyFor(BindAction action) => Keys.TryGetValue(action, out var b) ? b : Binding.None;
+    public Binding KeyFor(BindAction action) => Keys != null && Keys.TryGetValue(action, out var b) && b != null ? b : Binding.None;
 
     public float TimeGap => Following switch { FollowDistance.Near => 1.6f, FollowDistance.Far => 3.0f, _ => 2.2f };
 
@@ -103,12 +120,20 @@ internal sealed class Settings
         catch (Exception ex)
         {
             Console.WriteLine($"settings.json: {ex.Message}; using the defaults");
+            try
+            {
+                if (File.Exists(FilePath)) File.Copy(FilePath, FilePath + ".bak", overwrite: true);
+            }
+            catch { }
             s = new Settings();
         }
+        s.Keys ??= DefaultKeys();
         foreach (var (action, binding) in DefaultKeys())
-            if (!s.Keys.ContainsKey(action)) s.Keys[action] = binding;
-        s.Volume = Math.Clamp(s.Volume, 0, 1);
-        s.SpeedOffsetKmh = Math.Clamp(s.SpeedOffsetKmh, -20, 20);
+            if (!s.Keys.TryGetValue(action, out var existing) || existing == null) s.Keys[action] = binding;
+        if (!Enum.IsDefined(s.Theme)) s.Theme = ThemeChoice.System;
+        if (!Enum.IsDefined(s.Following)) s.Following = FollowDistance.Normal;
+        s.Volume = float.IsFinite(s.Volume) ? Math.Clamp(s.Volume, 0, 1) : 0.8f;
+        s.SpeedOffsetKmh = (int)MathF.Round(Math.Clamp(s.SpeedOffsetKmh, -20, 20) / 5f) * 5;
         if (string.IsNullOrWhiteSpace(s.SoundPack)) s.SoundPack = "default";
         return s;
     }
@@ -137,7 +162,11 @@ internal sealed class Settings
         {
             Directory.CreateDirectory(Folder);
             string temp = FilePath + ".tmp";
-            File.WriteAllText(temp, JsonSerializer.Serialize(s, Json));
+            using (var fs = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                JsonSerializer.Serialize(fs, s, Json);
+                fs.Flush(flushToDisk: true);
+            }
             File.Move(temp, FilePath, overwrite: true);
         }
         catch (Exception ex) { Console.WriteLine($"settings.json not saved: {ex.Message}"); }
@@ -164,16 +193,31 @@ internal static class GameFolder
 
     public static bool Looks(string? dir) => dir != null && File.Exists(Path.Combine(dir, "base_map.scs")) && File.Exists(Path.Combine(dir, "def.scs"));
 
+    private static readonly object CacheGate = new();
+    private static string? _cachedDir;
+    private static long _cachedAtMs;
+
+    public static void InvalidateCache() { lock (CacheGate) { _cachedDir = null; _cachedAtMs = 0; } }
+
     public static string? Find()
     {
         if (Environment.GetEnvironmentVariable("ETS2_DIR") is { Length: > 0 } env && Looks(env)) return env;
         if (Looks(Settings.Current.GameFolder)) return Settings.Current.GameFolder;
+        long now = Environment.TickCount64;
+        lock (CacheGate)
+        {
+            if (_cachedDir != null && Looks(_cachedDir)) return _cachedDir;
+            // Avoid hitting Registry + libraryfolders.vdf every 1 s when the game isn't installed; retry every 10 s.
+            if (_cachedAtMs != 0 && now - _cachedAtMs < 10_000) return _cachedDir;
+        }
+        string? discovered = null;
         foreach (var library in SteamLibraries())
         {
             string dir = Path.Combine(library, "steamapps", "common", SteamFolderName);
-            if (Looks(dir)) return ActualCase(dir);
+            if (Looks(dir)) { discovered = ActualCase(dir); break; }
         }
-        return null;
+        lock (CacheGate) { _cachedDir = discovered; _cachedAtMs = now; }
+        return discovered;
     }
 
     /// <summary>The path as the folders are really spelled (Steam keeps its own path in lower case).</summary>
@@ -208,20 +252,32 @@ internal static class GameFolder
             steam = (key?.GetValue("SteamPath") as string)?.Replace('/', '\\');
         }
         catch { }
-        steam ??= @"C:\Program Files (x86)\Steam";
-        found.Add(steam);
-        try
+        if (string.IsNullOrWhiteSpace(steam))
         {
-            string vdf = Path.Combine(steam, "steamapps", "libraryfolders.vdf");
-            if (File.Exists(vdf))
+            try
+            {
+                using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\WOW6432Node\Valve\Steam");
+                steam = (key?.GetValue("InstallPath") as string)?.Replace('/', '\\');
+            }
+            catch { }
+        }
+        if (string.IsNullOrWhiteSpace(steam)) steam = @"C:\Program Files (x86)\Steam";
+        found.Add(steam);
+        foreach (string vdf in new[] { Path.Combine(steam, "steamapps", "libraryfolders.vdf"), Path.Combine(steam, "config", "libraryfolders.vdf") })
+        {
+            try
+            {
+                if (!File.Exists(vdf)) continue;
                 foreach (var line in File.ReadAllLines(vdf))
                 {
                     // "path"		"D:\\SteamLibrary"
                     var parts = line.Trim().Split('"', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Where(p => p.Length > 0).ToArray();
-                    if (parts.Length == 2 && parts[0] == "path") found.Add(parts[1].Replace(@"\\", @"\"));
+                    if (parts.Length == 2 && parts[0].Equals("path", StringComparison.OrdinalIgnoreCase))
+                        found.Add(parts[1].Replace(@"\\", @"\").Replace('/', '\\'));
                 }
+            }
+            catch { }
         }
-        catch { }
         return found.Distinct(StringComparer.OrdinalIgnoreCase);
     }
 }

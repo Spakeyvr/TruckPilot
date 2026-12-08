@@ -45,7 +45,7 @@ internal static class Sounds
         (SoundEvent.NagBeep, "hands_on_warning", "reminder to apply slight turning force to the steering wheel"),
     ];
 
-    private static string AppData => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TruckPilot");
+    private static string AppData => Settings.Folder;
     private static string LogPath => Path.Combine(AppData, "logs", "sounds.log");
     /// <summary>Documents\TruckPilot\SoundPacks (or the folder in TRUCKPILOT_SOUNDPACKS, for testing).</summary>
     public static string PacksFolder => Environment.GetEnvironmentVariable("TRUCKPILOT_SOUNDPACKS") is { Length: > 0 } dir
@@ -56,15 +56,39 @@ internal static class Sounds
 
     private static readonly object LoadGate = new(), OutputGate = new(), LogGate = new();
     private static volatile Clip?[]? _clips;
-    private static float _master = 0.8f;
+    private static volatile float _master = 0.8f;
     private static string _pack = "default";
     private static string? _packOverride;
     private static readonly MixingSampleProvider Mixer = new(Format) { ReadFully = true };
+    private static readonly ISampleProvider LimitedMixer = new SoftLimiterProvider(Mixer);
     private static WaveOutEvent? _out;
     private static long _retryAt;
     private static int _warming;
     private static bool _logStarted;
     private static Action<string>? _echo;
+
+    /// <summary>Updates master volume immediately without re-decoding audio files from disk.</summary>
+    public static void SetVolume(float volume)
+    {
+        _master = float.IsFinite(volume) ? Math.Clamp(volume, 0f, 1f) : 0.8f;
+    }
+
+    /// <summary>Cleanly stops and disposes the audio output device on application exit.</summary>
+    public static void Shutdown()
+    {
+        WaveOutEvent? device;
+        lock (OutputGate) { device = _out; _out = null; }
+        if (device == null) return;
+        try
+        {
+            using var stopped = new ManualResetEventSlim();
+            device.PlaybackStopped += (_, _) => stopped.Set();
+            device.Stop();
+            stopped.Wait(1500);
+            device.Dispose();
+        }
+        catch { }
+    }
 
     /// <summary>Plays the sound for an autopilot chime; Chime.None only gets the sounds ready (cheap to call often).</summary>
     public static void Play(Chime chime)
@@ -115,13 +139,14 @@ internal static class Sounds
             var device = new WaveOutEvent { DesiredLatency = 120, NumberOfBuffers = 3 };
             try
             {
-                device.Init(Mixer, convertTo16Bit: true);
+                device.Init(LimitedMixer, convertTo16Bit: true);
                 device.PlaybackStopped += (_, a) =>
                 {
                     if (a.Exception != null) Log($"sound device stopped: {a.Exception.Message}");
                     bool lost;
                     lock (OutputGate) { lost = _out == device; if (lost) { _out = null; _retryAt = Environment.TickCount64 + 5000; } }
-                    if (lost) try { device.Dispose(); } catch { }        // stopped by itself (device gone); else whoever stopped it disposes
+                    // Offload Dispose off the WaveOutEvent playback thread to avoid waveOutClose re-entrancy deadlock.
+                    if (lost) ThreadPool.QueueUserWorkItem(_ => { try { device.Dispose(); } catch { } });
                 };
                 device.Play();
                 _out = device;
@@ -240,7 +265,12 @@ internal static class Sounds
             if (string.IsNullOrWhiteSpace(file)) { clips[(int)ev.Event] = null; continue; }          // "" or null: this event is silent
             try
             {
-                clips[(int)ev.Event] = new Clip(Decode(Path.Combine(dir, file)), packVolume * volume, delay, Path.Combine(name, file));
+                string packRoot = Path.GetFullPath(dir);
+                if (!packRoot.EndsWith(Path.DirectorySeparatorChar)) packRoot += Path.DirectorySeparatorChar;
+                string full = Path.GetFullPath(Path.Combine(dir, file));
+                if (!full.StartsWith(packRoot, StringComparison.OrdinalIgnoreCase))
+                    throw new UnauthorizedAccessException("path escapes sound pack folder");
+                clips[(int)ev.Event] = new Clip(Decode(full), packVolume * volume, delay, Path.Combine(name, file));
             }
             catch (Exception ex)
             {
@@ -270,7 +300,7 @@ internal static class Sounds
         };
         var source = (ISampleProvider)reader;
         int channels = source.WaveFormat.Channels, rate = source.WaveFormat.SampleRate;
-        if (channels < 1 || rate < 4000) throw new InvalidDataException("unusual audio format");
+        if (channels < 1 || channels > 8 || rate < 4000 || rate > 192000) throw new InvalidDataException("unusual audio format");
         var raw = ReadAll(source, (int)(MaxSeconds * rate) * channels);
         if (raw.Length == (int)(MaxSeconds * rate) * channels) Log($"{path}: longer than {MaxSeconds} s, cut short");
 
@@ -295,6 +325,21 @@ internal static class Sounds
             all.AddRange(buffer.AsSpan(0, n));
         if (all.Count % source.WaveFormat.Channels != 0) all.RemoveRange(all.Count - all.Count % source.WaveFormat.Channels, all.Count % source.WaveFormat.Channels);
         return all.ToArray();
+    }
+
+    private sealed class SoftLimiterProvider(ISampleProvider source) : ISampleProvider
+    {
+        public WaveFormat WaveFormat => source.WaveFormat;
+        public int Read(float[] buffer, int offset, int count)
+        {
+            int n = source.Read(buffer, offset, count);
+            for (int i = 0; i < n; i++)
+            {
+                float s = buffer[offset + i];
+                if (s > 0.75f || s < -0.75f) buffer[offset + i] = MathF.Tanh(s);
+            }
+            return n;
+        }
     }
 
     private sealed class ArrayReader(float[] samples, WaveFormat format) : ISampleProvider
@@ -524,16 +569,7 @@ internal static class Sounds
             double seconds = clip == null ? 0 : clip.DelayMs / 1000.0 + clip.Samples.Length / 2.0 / Rate;
             Thread.Sleep((int)(Math.Max(1.5, seconds + 0.3) * 1000));
         }
-        WaveOutEvent? device;
-        lock (OutputGate) { device = _out; _out = null; }
-        if (device != null)
-        {
-            using var stopped = new ManualResetEventSlim();
-            device.PlaybackStopped += (_, _) => stopped.Set();
-            device.Stop();
-            stopped.Wait(2000);         // let the playback thread finish before the device is closed
-            device.Dispose();
-        }
+        Shutdown();
         Console.WriteLine("done");
         return 0;
     }

@@ -151,7 +151,7 @@ internal static class TruckSprite
     /// <param name="toCamera">Truck coordinates to camera coordinates (x right, y up, z depth).</param>
     /// <param name="toViewer">Direction from the truck towards the camera, truck coordinates.</param>
     /// <returns>The picture and where its top-left corner goes, relative to the screen's principal point.</returns>
-    public static (Bitmap Image, Point Offset) Render(TruckMesh mesh, Func<Vector3, Vector3> toCamera, float focal, Vector3 toViewer)
+    public static (Bitmap Image, Point Offset) Render(TruckMesh mesh, Func<Vector3, Vector3> toCamera, float focal, Vector3 toViewer, bool lightMode = false)
     {
         const int ss = 3;                                   // samples per pixel side, for smooth edges
         int count = mesh.Positions.Count;
@@ -165,7 +165,7 @@ internal static class TruckSprite
             minX = MathF.Min(minX, sx[i]); maxX = MathF.Max(maxX, sx[i]); minY = MathF.Min(minY, sy[i]); maxY = MathF.Max(maxY, sy[i]);
         }
         int left = (int)MathF.Floor(minX) - 1, top = (int)MathF.Floor(minY) - 1;
-        int width = Math.Clamp((int)MathF.Ceiling(maxX) - left + 2, 1, 4096), height = Math.Clamp((int)MathF.Ceiling(maxY) - top + 2, 1, 4096);
+        int width = Math.Clamp((int)MathF.Ceiling(maxX) - left + 2, 1, 2048), height = Math.Clamp((int)MathF.Ceiling(maxY) - top + 2, 1, 2048);
         int w = width * ss, h = height * ss;
         var depth = new float[w * h];                       // 1/z of the nearest surface so far; 0 = empty
         var color = new int[w * h];
@@ -203,7 +203,14 @@ internal static class TruckSprite
                     float diffuse = MathF.Max(0, Vector3.Dot(n, light));
                     float sky = 0.5f + 0.5f * n.Z;                                  // light from all of the sky, less from below
                     float shade = 0.2f + 0.3f * sky + 0.55f * diffuse;
-                    float shine = material.Gloss * 0.5f * MathF.Pow(MathF.Max(0, Vector3.Dot(n, halfway)), 48);
+                    if (lightMode)
+                    {
+                        // Subtle grazing-angle rim contrast so the bright tractor cab separates cleanly from the light background.
+                        float ndotv = MathF.Max(0f, Vector3.Dot(n, toViewer));
+                        float rim = 1f - 0.22f * MathF.Pow(1f - ndotv, 1.8f);
+                        shade = (0.16f + 0.26f * sky + 0.50f * diffuse) * rim;
+                    }
+                    float shine = material.Gloss * (lightMode ? 0.35f : 0.5f) * MathF.Pow(MathF.Max(0, Vector3.Dot(n, halfway)), 48);
                     int r = (int)Math.Clamp(material.Color.R * shade + 255 * shine, 0, 255);
                     int g = (int)Math.Clamp(material.Color.G * shade + 255 * shine, 0, 255);
                     int b = (int)Math.Clamp(material.Color.B * shade + 255 * shine, 0, 255);

@@ -12,17 +12,20 @@ internal sealed class SetupFlow : UiPanel
     private const int Steps = 5;            // welcome is step 0, done is step Steps
     private int _step;
     private readonly Func<WheelFeedback?> _wheel;
+    private readonly Func<bool> _mapReady;
     private readonly List<Control> _body = new();
     private readonly UiButton _back = new("Back"), _next = new("Next", primary: true);
     private Row? _gameRow, _pluginRow, _wheelRow;
     private UiButton? _installButton;
+    private bool _installingPlugin;
     private string? _pluginError;
     public event Action? Finished;
     public event Action? GameFolderChanged;
 
-    public SetupFlow(Func<WheelFeedback?> wheel) : base(c => c.Window)
+    public SetupFlow(Func<WheelFeedback?> wheel, Func<bool>? mapReady = null) : base(c => c.Window)
     {
         _wheel = wheel;
+        _mapReady = mapReady ?? (() => true);
         AutoScroll = true;
         _back.Click += (_, _) => Go(_step - 1);
         _next.Click += (_, _) => { if (_step == Steps) Finished?.Invoke(); else Go(_step + 1); };
@@ -61,7 +64,23 @@ internal sealed class SetupFlow : UiPanel
                 Say("A small plugin in the game's plugins folder lets TruckPilot read the truck and steer it. It only talks to TruckPilot on this computer.");
                 var card = Block(new Card(null));
                 _installButton = new UiButton("Install", primary: true);
-                _installButton.Click += (_, _) => { _pluginError = GameFolder.Find() is string dir ? Installer.InstallPlugin(dir) : "Find the game first."; Tick(); };
+                _installButton.Click += async (_, _) =>
+                {
+                    if (_installingPlugin) return;
+                    string? dir = GameFolder.Find();
+                    if (dir == null) { _pluginError = "Find the game first."; Tick(); return; }
+                    _installingPlugin = true;
+                    _installButton.Enabled = false;
+                    try
+                    {
+                        _pluginError = await Task.Run(() => Installer.InstallPlugin(dir));
+                    }
+                    finally
+                    {
+                        _installingPlugin = false;
+                        if (!IsDisposed) Tick();
+                    }
+                };
                 _pluginRow = card.Add(new Row("Game plugin", "", _installButton));
                 Say("When the game starts with the plugin for the first time, it asks whether to allow advanced SDK features. Choose OK: that is the plugin.");
                 break;
@@ -71,12 +90,33 @@ internal sealed class SetupFlow : UiPanel
                 Title("Your keys");
                 Say("These work while the game has the focus. Click one to change it: press a key, or a button on your wheel.");
                 var card = Block(new Card(null));
+                var chips = new Dictionary<BindAction, (KeyChip Key, KeyChip Button)>();
                 foreach (var (action, title) in new[] { (BindAction.Engage, "TruckPilot on / off"), (BindAction.AllOff, "Everything off") })
                 {
                     var b = Settings.Current.KeyFor(action);
                     var key = new KeyChip(b, wheel: false);
                     var button = new KeyChip(b, wheel: true);
-                    void Set(Binding next) { Settings.Update(s => s.Keys[action] = next); key.Binding = next; button.Binding = next; }
+                    chips[action] = (key, button);
+                    void Set(Binding next)
+                    {
+                        Settings.Update(s =>
+                        {
+                            foreach (var other in s.Keys.Keys.ToList())
+                            {
+                                if (other == action) continue;
+                                var o = s.Keys[other];
+                                if (next.Key != 0 && o.Key == next.Key) o = o with { Key = 0 };
+                                if (next.WheelButton >= 0 && o.WheelButton == next.WheelButton) o = o with { WheelButton = -1 };
+                                s.Keys[other] = o;
+                            }
+                            s.Keys[action] = next;
+                        });
+                        foreach (var (a, (k, btn)) in chips)
+                        {
+                            var cur = Settings.Current.KeyFor(a);
+                            k.Binding = cur; btn.Binding = cur;
+                        }
+                    }
                     key.Changed += Set; button.Changed += Set;
                     card.Add(new Row(title, null, key, button));
                 }
@@ -129,11 +169,11 @@ internal sealed class SetupFlow : UiPanel
             _gameRow.Dot = dir != null ? c.Good : c.Bad;
             _gameRow.Invalidate();
         }
+        PluginState pluginState = dir == null ? PluginState.NoGame : Installer.PluginStatus(dir);
         if (_pluginRow != null && _installButton != null)
         {
-            var state = dir == null ? PluginState.NoGame : Installer.PluginStatus(dir);
             bool running = Installer.GameRunning();
-            (string text, Color dot) = state switch
+            (string text, Color dot) = pluginState switch
             {
                 PluginState.Current or PluginState.Unknown => ("Installed.", c.Good),
                 _ when _pluginError != null => (_pluginError, c.Bad),
@@ -143,9 +183,9 @@ internal sealed class SetupFlow : UiPanel
                 _ => ("Not installed yet.", c.SubText),
             };
             _pluginRow.Description = text; _pluginRow.Dot = dot;
-            _installButton.Text = state == PluginState.Outdated ? "Update" : "Install";
-            _installButton.Visible = state is PluginState.Missing or PluginState.Outdated;
-            _installButton.Enabled = !running;
+            _installButton.Text = _installingPlugin ? "Installing..." : pluginState == PluginState.Outdated ? "Update" : "Install";
+            _installButton.Visible = pluginState is PluginState.Missing or PluginState.Outdated;
+            _installButton.Enabled = !running && !_installingPlugin;
             _pluginRow.PerformLayout();
             _pluginRow.Invalidate();
         }
@@ -153,7 +193,11 @@ internal sealed class SetupFlow : UiPanel
         {
             var w = _wheel();
             bool found = w != null && w.DeviceName.Length > 0;
-            _wheelRow.Description = found ? $"{w!.DeviceName}: TruckPilot turns it while steering (switch the motor off under General)." : "No force feedback wheel found. TruckPilot works with a keyboard or gamepad too.";
+            bool checking = !found && !_mapReady();
+            _wheelRow.Description = found
+                ? $"{w!.DeviceName}: TruckPilot turns it while steering (switch the motor off under General)."
+                : checking ? "Checking for steering wheel while the map loads..."
+                : "No force feedback wheel found. TruckPilot works with a keyboard or gamepad too.";
             _wheelRow.Dot = found ? c.Good : c.SubText;
             _wheelRow.Invalidate();
         }
@@ -162,7 +206,8 @@ internal sealed class SetupFlow : UiPanel
             1 => dir != null,
             _ => true,
         };
-        if (_step == 2 && _next.Enabled) _next.Text = dir != null && Installer.PluginStatus(dir) is PluginState.Current or PluginState.Unknown ? "Next" : "Skip for now";
+        if (_step == 2 && _next.Enabled)
+            _next.Text = pluginState is PluginState.Current or PluginState.Unknown ? "Next" : "Skip for now";
     }
 
     private void ChooseFolder()
@@ -206,9 +251,9 @@ internal sealed class SetupFlow : UiPanel
         base.OnPaint(e);
         var g = e.Graphics;
         Theme.Prepare(g);
-        // where you are: a short bar per step, the done ones in the accent colour
+        // where you are: a short bar per step (Steps + 1 total), the done ones in the accent colour
         float w = S(22), gap = S(6);
-        for (int i = 0; i < Steps; i++)
+        for (int i = 0; i <= Steps; i++)
         {
             var r = new RectangleF(_dots.X + i * (w + gap), _dots.Y, w, S(4));
             Theme.Fill(g, i < _step ? Theme.C.Accent : i == _step ? Theme.C.SubText : Theme.C.Track, r, S(2));
@@ -294,7 +339,7 @@ internal sealed class InstallerForm : Form
         _close.Location = new Point(_install.Left - s(8) - _close.Width, by);
     }
 
-    private void Install()
+    private async void Install()
     {
         if (_done)
         {
@@ -303,14 +348,24 @@ internal sealed class InstallerForm : Form
             return;
         }
         _install.Enabled = false;
+        _close.Enabled = false;
+        _install.Text = "Installing...";
         Cursor = Cursors.WaitCursor;
-        string? error = Installer.InstallApp(_desktop.On);
+        bool desktop = _desktop.On;
+        string? error = await Task.Run(() => Installer.InstallApp(desktop));
+        if (IsDisposed) return;
         Cursor = Cursors.Default;
         _install.Enabled = true;
-        if (error != null) { MessageBox.Show(this, $"TruckPilot could not be installed: {error}", "TruckPilot Setup"); return; }
+        _close.Enabled = true;
+        if (error != null)
+        {
+            _install.Text = Installer.AppInstalled ? "Update" : "Install";
+            MessageBox.Show(this, $"TruckPilot could not be installed: {error}", "TruckPilot Setup");
+            return;
+        }
         _done = true;
         _title.Text = "TruckPilot is installed";
-        _text.Text = "It is in the Start menu" + (_desktop.On ? " and on the desktop" : "") + ". To remove it later, use Installed apps in Windows Settings.";
+        _text.Text = "It is in the Start menu" + (desktop ? " and on the desktop" : "") + ". To remove it later, use Installed apps in Windows Settings.";
         _install.Text = "Open TruckPilot";
         _title.Invalidate();
         LayoutAll();

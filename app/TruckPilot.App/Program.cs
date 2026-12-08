@@ -24,7 +24,7 @@ internal static class Program
         if (args.Length >= 2 && args[0] == "--remove-plugin") return Installer.RemovePluginCommand(args[1]);
         // --uninstall: from Windows' installed apps
         if (args.Length >= 1 && args[0] == "--uninstall")
-            return args.Contains("--quiet") ? Installer.Uninstall(args.Contains("--remove-settings")) : Uninstall();
+            return args.Contains("--quiet") ? Installer.Uninstall(args.Contains("--remove-settings"), allowElevate: false) : Uninstall();
         // --ui-snapshot <folder> [dark|light]: pictures of every page and setup step (with settings in a scratch folder)
         if (args.Length >= 2 && args[0] == "--ui-snapshot") return UiSnapshot.Run(args[1], args.Length > 2 ? args[2] : "dark");
         bool tool = args.Length >= 1 && args[0] is "--snapshot" or "--scan" or "--junction-debug" or "--snapshot-live";
@@ -221,11 +221,32 @@ internal static class Program
         }
         quitOthers.Reset();
 
-        using (var form = new MainForm())
+        using (var exited = new ManualResetEvent(false))
         {
-            var watcher = new Thread(() => { quitOthers.WaitOne(); try { form.BeginInvoke(form.Close); } catch (InvalidOperationException) { } }) { IsBackground = true };
-            form.Shown += (_, _) => watcher.Start();
-            Application.Run(form);
+            Thread? watcher = null;
+            try
+            {
+                using (var form = new MainForm())
+                {
+                    watcher = new Thread(() =>
+                    {
+                        try
+                        {
+                            if (WaitHandle.WaitAny([quitOthers, exited]) == 0 && !form.IsDisposed && form.IsHandleCreated)
+                                form.BeginInvoke(form.Close);
+                        }
+                        catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException) { }
+                    }) { IsBackground = true, Name = "single-instance watcher" };
+                    form.Shown += (_, _) => watcher.Start();
+                    Application.Run(form);
+                }
+            }
+            finally
+            {
+                exited.Set();
+                watcher?.Join(500);
+                Sounds.Shutdown();
+            }
         }
         single.ReleaseMutex();
         return 0;

@@ -142,6 +142,8 @@ internal sealed class Autopilot : IDisposable
     private float[] _routeHeights = [];
     private float _routeStartS;
     private int _overrideCount, _throttleTakeoverCount;
+    private bool _takeOverThrottleArmed;
+    private float _takeOverThrottleHoldSeconds;
     private LaneKeepOutput _out;
     private string _message = "";
     private bool _warning;
@@ -417,6 +419,9 @@ internal sealed class Autopilot : IDisposable
         _takeOverStopping = false;
         _takeOverUntil = 0;
         _takeOverReason = "";
+        _takeOverThrottleArmed = false;
+        _takeOverThrottleHoldSeconds = 0f;
+        _throttleTakeoverCount = 0;
         if (hadAlert)
         {
             _stopTakeOverAudio = true;
@@ -650,8 +655,35 @@ internal sealed class Autopilot : IDisposable
         bool braking = _brakeCount >= 3;                                        // 30 ms
         float throttleMargin = MathF.Min(0.15f, 0.8f * MathF.Abs(_throttleCommand - _throttleBaseline));
         if (playerThrottle > PedalThreshold + throttleMargin) _throttleOverrideUntil = now + 0.3;
-        bool throttleTakeover = _takeOverStopping && playerThrottle > 0.16f + throttleMargin;
-        _throttleTakeoverCount = throttleTakeover ? _throttleTakeoverCount + 1 : 0;
+        bool throttleTakeover = false;
+        if (_takeOverStopping)
+        {
+            if (playerThrottle <= PedalThreshold + throttleMargin)
+            {
+                _takeOverThrottleArmed = true;
+                _takeOverThrottleHoldSeconds = 0f;
+                _throttleTakeoverCount = 0;
+            }
+            else if (playerThrottle > 0.16f + throttleMargin)
+            {
+                if (_takeOverThrottleArmed)
+                {
+                    _throttleTakeoverCount++;
+                    throttleTakeover = _throttleTakeoverCount >= 3;
+                }
+                else
+                {
+                    _takeOverThrottleHoldSeconds += dt;
+                    throttleTakeover = _takeOverThrottleHoldSeconds >= 1.5f;
+                }
+            }
+            else
+            {
+                _takeOverThrottleHoldSeconds = 0f;
+                _throttleTakeoverCount = 0;
+            }
+        }
+        else { _throttleTakeoverCount = 0; _takeOverThrottleHoldSeconds = 0f; _takeOverThrottleArmed = false; }
 
         bool wasEngaged = _keeper.Engaged;
         bool wasActive = wasEngaged || _takeOverStopping;
@@ -746,7 +778,7 @@ internal sealed class Autopilot : IDisposable
                     _wheel?.ResetDirection();
                 DismissTakeOver(); _keeper.Disengage("wheel"); _takeoverFade = true; Say("TruckPilot off: you turned the wheel", false, Chime.Disengage);
             }
-            else if (_throttleTakeoverCount >= 3) { DismissTakeOver(); _keeper.Disengage("throttle"); _takeoverFade = true; Say("TruckPilot off: accelerator pressed", false, Chime.Disengage); }
+            else if (throttleTakeover) { DismissTakeOver(); _keeper.Disengage("throttle"); _takeoverFade = true; Say("TruckPilot off: accelerator pressed", false, Chime.Disengage); }
             else if (t.Gear < 0 || t.Speed < -0.5f) { DismissTakeOver(); _keeper.Disengage("reverse"); immediateCut = true; Say("TruckPilot off: reversing", false, Chime.Disengage); }
             if (!_keeper.Engaged && !_takeOverStopping) ClearEngagedAuxState();
         }
@@ -1005,6 +1037,11 @@ internal sealed class Autopilot : IDisposable
                     _takeOverUntil = 0;
                     _takeOverReason = turnReason;
                     _wheelAtTakeOver = _wheelFiltered;
+                    // If the driver already had the accelerator pressed when the alert started, require a release+press
+                    // or a continuous 1.5 s hold before accelerator alone can dismiss the intersection stop.
+                    _takeOverThrottleArmed = playerThrottle <= PedalThreshold + throttleMargin;
+                    _takeOverThrottleHoldSeconds = 0f;
+                    _throttleTakeoverCount = 0;
                     _noaActive = false;
                     QueueChime(Chime.TakeOver);
                 }

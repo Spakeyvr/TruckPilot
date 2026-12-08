@@ -200,6 +200,9 @@ internal sealed class Autopilot : IDisposable
     private double _wheelMismatchSince;
 
     private readonly bool _observeOnly;
+    private readonly Queue<double> _tickErrorTimes = new();
+    private bool _faultLocked;
+    private double _lastFaultLogAt = -100;
 
     // Navigate on Autopilot: follows the route to the job's destination and changes lanes for it by itself
     private readonly NavigationService _nav;
@@ -275,7 +278,7 @@ internal sealed class Autopilot : IDisposable
             var state = new DriveState
             {
                 Connected = _valid, Paused = _valid && _t.Paused != 0, Engaged = active,
-                CanEngage = _valid && _t.Paused == 0 && _clock.Elapsed.TotalSeconds - _lastFrameChange < 0.5
+                CanEngage = !_faultLocked && _valid && _t.Paused == 0 && _clock.Elapsed.TotalSeconds - _lastFrameChange < 0.5
                     && LaneKeeper.CanEngage(_out) && hasLaneLines && _t.Speed >= 3f && _t.Gear >= 0
                     && _t.InputDeviceActive != 0 && _t.ParkingBrake == 0 && _t.EngineEnabled != 0 && _brakeCount < 3 && !intersectionAhead,
                 Position = new Vector2((float)_t.PosX, (float)_t.PosZ), Height = (float)_t.PosY,
@@ -514,7 +517,14 @@ internal sealed class Autopilot : IDisposable
                 if (f7 && !f7Was) _speedSteps++;
                 if (f9 && !f9Was && _wheel is WheelFeedback w && !_observeOnly) { w.Enabled = !w.Enabled; Say(w.Enabled ? "Wheel motor on" : "Wheel motor off", false, Chime.None); }
                 if (f10 && !f10Was && !_observeOnly) { _noaEnabled = !_noaEnabled; Say(_noaEnabled ? "Navigation on: following the route" : "Navigation off: straight on at junctions", false, Chime.None); }
-                control = Tick(now, dt);
+                try
+                {
+                    control = Tick(now, dt);
+                }
+                catch (Exception ex)
+                {
+                    control = HandleTickError(now, ex);
+                }
             }
             f5Was = f5; f6Was = f6; f7Was = f7; f8Was = f8; f9Was = f9; f10Was = f10;
             if (!_observeOnly) _link.WriteControl(control);
@@ -522,6 +532,45 @@ internal sealed class Autopilot : IDisposable
         if (!_observeOnly) _link.WriteControl(new TpControl { Enable = false });
         _wheel?.Release();
         timeEndPeriod(1);
+    }
+
+    private TpControl HandleTickError(double now, Exception ex)
+    {
+        while (_tickErrorTimes.Count > 0 && now - _tickErrorTimes.Peek() > 10.0) _tickErrorTimes.Dequeue();
+        _tickErrorTimes.Enqueue(now);
+        bool justLocked = !_faultLocked && _tickErrorTimes.Count >= 3;
+        if (justLocked) _faultLocked = true;
+        if (!_faultLocked || justLocked || now - _lastFaultLogAt >= 5.0)
+        {
+            CrashLog.Write("control-tick", ex);
+            _lastFaultLogAt = now;
+        }
+
+        bool wasActive = _keeper.Engaged || _takeOverStopping;
+        bool kill = _killRequested, toggle = _toggleRequested;
+        _killRequested = _toggleRequested = false;
+
+        _keeper.Disengage("control error");
+        _takeOverStopping = false;
+        ClearEngagedAuxState();
+        _command = _throttleCommand = _brakeCommand = 0;
+        _out = default;
+        _speedOut = default;
+        _throttleOverride = false;
+        _speedSteps = 0;
+        try { _wheel?.Release(); } catch { }
+
+        if (wasActive)
+            TriggerTakeOver(now, _faultLocked ? "Control error — restart TruckPilot" : "Control error");
+        else if (kill)
+        {
+            DismissTakeOver();
+            Say("TruckPilot off", false, Chime.Disengage);
+        }
+        else if (justLocked || (toggle && _faultLocked))
+            Say("Control error: restart TruckPilot to engage again", true, Chime.None);
+
+        return new TpControl { Enable = false };
     }
 
     private TpControl Tick(double now, float dt)
@@ -1023,7 +1072,8 @@ internal sealed class Autopilot : IDisposable
 
         if (!wasActive && toggle && !kill)
         {
-            if (!live) Say("Not available: game is paused", false, Chime.None);
+            if (_faultLocked) Say("Not available: control error, restart TruckPilot", true, Chime.None);
+            else if (!live) Say("Not available: game is paused", false, Chime.None);
             else if (t.InputDeviceActive == 0) Say("Not available: game input device is inactive", true, Chime.None);
             else if (t.ParkingBrake != 0) Say("Not available: release the parking brake", false, Chime.None);
             else if (t.EngineEnabled == 0) Say("Not available: start the engine first", false, Chime.None);
@@ -1190,15 +1240,21 @@ internal sealed class DriveLog : IDisposable
     private double _last = -1;
     private int _rows;
     private string _note = "", _lastNote = "";
+    private bool _disabled;
 
     /// <summary>Speed control and wheel motor values for the row being written this tick (call right after Add).</summary>
     public void AddExtra(float setSpeed, in SpeedOutput speed, float throttle, float brake, float playerThrottle, float playerBrake, WheelFeedback? wheel, in TrafficPicture traffic, int vehicles, float gameNavMeters, NavAdvice? nav)
     {
-        if (!_pendingRow) return;
+        if (_disabled || !_pendingRow) return;
         _pendingRow = false;
-        _writer!.WriteLine(string.Create(CultureInfo.InvariantCulture,
-            $"{_row},{setSpeed * 3.6f:0.0},{speed.Target * 3.6f:0.0},{speed.Limiter},{speed.WantedAcceleration:0.00},{throttle:0.000},{brake:0.000},{playerThrottle:0.000},{playerBrake:0.000},{wheel?.Position ?? float.NaN:0.0000},{wheel?.TargetPosition ?? float.NaN:0.0000},{wheel?.Force ?? 0:0.000},{wheel?.Status},{vehicles},{(traffic.Lead is LeadVehicle l ? l.Gap : -1):0.0},{(traffic.Lead is LeadVehicle m ? m.Speed * 3.6f : -1):0.0},{(traffic.BlockerLeft >= 0 ? 1 : 0)},{(traffic.BlockerRight >= 0 ? 1 : 0)},{gameNavMeters:0},{(nav is NavAdvice a ? a.ToGoMeters : -1):0},{(nav is NavAdvice b ? b.LaneChange : 0)},{(nav is NavAdvice c ? c.Deadline : -1):0},{nav?.Maneuver}"));
-        if (++_rows % 40 == 0) _writer.Flush();
+        if (_writer == null) return;
+        try
+        {
+            _writer.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                $"{_row},{setSpeed * 3.6f:0.0},{speed.Target * 3.6f:0.0},{speed.Limiter},{speed.WantedAcceleration:0.00},{throttle:0.000},{brake:0.000},{playerThrottle:0.000},{playerBrake:0.000},{wheel?.Position ?? float.NaN:0.0000},{wheel?.TargetPosition ?? float.NaN:0.0000},{wheel?.Force ?? 0:0.000},{wheel?.Status},{vehicles},{(traffic.Lead is LeadVehicle l ? l.Gap : -1):0.0},{(traffic.Lead is LeadVehicle m ? m.Speed * 3.6f : -1):0.0},{(traffic.BlockerLeft >= 0 ? 1 : 0)},{(traffic.BlockerRight >= 0 ? 1 : 0)},{gameNavMeters:0},{(nav is NavAdvice a ? a.ToGoMeters : -1):0},{(nav is NavAdvice b ? b.LaneChange : 0)},{(nav is NavAdvice c ? c.Deadline : -1):0},{nav?.Maneuver}"));
+            if (++_rows % 40 == 0) _writer.Flush();
+        }
+        catch { Disable(); }
     }
     private bool _pendingRow;
     private string _row = "";
@@ -1208,14 +1264,18 @@ internal sealed class DriveLog : IDisposable
 
     public void Add(double now, in TpTelemetry t, LaneKeeper keeper, in LaneKeepOutput o, float command, float playerWheel, float yawRate)
     {
-        if (t.Paused != 0 || (MathF.Abs(t.Speed) < 0.5f && !keeper.Engaged) || now - _last < 0.05) return;
+        if (_disabled || t.Paused != 0 || (MathF.Abs(t.Speed) < 0.5f && !keeper.Engaged) || now - _last < 0.05) return;
         _last = now;
         if (_writer == null)
         {
-            Directory.CreateDirectory(Folder);
-            var stream = new FileStream(Path.Combine(Folder, $"autopilot_{DateTime.Now:yyyyMMdd_HHmmss}.csv"), FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
-            _writer = new StreamWriter(stream);
-            _writer.WriteLine("t,x,y,z,heading_unit,speed_ms,engaged,has_lane,offset_m,angle_deg,curvature,steering_wanted,command,sent,input_steering,effective_steering,player_wheel,yaw_rate,gain,brake,route_ahead,lane,reason,reference_m,lane_change,note,set_kmh,target_kmh,limiter,wanted_accel,throttle_cmd,brake_cmd,player_throttle,player_brake,wheel_pos,wheel_target,wheel_force,wheel_status,vehicles,lead_gap_m,lead_kmh,blocked_left,blocked_right,game_nav_m,route_nav_m,route_lane_change,route_deadline_m,route_maneuver");
+            try
+            {
+                Directory.CreateDirectory(Folder);
+                var stream = new FileStream(Path.Combine(Folder, $"autopilot_{DateTime.Now:yyyyMMdd_HHmmss}.csv"), FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
+                _writer = new StreamWriter(stream);
+                _writer.WriteLine("t,x,y,z,heading_unit,speed_ms,engaged,has_lane,offset_m,angle_deg,curvature,steering_wanted,command,sent,input_steering,effective_steering,player_wheel,yaw_rate,gain,brake,route_ahead,lane,reason,reference_m,lane_change,note,set_kmh,target_kmh,limiter,wanted_accel,throttle_cmd,brake_cmd,player_throttle,player_brake,wheel_pos,wheel_target,wheel_force,wheel_status,vehicles,lead_gap_m,lead_kmh,blocked_left,blocked_right,game_nav_m,route_nav_m,route_lane_change,route_deadline_m,route_maneuver");
+            }
+            catch { Disable(); return; }
         }
         string lane = o.Lane == null ? "" : o.Lane.Road is RoadShape r ? $"road {r.Look?.Token} {o.Lane.Slot.Number}/{o.Lane.Slot.Count}" : $"prefab {Token.ToString(o.Lane.Prefab!.Model)} {o.Lane.CurveIndex}";
         _row = string.Create(CultureInfo.InvariantCulture,
@@ -1224,5 +1284,17 @@ internal sealed class DriveLog : IDisposable
         _pendingRow = true;
     }
 
-    public void Dispose() => _writer?.Dispose();
+    private void Disable()
+    {
+        _disabled = true;
+        _pendingRow = false;
+        try { _writer?.Dispose(); } catch { }
+        _writer = null;
+    }
+
+    public void Dispose()
+    {
+        try { _writer?.Dispose(); } catch { }
+        _writer = null;
+    }
 }

@@ -205,6 +205,10 @@ internal static class Program
         Application.SetHighDpiMode(HighDpiMode.SystemAware);
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+        Application.ThreadException += (_, e) => CrashLog.Write("ui-thread", e.Exception);
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+            CrashLog.Write("unhandled", e.ExceptionObject as Exception ?? new Exception(e.ExceptionObject?.ToString() ?? "Unknown unhandled exception"));
         if (Installer.IsSetupExe) { Application.Run(new InstallerForm()); return 0; }
 
         // One TruckPilot at a time: two would both write steering to the game. A newer start asks the running
@@ -274,5 +278,35 @@ internal static class Program
             if (TaskDialog.ShowDialog(wait) != TaskDialogButton.Retry) return 1;
         }
         return Installer.Uninstall(keep.Checked);
+    }
+}
+
+/// <summary>
+/// Best-effort bounded crash logger writing to %LOCALAPPDATA%\TruckPilot\logs\crash.log.
+/// Never throws, so unhandled-exception and control-loop handlers can always call it safely.
+/// </summary>
+internal static class CrashLog
+{
+    private const long MaxBytes = 512 * 1024;
+    private static readonly object Gate = new();
+
+    public static string FilePath => Path.Combine(Settings.Folder, "logs", "crash.log");
+
+    public static void Write(string source, Exception ex)
+    {
+        try
+        {
+            lock (Gate)
+            {
+                string path = FilePath;
+                string? dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                if (File.Exists(path) && new FileInfo(path).Length > MaxBytes)
+                    File.Move(path, path + ".old", overwrite: true);
+                string entry = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] ({source}) {ex}{Environment.NewLine}{Environment.NewLine}";
+                File.AppendAllText(path, entry);
+            }
+        }
+        catch { }
     }
 }

@@ -55,7 +55,11 @@ internal sealed class WheelFeedback : IDisposable
     private float _slope, _offset;
     private bool _calibrated;
     private int _forceSign;
+    private Guid _savedProductGuid;
+    private Guid _productGuid;
     private double _savedAt;
+
+    private enum ProbeStage { Idle, Push1, Pause, Push2 }
 
     internal readonly record struct WheelState(
         float Position, float Velocity, float Force, float TargetPosition,
@@ -96,6 +100,8 @@ internal sealed class WheelFeedback : IDisposable
 
     /// <summary>Stops using the motor until TruckPilot is restarted, with the reason shown as status.</summary>
     public void Fault(string why) => _fault = why;
+    /// <summary>Forgets the learned motor direction so the motor releases immediately and repeats the direction test on next engage.</summary>
+    public void ResetDirection() { lock (_gate) _forceSign = 0; }
     public string DeviceName { get; private set; } = "";
     private volatile bool[] _buttons = [];
     /// <summary>Whether a button on the wheel is held right now (false while the wheel is not being read).</summary>
@@ -176,9 +182,10 @@ internal sealed class WheelFeedback : IDisposable
         bool[]? buttonsA = null, buttonsB = null;
         bool useButtonsA = true;
         double nextSearch = 0, motorRetryAt = 0, probeStart = -1, probeRetryAt = 0, last = _clock.Elapsed.TotalSeconds, servoStart = -1;
-        float probeFrom = 0, lastX = float.NaN, velocity = 0, creep = 0, force = 0, servoTarget = float.NaN;
+        float probeFrom = 0, probePauseFrom = 0, probeMove1 = 0, lastX = float.NaN, velocity = 0, creep = 0, force = 0, servoTarget = float.NaN;
         float axisMin = 0f, axisSpan = 65535f;
         int probeDir = 1;
+        var probeStage = ProbeStage.Idle;
         bool servoing = false;
         float targetPos = float.NaN;
         Guid deviceId = default;
@@ -211,21 +218,36 @@ internal sealed class WheelFeedback : IDisposable
             try { if (motor != null) motor.Properties.AutoCenter = false; } catch (Exception) { }
             try { motor?.Dispose(); } catch (Exception) { }
             effect = null; motor = null; parameters = null;
-            force = 0; creep = 0; servoing = false; targetPos = float.NaN; probeStart = -1; servoStart = -1; servoTarget = float.NaN;
+            force = 0; creep = 0; servoing = false; targetPos = float.NaN; probeStart = -1; probeStage = ProbeStage.Idle; probeMove1 = 0; servoStart = -1; servoTarget = float.NaN;
             bool cal; float slp, off;
             lock (_gate) { cal = _calibrated; slp = _slope; off = _offset; }
             Publish(lastX, velocity, 0, float.NaN, false, false, false, cal, slp, off);
+        }
+
+        void SendMagnitude(int magnitude)
+        {
+            cf.Magnitude = Math.Clamp(magnitude, -10000, 10000);
+            parameters!.Parameters = cf;
+            effect!.SetParameters(parameters, EffectParameterFlags.TypeSpecificParameters | EffectParameterFlags.NoRestart);
         }
 
         void SetForce(float wanted, float dt, float limit = MaxForce)
         {
             if (!float.IsFinite(wanted)) wanted = 0f;
             if (!float.IsFinite(limit) || limit < 0f) limit = MaxForce;
+            int sign;
+            lock (_gate) sign = _forceSign;
+            if (sign == 0)
+            {
+                force = 0f;
+                SendMagnitude(0);
+                return;
+            }
             force += Math.Clamp(Math.Clamp(wanted, -limit, limit) - force, -ForceRate * dt, ForceRate * dt);
             if (!float.IsFinite(force)) force = 0f;
-            cf.Magnitude = Math.Clamp((int)(force * _forceSignOrOne * 10000), -10000, 10000);
-            parameters!.Parameters = cf;
-            effect!.SetParameters(parameters, EffectParameterFlags.TypeSpecificParameters | EffectParameterFlags.NoRestart);
+            // Scale only the hardware magnitude; published Force stays unscaled for Autopilot's takeover/nag checks.
+            float strength = Math.Clamp(Settings.Current.WheelMotorStrength, 0.1f, 1.0f);
+            SendMagnitude((int)(force * sign * strength * 10000));
         }
 
         while (!_quit)
@@ -242,24 +264,61 @@ internal sealed class WheelFeedback : IDisposable
                     nextSearch = now + 3;
                     input ??= DInput.DirectInput8Create();
                     var ffbDevices = input.GetDevices(DeviceClass.GameControl, DeviceEnumerationFlags.ForceFeedback);
-                    // Prefer dedicated steering wheels (DeviceType.Driving, or known wheel names) over rumble gamepads.
+                    // Only accept dedicated steering wheels (DeviceType.Driving, or known wheel names); never fall back to gamepads.
                     static bool LooksLikeWheel(DeviceInstance d) =>
                         d.Type == DeviceType.Driving
                         || d.ProductName.Contains("wheel", StringComparison.OrdinalIgnoreCase)
+                        || d.ProductName.Contains("steering", StringComparison.OrdinalIgnoreCase)
+                        || d.ProductName.Contains("driving force", StringComparison.OrdinalIgnoreCase)
+                        || d.ProductName.Contains("dfgt", StringComparison.OrdinalIgnoreCase)
+                        || d.ProductName.Contains("g25", StringComparison.OrdinalIgnoreCase)
+                        || d.ProductName.Contains("g27", StringComparison.OrdinalIgnoreCase)
                         || d.ProductName.Contains("g29", StringComparison.OrdinalIgnoreCase)
                         || d.ProductName.Contains("g920", StringComparison.OrdinalIgnoreCase)
                         || d.ProductName.Contains("g923", StringComparison.OrdinalIgnoreCase)
-                        || d.ProductName.Contains("t300", StringComparison.OrdinalIgnoreCase)
+                        || d.ProductName.Contains("thrustmaster", StringComparison.OrdinalIgnoreCase)
+                        || d.ProductName.Contains("t128", StringComparison.OrdinalIgnoreCase)
                         || d.ProductName.Contains("t150", StringComparison.OrdinalIgnoreCase)
                         || d.ProductName.Contains("t248", StringComparison.OrdinalIgnoreCase)
+                        || d.ProductName.Contains("t300", StringComparison.OrdinalIgnoreCase)
+                        || d.ProductName.Contains("t500", StringComparison.OrdinalIgnoreCase)
+                        || d.ProductName.Contains("t818", StringComparison.OrdinalIgnoreCase)
+                        || d.ProductName.Contains("tx racing", StringComparison.OrdinalIgnoreCase)
+                        || d.ProductName.Contains("ts-pc", StringComparison.OrdinalIgnoreCase)
+                        || d.ProductName.Contains("ts-xw", StringComparison.OrdinalIgnoreCase)
+                        || d.ProductName.Contains("t-gt", StringComparison.OrdinalIgnoreCase)
                         || d.ProductName.Contains("fanatec", StringComparison.OrdinalIgnoreCase)
+                        || d.ProductName.Contains("csl dd", StringComparison.OrdinalIgnoreCase)
+                        || d.ProductName.Contains("clubsport", StringComparison.OrdinalIgnoreCase)
+                        || d.ProductName.Contains("podium", StringComparison.OrdinalIgnoreCase)
                         || d.ProductName.Contains("moza", StringComparison.OrdinalIgnoreCase)
-                        || d.ProductName.Contains("simucube", StringComparison.OrdinalIgnoreCase);
+                        || d.ProductName.Contains("simucube", StringComparison.OrdinalIgnoreCase)
+                        || d.ProductName.Contains("simagic", StringComparison.OrdinalIgnoreCase)
+                        || d.ProductName.Contains("asetek", StringComparison.OrdinalIgnoreCase)
+                        || d.ProductName.Contains("cammus", StringComparison.OrdinalIgnoreCase)
+                        || d.ProductName.Contains("vrs directforce", StringComparison.OrdinalIgnoreCase)
+                        || d.ProductName.Contains("accuforce", StringComparison.OrdinalIgnoreCase)
+                        || d.ProductName.Contains("hori", StringComparison.OrdinalIgnoreCase)
+                        || d.ProductName.Contains("pxn", StringComparison.OrdinalIgnoreCase);
                     var found = ffbDevices.FirstOrDefault(d => d.Type == DeviceType.Driving)
-                             ?? ffbDevices.FirstOrDefault(LooksLikeWheel)
-                             ?? ffbDevices.FirstOrDefault();
+                             ?? ffbDevices.FirstOrDefault(LooksLikeWheel);
                     if (found == null) { Status = "no force feedback wheel found"; continue; }
                     deviceId = found.InstanceGuid; DeviceName = found.ProductName;
+                    var prodGuid = found.ProductGuid;
+                    lock (_gate)
+                    {
+                        bool savedMismatch = _savedProductGuid != Guid.Empty && _savedProductGuid != prodGuid;
+                        bool sessionSwitch = _productGuid != Guid.Empty && _productGuid != prodGuid;
+                        if (savedMismatch || sessionSwitch)
+                        {
+                            _calibrated = false;
+                            _slope = _offset = 0f;
+                            _n = _sx = _sy = _sxx = _sxy = _syy = 0;
+                            _forceSign = 0;
+                        }
+                        _productGuid = prodGuid;
+                        if (_savedProductGuid == Guid.Empty || savedMismatch) _savedProductGuid = prodGuid;
+                    }
                     reader = input.CreateDevice(deviceId);
                     reader.SetDataFormat<RawJoystickState>();
                     reader.SetCooperativeLevel(_window, CooperativeLevel.NonExclusive | CooperativeLevel.Background);
@@ -345,6 +404,10 @@ internal sealed class WheelFeedback : IDisposable
                 }
                 if (!wanted)
                 {
+                    probeStage = ProbeStage.Idle; probeStart = -1; probeMove1 = 0;
+                    int signNow;
+                    lock (_gate) signNow = _forceSign;
+                    if (signNow == 0) { ReleaseMotor(); continue; }
                     // Driving feel: a spring towards the center that firms up with speed, and some damping.
                     float center = Math.Clamp(-offset / slope, -1, 1);
                     float stiffness = (FeelStandstill + (FeelAtSpeed - FeelStandstill) * Math.Clamp(speed / FeelSpeed, 0, 1)) * MathF.Abs(slope) * _feelStrength;
@@ -355,34 +418,124 @@ internal sealed class WheelFeedback : IDisposable
                     continue;
                 }
 
-                if (_forceSign == 0)
+                int forceSign;
+                lock (_gate) forceSign = _forceSign;
+                if (forceSign == 0)
                 {
-                    // Which way does a positive force turn this wheel? Push away from end-stops for 0.15 s, then look.
+                    // Two-way direction test: wait until nearly still, push one way (0.15 s), pause (0.15 s), push the
+                    // opposite way (0.15 s). Accept only if both pushes clearly moved the wheel in opposite directions,
+                    // and abort immediately if movement is much larger than a light push (e.g. driver turning the wheel).
+                    const float StillVelocity = 0.04f;
+                    const float ProbePushForce = 0.15f;
+                    const double ProbePushSeconds = 0.15;
+                    const double ProbePauseSeconds = 0.15;
+                    const float MinProbeMove = 0.004f;
+                    const float MaxProbeMove = 0.12f;
+
+                    void AbortProbe()
+                    {
+                        force = 0f;
+                        SendMagnitude(0);
+                        probeStage = ProbeStage.Idle;
+                        probeStart = -1;
+                        probeMove1 = 0f;
+                        probeRetryAt = now + 15;
+                        Publish(x, velocity, 0, float.NaN, false, true, false, calibrated, slope, offset);
+                        Status = $"{DeviceName}: could not tell the motor's direction yet (wheel held still)";
+                    }
+
                     if (now < probeRetryAt)
                     {
-                        SetForce(0, dt);
-                        Publish(x, velocity, force, float.NaN, false, true, false, calibrated, slope, offset);
+                        force = 0f;
+                        SendMagnitude(0);
+                        probeStage = ProbeStage.Idle;
+                        Publish(x, velocity, 0, float.NaN, false, true, false, calibrated, slope, offset);
                         Status = $"{DeviceName}: could not tell the motor's direction yet (wheel held still)";
                         continue;
                     }
-                    if (probeStart < 0) { probeStart = now; probeFrom = x; probeDir = x > 0.5f ? -1 : 1; }
-                    if (now - probeStart < 0.15)
+
+                    if (probeStage == ProbeStage.Idle)
                     {
-                        force = 0.15f * probeDir;
-                        cf.Magnitude = 1500 * probeDir;
-                        parameters!.Parameters = cf;
-                        effect!.SetParameters(parameters, EffectParameterFlags.TypeSpecificParameters | EffectParameterFlags.NoRestart);
-                        Publish(x, velocity, force, float.NaN, false, true, true, calibrated, slope, offset);
-                        Status = $"{DeviceName}: finding the motor's direction";
+                        force = 0f;
+                        SendMagnitude(0);
+                        if (MathF.Abs(velocity) >= StillVelocity)
+                        {
+                            Publish(x, velocity, 0, float.NaN, false, true, false, calibrated, slope, offset);
+                            Status = $"{DeviceName}: waiting for the wheel to be still";
+                            continue;
+                        }
+                        probeDir = x > 0.4f ? -1 : 1;
+                        probeFrom = x;
+                        probeMove1 = 0f;
+                        probeStart = now;
+                        probeStage = ProbeStage.Push1;
+                    }
+
+                    float strength = Math.Clamp(Settings.Current.WheelMotorStrength, 0.1f, 1.0f);
+                    if (probeStage == ProbeStage.Push1)
+                    {
+                        float moved1 = x - probeFrom;
+                        if (MathF.Abs(moved1) > MaxProbeMove) { AbortProbe(); continue; }
+                        if (now - probeStart < ProbePushSeconds)
+                        {
+                            force = ProbePushForce * probeDir;
+                            SendMagnitude((int)(force * strength * 10000));
+                            Publish(x, velocity, force, float.NaN, false, true, true, calibrated, slope, offset);
+                            Status = $"{DeviceName}: finding the motor's direction";
+                            continue;
+                        }
+                        force = 0f;
+                        SendMagnitude(0);
+                        if (MathF.Abs(moved1) < MinProbeMove) { AbortProbe(); continue; }
+                        probeMove1 = moved1;
+                        probePauseFrom = x;
+                        probeStart = now;
+                        probeStage = ProbeStage.Pause;
+                        Publish(x, velocity, 0, float.NaN, false, true, true, calibrated, slope, offset);
                         continue;
                     }
-                    float moved = x - probeFrom;
-                    force = 0; SetForce(0, dt);
-                    probeStart = -1;
-                    if (MathF.Abs(moved) > 0.002f) { lock (_gate) { _forceSign = moved * probeDir > 0 ? 1 : -1; Save(); } }
-                    else probeRetryAt = now + 15;
-                    Publish(x, velocity, force, float.NaN, false, true, false, calibrated, slope, offset);
-                    continue;
+
+                    if (probeStage == ProbeStage.Pause)
+                    {
+                        force = 0f;
+                        SendMagnitude(0);
+                        if (MathF.Abs(x - probePauseFrom) > MaxProbeMove) { AbortProbe(); continue; }
+                        if (now - probeStart < ProbePauseSeconds)
+                        {
+                            Publish(x, velocity, 0, float.NaN, false, true, true, calibrated, slope, offset);
+                            Status = $"{DeviceName}: finding the motor's direction";
+                            continue;
+                        }
+                        probeFrom = x;
+                        probeStart = now;
+                        probeStage = ProbeStage.Push2;
+                    }
+
+                    if (probeStage == ProbeStage.Push2)
+                    {
+                        float moved2 = x - probeFrom;
+                        if (MathF.Abs(moved2) > MaxProbeMove) { AbortProbe(); continue; }
+                        if (now - probeStart < ProbePushSeconds)
+                        {
+                            force = -ProbePushForce * probeDir;
+                            SendMagnitude((int)(force * strength * 10000));
+                            Publish(x, velocity, force, float.NaN, false, true, true, calibrated, slope, offset);
+                            Status = $"{DeviceName}: finding the motor's direction";
+                            continue;
+                        }
+                        force = 0f;
+                        SendMagnitude(0);
+                        probeStage = ProbeStage.Idle;
+                        probeStart = -1;
+                        int sign1 = MathF.Sign(probeMove1 * probeDir);
+                        int sign2 = MathF.Sign(moved2 * -probeDir);
+                        if (MathF.Abs(probeMove1) >= MinProbeMove && MathF.Abs(moved2) >= MinProbeMove && sign1 != 0 && sign1 == sign2)
+                            lock (_gate) _forceSign = sign1;
+                        else
+                            probeRetryAt = now + 15;
+                        Publish(x, velocity, 0, float.NaN, false, true, false, calibrated, slope, offset);
+                        continue;
+                    }
                 }
 
                 float rawTarget = Math.Clamp((targetWheel - offset) / slope, -1, 1);
@@ -423,8 +576,6 @@ internal sealed class WheelFeedback : IDisposable
         try { reader?.Unacquire(); reader?.Dispose(); input?.Dispose(); } catch (Exception) { }
     }
 
-    private int _forceSignOrOne => _forceSign == 0 ? 1 : _forceSign;
-
     private void Load()
     {
         try
@@ -435,8 +586,9 @@ internal sealed class WheelFeedback : IDisposable
                 if (p.Length != 2) continue;
                 if (p[0] == "slope") _slope = float.Parse(p[1], CultureInfo.InvariantCulture);
                 else if (p[0] == "offset") _offset = float.Parse(p[1], CultureInfo.InvariantCulture);
-                else if (p[0] == "force_sign") _forceSign = Math.Sign(int.Parse(p[1], CultureInfo.InvariantCulture));
+                // Intentionally ignore any saved force_sign: motor direction is always re-tested on the first engage after startup.
                 else if (p[0] == "feel_strength") _feelStrength = Math.Clamp(float.Parse(p[1], CultureInfo.InvariantCulture), 0.2f, 2.5f);
+                else if (p[0] == "product_guid" && Guid.TryParse(p[1], out var guid)) _savedProductGuid = guid;
             }
             _calibrated = MathF.Abs(_slope) is >= 0.2f and <= 5f;
         }
@@ -448,14 +600,15 @@ internal sealed class WheelFeedback : IDisposable
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(SettingsPath)!);
-            File.WriteAllLines(SettingsPath,
-            [
+            var lines = new List<string>
+            {
                 "# Learned by TruckPilot from the steering wheel. Delete this file to learn again. feel_strength (0.2 - 2.5) sets how firm the wheel feels while TruckPilot holds it but is not steering.",
-                string.Create(CultureInfo.InvariantCulture, $"slope={_slope:0.00000}"),
-                string.Create(CultureInfo.InvariantCulture, $"offset={_offset:0.00000}"),
-                $"force_sign={_forceSign}",
-                string.Create(CultureInfo.InvariantCulture, $"feel_strength={_feelStrength:0.00}"),
-            ]);
+            };
+            if (_productGuid != Guid.Empty) lines.Add($"product_guid={_productGuid}");
+            lines.Add(string.Create(CultureInfo.InvariantCulture, $"slope={_slope:0.00000}"));
+            lines.Add(string.Create(CultureInfo.InvariantCulture, $"offset={_offset:0.00000}"));
+            lines.Add(string.Create(CultureInfo.InvariantCulture, $"feel_strength={_feelStrength:0.00}"));
+            File.WriteAllLines(SettingsPath, lines);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }

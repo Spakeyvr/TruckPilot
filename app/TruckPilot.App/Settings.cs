@@ -30,6 +30,8 @@ internal sealed class Settings
     public int SpeedOffsetKmh { get; set; }
     public FollowDistance Following { get; set; } = FollowDistance.Normal;
     public bool WheelMotorOnStart { get; set; } = true;
+    /// <summary>Fraction (0.1..1.0) of the wheel motor's force sent to the device.</summary>
+    public float WheelMotorStrength { get; set; } = 1.0f;
     public string SoundPack { get; set; } = "default";
     public float Volume { get; set; } = 0.8f;
     public string? GameFolder { get; set; }
@@ -133,6 +135,7 @@ internal sealed class Settings
         if (!Enum.IsDefined(s.Theme)) s.Theme = ThemeChoice.System;
         if (!Enum.IsDefined(s.Following)) s.Following = FollowDistance.Normal;
         s.Volume = float.IsFinite(s.Volume) ? Math.Clamp(s.Volume, 0, 1) : 0.8f;
+        s.WheelMotorStrength = float.IsFinite(s.WheelMotorStrength) ? Math.Clamp(s.WheelMotorStrength, 0.1f, 1.0f) : 1.0f;
         s.SpeedOffsetKmh = (int)MathF.Round(Math.Clamp(s.SpeedOffsetKmh, -20, 20) / 5f) * 5;
         if (string.IsNullOrWhiteSpace(s.SoundPack)) s.SoundPack = "default";
         return s;

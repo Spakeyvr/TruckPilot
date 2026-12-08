@@ -192,6 +192,7 @@ internal sealed class Autopilot : IDisposable
     private IntPtr _lastFgHwnd;
     private bool _lastFgAllowed;
     private double _engagedAt;
+    private double _servoStartedAt = -1;
     private bool _servoSettled;
     private int _servoOverrideCount;
     private double _frozenWindowAt;              // check that the game still sees the wheel while our motor holds it
@@ -435,6 +436,7 @@ internal sealed class Autopilot : IDisposable
         _handsOnTicks = 0;
         _nagStage = 0;
         _nagRed = false;
+        _servoStartedAt = -1;
     }
 
     /// <summary>Returns the reason and distance (m) if the truck is approaching a non-highway intersection where it must turn.</summary>
@@ -664,10 +666,11 @@ internal sealed class Autopilot : IDisposable
             float servoTargetSteer = !float.IsNaN(wheelState.TargetSteering) ? wheelState.TargetSteering : _out.Steering;
             if (motor && wheelState.Servoing)
             {
+                if (_servoStartedAt < 0) _servoStartedAt = now;
                 if (!_servoSettled && ((now - _engagedAt > 0.65 && MathF.Abs(wheelState.TrackingError) < 0.008f && MathF.Abs(wheelState.Velocity) < 0.08f) || now - _engagedAt > 1.1))
                     _servoSettled = true;
             }
-            else _servoSettled = false;
+            else { _servoSettled = false; _servoStartedAt = -1; }
 
             float trackErr = wheelState.TrackingError;
             float wheelForce = wheelState.Force;
@@ -727,7 +730,15 @@ internal sealed class Autopilot : IDisposable
             else if (t.ParkingBrake != 0) { DismissTakeOver(); _keeper.Disengage("parking brake"); immediateCut = true; Say("TruckPilot off: parking brake on", false, Chime.Disengage); }
             else if (t.EngineEnabled == 0) { DismissTakeOver(); _keeper.Disengage("engine off"); immediateCut = true; Say("TruckPilot off: engine off", false, Chime.Disengage); }
             else if (braking) { DismissTakeOver(); _keeper.Disengage("brake"); _takeoverFade = true; Say("TruckPilot off: brake pressed", false, Chime.Disengage); }
-            else if (_overrideCount >= OverrideTicks) { DismissTakeOver(); _keeper.Disengage("wheel"); _takeoverFade = true; Say("TruckPilot off: you turned the wheel", false, Chime.Disengage); }
+            else if (_overrideCount >= OverrideTicks)
+            {
+                // Runaway protection: if takeover fires within 1.5 s of the motor starting to steer while the wheel moves
+                // away from its target, treat the motor direction as unknown so it releases and re-tests on next engage.
+                if (wheelState.Servoing && _servoStartedAt >= 0 && now - _servoStartedAt <= 1.5
+                    && wheelState.TrackingError * wheelState.Velocity < -0.0002f)
+                    _wheel?.ResetDirection();
+                DismissTakeOver(); _keeper.Disengage("wheel"); _takeoverFade = true; Say("TruckPilot off: you turned the wheel", false, Chime.Disengage);
+            }
             else if (_throttleTakeoverCount >= 3) { DismissTakeOver(); _keeper.Disengage("throttle"); _takeoverFade = true; Say("TruckPilot off: accelerator pressed", false, Chime.Disengage); }
             else if (t.Gear < 0 || t.Speed < -0.5f) { DismissTakeOver(); _keeper.Disengage("reverse"); immediateCut = true; Say("TruckPilot off: reversing", false, Chime.Disengage); }
             if (!_keeper.Engaged && !_takeOverStopping) ClearEngagedAuxState();
@@ -1091,6 +1102,7 @@ internal sealed class Autopilot : IDisposable
                 _steerAtEngage = _steerBaseline = _out.Steering;
                 _overrideCount = _servoOverrideCount = 0;
                 _engagedAt = now;
+                _servoStartedAt = -1;
                 _servoSettled = false;
                 _takeoverFade = false;
                 // Set speed: the speed limit if one is known, or the current speed if that is higher or no limit is known.

@@ -426,6 +426,16 @@ internal sealed class GeneralPage : Page
         var motor = new Toggle(s.WheelMotorOnStart);
         motor.Changed += on => Settings.Update(x => x.WheelMotorOnStart = on);
         _motor = wheelCard.Add(new Row("Wheel motor on at start", "TruckPilot turns a force feedback wheel while it steers. The wheel motor key switches it while driving.", motor));
+        static string StrengthText(float v) => $"{MathF.Round(v * 100f):0}% — lower this on strong direct-drive wheels.";
+        var strength = new Slider((s.WheelMotorStrength - 0.1f) / 0.9f);
+        var strengthRow = wheelCard.Add(new Row("Wheel motor strength", StrengthText(s.WheelMotorStrength), strength));
+        strength.Moved += v => strengthRow.Description = StrengthText(Math.Clamp(0.1f + 0.9f * v, 0.1f, 1.0f));
+        strength.Committed += v =>
+        {
+            float scaled = MathF.Round(Math.Clamp(0.1f + 0.9f * v, 0.1f, 1.0f) * 100f) / 100f;
+            strengthRow.Description = StrengthText(scaled);
+            Settings.Update(x => x.WheelMotorStrength = scaled);
+        };
 
         var about = Section("About");
         var openData = new UiButton("Open folder");

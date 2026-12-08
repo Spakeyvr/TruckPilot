@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using TruckPilot.Core;
 using Vortice.DirectInput;
 
 namespace TruckPilot.App;
@@ -18,10 +19,9 @@ namespace TruckPilot.App;
 /// TruckPilot steers for the first time the wheel is not touched and the game's own force feedback is as always.
 ///
 /// The wheel is read directly (250 times a second) so the push can follow the wheel's real position without
-/// the game's delay. Two things are learned from the wheel itself and remembered in
-/// %LOCALAPPDATA%\TruckPilot\wheel.txt: how the wheel's position maps to the game's steering value (from
-/// watching both while the driver steers), and which way a positive force turns this wheel (from one short,
-/// light push the first time).
+/// the game's delay. How the wheel's position maps to the game's steering value is learned from watching both while
+/// the driver steers, and remembered in %LOCALAPPDATA%\TruckPilot\wheel.txt. Which way a positive force turns the
+/// wheel is found out anew every time TruckPilot runs (see <see cref="MotorDirectionTest"/>).
 /// </summary>
 internal sealed class WheelFeedback : IDisposable
 {
@@ -59,8 +59,6 @@ internal sealed class WheelFeedback : IDisposable
     private Guid _productGuid;
     private double _savedAt;
 
-    private enum ProbeStage { Idle, Push1, Pause, Push2 }
-
     internal readonly record struct WheelState(
         float Position, float Velocity, float Force, float TargetPosition,
         bool Servoing, bool Holding, bool Probing, float Steering, float TargetSteering)
@@ -87,7 +85,7 @@ internal sealed class WheelFeedback : IDisposable
     /// <summary>True while TruckPilot holds the wheel (steering it or giving it the driving feel).</summary>
     public bool Holding => Current.Holding;
     public string Status { get; private set; } = "looking for a force feedback wheel";
-    /// <summary>True during the one short push that finds out which way the motor turns the wheel.</summary>
+    /// <summary>True during the light pushes that find out which way the motor turns the wheel.</summary>
     public bool Probing => Current.Probing;
     /// <summary>The wheel's position as the steering value the game makes of it (as learned); NaN while unknown.</summary>
     public float Steering => Current.Steering;
@@ -181,11 +179,10 @@ internal sealed class WheelFeedback : IDisposable
         var state = new JoystickState();
         bool[]? buttonsA = null, buttonsB = null;
         bool useButtonsA = true;
-        double nextSearch = 0, motorRetryAt = 0, probeStart = -1, probeRetryAt = 0, last = _clock.Elapsed.TotalSeconds, servoStart = -1;
-        float probeFrom = 0, probePauseFrom = 0, probeMove1 = 0, lastX = float.NaN, velocity = 0, creep = 0, force = 0, servoTarget = float.NaN;
+        double nextSearch = 0, motorRetryAt = 0, last = _clock.Elapsed.TotalSeconds, servoStart = -1;
+        float lastX = float.NaN, velocity = 0, creep = 0, force = 0, servoTarget = float.NaN;
         float axisMin = 0f, axisSpan = 65535f;
-        int probeDir = 1;
-        var probeStage = ProbeStage.Idle;
+        var directionTest = new MotorDirectionTest();
         bool servoing = false;
         float targetPos = float.NaN;
         Guid deviceId = default;
@@ -218,7 +215,8 @@ internal sealed class WheelFeedback : IDisposable
             try { if (motor != null) motor.Properties.AutoCenter = false; } catch (Exception) { }
             try { motor?.Dispose(); } catch (Exception) { }
             effect = null; motor = null; parameters = null;
-            force = 0; creep = 0; servoing = false; targetPos = float.NaN; probeStart = -1; probeStage = ProbeStage.Idle; probeMove1 = 0; servoStart = -1; servoTarget = float.NaN;
+            force = 0; creep = 0; servoing = false; targetPos = float.NaN; servoStart = -1; servoTarget = float.NaN;
+            directionTest.Reset();
             bool cal; float slp, off;
             lock (_gate) { cal = _calibrated; slp = _slope; off = _offset; }
             Publish(lastX, velocity, 0, float.NaN, false, false, false, cal, slp, off);
@@ -264,10 +262,10 @@ internal sealed class WheelFeedback : IDisposable
                     nextSearch = now + 3;
                     input ??= DInput.DirectInput8Create();
                     var ffbDevices = input.GetDevices(DeviceClass.GameControl, DeviceEnumerationFlags.ForceFeedback);
-                    // Only accept dedicated steering wheels (DeviceType.Driving, or known wheel names); never fall back to gamepads.
+                    // Only accept steering wheels: what Windows calls one, or a known wheel's name. No names of whole brands that also
+                    // make gamepads and joysticks.
                     static bool LooksLikeWheel(DeviceInstance d) =>
-                        d.Type == DeviceType.Driving
-                        || d.ProductName.Contains("wheel", StringComparison.OrdinalIgnoreCase)
+                        d.Type != DeviceType.Gamepad && (d.ProductName.Contains("wheel", StringComparison.OrdinalIgnoreCase)
                         || d.ProductName.Contains("steering", StringComparison.OrdinalIgnoreCase)
                         || d.ProductName.Contains("driving force", StringComparison.OrdinalIgnoreCase)
                         || d.ProductName.Contains("dfgt", StringComparison.OrdinalIgnoreCase)
@@ -276,7 +274,6 @@ internal sealed class WheelFeedback : IDisposable
                         || d.ProductName.Contains("g29", StringComparison.OrdinalIgnoreCase)
                         || d.ProductName.Contains("g920", StringComparison.OrdinalIgnoreCase)
                         || d.ProductName.Contains("g923", StringComparison.OrdinalIgnoreCase)
-                        || d.ProductName.Contains("thrustmaster", StringComparison.OrdinalIgnoreCase)
                         || d.ProductName.Contains("t128", StringComparison.OrdinalIgnoreCase)
                         || d.ProductName.Contains("t150", StringComparison.OrdinalIgnoreCase)
                         || d.ProductName.Contains("t248", StringComparison.OrdinalIgnoreCase)
@@ -298,8 +295,7 @@ internal sealed class WheelFeedback : IDisposable
                         || d.ProductName.Contains("cammus", StringComparison.OrdinalIgnoreCase)
                         || d.ProductName.Contains("vrs directforce", StringComparison.OrdinalIgnoreCase)
                         || d.ProductName.Contains("accuforce", StringComparison.OrdinalIgnoreCase)
-                        || d.ProductName.Contains("hori", StringComparison.OrdinalIgnoreCase)
-                        || d.ProductName.Contains("pxn", StringComparison.OrdinalIgnoreCase);
+                        || d.ProductName.Contains("pxn-v", StringComparison.OrdinalIgnoreCase));
                     var found = ffbDevices.FirstOrDefault(d => d.Type == DeviceType.Driving)
                              ?? ffbDevices.FirstOrDefault(LooksLikeWheel);
                     if (found == null) { Status = "no force feedback wheel found"; continue; }
@@ -404,7 +400,6 @@ internal sealed class WheelFeedback : IDisposable
                 }
                 if (!wanted)
                 {
-                    probeStage = ProbeStage.Idle; probeStart = -1; probeMove1 = 0;
                     int signNow;
                     lock (_gate) signNow = _forceSign;
                     if (signNow == 0) { ReleaseMotor(); continue; }
@@ -422,120 +417,23 @@ internal sealed class WheelFeedback : IDisposable
                 lock (_gate) forceSign = _forceSign;
                 if (forceSign == 0)
                 {
-                    // Two-way direction test: wait until nearly still, push one way (0.15 s), pause (0.15 s), push the
-                    // opposite way (0.15 s). Accept only if both pushes clearly moved the wheel in opposite directions,
-                    // and abort immediately if movement is much larger than a light push (e.g. driver turning the wheel).
-                    const float StillVelocity = 0.04f;
-                    const float ProbePushForce = 0.15f;
-                    const double ProbePushSeconds = 0.15;
-                    const double ProbePauseSeconds = 0.15;
-                    const float MinProbeMove = 0.004f;
-                    const float MaxProbeMove = 0.12f;
-
-                    void AbortProbe()
+                    // Which way does a positive force turn this wheel? The pushes are not scaled by the strength setting:
+                    // they are light as it is, and weaker ones would not move every wheel.
+                    float push = directionTest.Step(now, x);
+                    bool testing = directionTest.State == MotorTestState.Testing;
+                    force = push;
+                    SendMagnitude((int)(push * 10000));
+                    if (directionTest.State == MotorTestState.Done)
                     {
-                        force = 0f;
-                        SendMagnitude(0);
-                        probeStage = ProbeStage.Idle;
-                        probeStart = -1;
-                        probeMove1 = 0f;
-                        probeRetryAt = now + 15;
-                        Publish(x, velocity, 0, float.NaN, false, true, false, calibrated, slope, offset);
-                        Status = $"{DeviceName}: could not tell the motor's direction yet (wheel held still)";
+                        lock (_gate) _forceSign = directionTest.Sign;
+                        directionTest.Reset();
+                        force = 0;
                     }
-
-                    if (now < probeRetryAt)
-                    {
-                        force = 0f;
-                        SendMagnitude(0);
-                        probeStage = ProbeStage.Idle;
-                        Publish(x, velocity, 0, float.NaN, false, true, false, calibrated, slope, offset);
-                        Status = $"{DeviceName}: could not tell the motor's direction yet (wheel held still)";
-                        continue;
-                    }
-
-                    if (probeStage == ProbeStage.Idle)
-                    {
-                        force = 0f;
-                        SendMagnitude(0);
-                        if (MathF.Abs(velocity) >= StillVelocity)
-                        {
-                            Publish(x, velocity, 0, float.NaN, false, true, false, calibrated, slope, offset);
-                            Status = $"{DeviceName}: waiting for the wheel to be still";
-                            continue;
-                        }
-                        probeDir = x > 0.4f ? -1 : 1;
-                        probeFrom = x;
-                        probeMove1 = 0f;
-                        probeStart = now;
-                        probeStage = ProbeStage.Push1;
-                    }
-
-                    float strength = Math.Clamp(Settings.Current.WheelMotorStrength, 0.1f, 1.0f);
-                    if (probeStage == ProbeStage.Push1)
-                    {
-                        float moved1 = x - probeFrom;
-                        if (MathF.Abs(moved1) > MaxProbeMove) { AbortProbe(); continue; }
-                        if (now - probeStart < ProbePushSeconds)
-                        {
-                            force = ProbePushForce * probeDir;
-                            SendMagnitude((int)(force * strength * 10000));
-                            Publish(x, velocity, force, float.NaN, false, true, true, calibrated, slope, offset);
-                            Status = $"{DeviceName}: finding the motor's direction";
-                            continue;
-                        }
-                        force = 0f;
-                        SendMagnitude(0);
-                        if (MathF.Abs(moved1) < MinProbeMove) { AbortProbe(); continue; }
-                        probeMove1 = moved1;
-                        probePauseFrom = x;
-                        probeStart = now;
-                        probeStage = ProbeStage.Pause;
-                        Publish(x, velocity, 0, float.NaN, false, true, true, calibrated, slope, offset);
-                        continue;
-                    }
-
-                    if (probeStage == ProbeStage.Pause)
-                    {
-                        force = 0f;
-                        SendMagnitude(0);
-                        if (MathF.Abs(x - probePauseFrom) > MaxProbeMove) { AbortProbe(); continue; }
-                        if (now - probeStart < ProbePauseSeconds)
-                        {
-                            Publish(x, velocity, 0, float.NaN, false, true, true, calibrated, slope, offset);
-                            Status = $"{DeviceName}: finding the motor's direction";
-                            continue;
-                        }
-                        probeFrom = x;
-                        probeStart = now;
-                        probeStage = ProbeStage.Push2;
-                    }
-
-                    if (probeStage == ProbeStage.Push2)
-                    {
-                        float moved2 = x - probeFrom;
-                        if (MathF.Abs(moved2) > MaxProbeMove) { AbortProbe(); continue; }
-                        if (now - probeStart < ProbePushSeconds)
-                        {
-                            force = -ProbePushForce * probeDir;
-                            SendMagnitude((int)(force * strength * 10000));
-                            Publish(x, velocity, force, float.NaN, false, true, true, calibrated, slope, offset);
-                            Status = $"{DeviceName}: finding the motor's direction";
-                            continue;
-                        }
-                        force = 0f;
-                        SendMagnitude(0);
-                        probeStage = ProbeStage.Idle;
-                        probeStart = -1;
-                        int sign1 = MathF.Sign(probeMove1 * probeDir);
-                        int sign2 = MathF.Sign(moved2 * -probeDir);
-                        if (MathF.Abs(probeMove1) >= MinProbeMove && MathF.Abs(moved2) >= MinProbeMove && sign1 != 0 && sign1 == sign2)
-                            lock (_gate) _forceSign = sign1;
-                        else
-                            probeRetryAt = now + 15;
-                        Publish(x, velocity, 0, float.NaN, false, true, false, calibrated, slope, offset);
-                        continue;
-                    }
+                    Publish(x, velocity, force, float.NaN, false, true, testing, calibrated, slope, offset);
+                    Status = testing ? $"{DeviceName}: finding the motor's direction"
+                        : directionTest.State == MotorTestState.Failed ? $"{DeviceName}: could not tell the motor's direction yet, trying again soon"
+                        : $"{DeviceName}: waiting for the wheel to be still";
+                    continue;
                 }
 
                 float rawTarget = Math.Clamp((targetWheel - offset) / slope, -1, 1);

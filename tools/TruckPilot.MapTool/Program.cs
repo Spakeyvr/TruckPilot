@@ -52,6 +52,7 @@ internal static class Program
                 var fwd = new System.Numerics.Vector2(-MathF.Sin(hd), -MathF.Cos(hd));
                 if (lanes.Locate(F(1), F(3), fwd, args[2] == "?" ? null : F(2)) is not { } match) { Console.WriteLine("no lane there"); return 1; }
                 var route = new TruckPilot.Core.LaneRoute(lanes, match.Lane);
+                var todo = new Queue<TruckPilot.Map.Lane>();
                 var lane = match.Lane;
                 for (int i = 0; i < (args.Length > 5 ? int.Parse(args[5]) : 14) && lane != null; i++)
                 {
@@ -59,7 +60,8 @@ internal static class Program
                     var d0 = System.Numerics.Vector2.Normalize(lane.Points[1] - a0); var d1 = System.Numerics.Vector2.Normalize(a1 - lane.Points[^2]);
                     string what = lane.Road is TruckPilot.Map.RoadShape r ? $"road {r.Look?.Token} lane {lane.Slot.Number}/{lane.Slot.Count} with item {lane.Slot.WithItem}" : $"junction {TruckPilot.Map.Scs.Token.ToString(lane.Prefab!.Model)} path {lane.CurveIndex}";
                     Console.WriteLine($"{i,2} {what,-46} {lane.Points.Length,3} pts  from {a0.X:0.0},{a0.Y:0.0} dir {MathF.Atan2(d0.X, -d0.Y) * 180 / MathF.PI:0}  to {a1.X:0.0},{a1.Y:0.0} dir {MathF.Atan2(d1.X, -d1.Y) * 180 / MathF.PI:0}  h {lane.Heights[0]:0.0}..{lane.Heights[^1]:0.0}");
-                    lane = route.Successor(lane);
+                    if (todo.Count == 0) foreach (var l in route.StraightestOn(lane)) todo.Enqueue(l);
+                    lane = todo.TryDequeue(out var following) ? following : null;
                 }
                 return 0;
             }

@@ -38,7 +38,7 @@ public static class LaneKeepSim
 
     public static LaneKeepSimResult Run(LaneMap map, Vector2 start, float height, float headingUnit, float speed, float seconds,
         float startOffset = 0f, float truckGain = 0.188f, float delay = 0.045f, float lag = 0.20f, float settle = 12f,
-        (float Time, int Direction)[]? laneChanges = null, float setSpeed = 0, (float Gap, Func<float, float> Speed)? lead = null, Action<string>? trace = null, RoutePlan? plan = null,
+        (float Time, int Direction)[]? laneChanges = null, float setSpeed = 0, (float Gap, Func<float, float> Speed)? lead = null, Action<string>? trace = null, RoutePlan? plan = null, Func<Lane, Lane?>? chooser = null,
         float gameFps = 0f)
     {
         const float dt = 0.01f;
@@ -76,7 +76,7 @@ public static class LaneKeepSim
         float pubSpeed = speed, pubYawRate = 0, pubApplied = 0, pubLeadS = float.NaN;
         float cmdSteer = 0, cmdThrottle = 0, cmdBrake = 0;
 
-        if (plan != null) keeper.RouteChooser = plan.BestSuccessor;
+        if (plan != null || chooser != null) keeper.RouteChooser = chooser ?? plan!.BestSuccessor;
         NavAdvice advice = default; float adviceAt = -1; int routeChange = 0; float routeChangeSince = 0; string lastManeuver = "", lastAdviceKey = "";
         frameClock?.Step(pubFrame, pubSimUs);
         var o = keeper.Update(pos, height, Forward(), speed, asyncFrames ? 0f : dt);

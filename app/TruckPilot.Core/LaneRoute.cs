@@ -23,6 +23,8 @@ public sealed class LaneRoute
     private readonly List<Lane> _laneOfPoint = new();
     private int _cursor;            // segment the vehicle was last on
     private bool _tracked;
+    private readonly Queue<Lane> _passage = new();  // rest of the way picked through the junction at the end of the route
+    private const float MaxPassage = 600f;          // meters; longer ways through a junction are not looked at
 
     public IReadOnlyList<Vector2> Points => _points;
     /// <summary>World height at each point.</summary>
@@ -179,22 +181,96 @@ public sealed class LaneRoute
         int guard = 0;
         while (!DeadEnd && Length - s < ahead && guard++ < 200)
         {
-            var next = Successor(LastLane);
+            var next = NextLane();
             if (next == null) { DeadEnd = true; break; }
             Append(next);
         }
     }
 
-    /// <summary>The lane that continues <paramref name="lane"/>: starts where it ends, points the same way; the straightest if there are several.</summary>
-    public Lane? Successor(Lane lane)
+    /// <summary>The lane to append after the last one: navigation's choice, else the rest of the way picked through the junction, else the straightest way on.</summary>
+    private Lane? NextLane()
     {
-        if (Choose?.Invoke(lane) is Lane chosen) return chosen;
+        if (Choose?.Invoke(LastLane) is Lane chosen) { _passage.Clear(); return chosen; }
+        if (_passage.Count == 0) foreach (var lane in StraightestOn(LastLane)) _passage.Enqueue(lane);
+        return _passage.TryDequeue(out var next) ? next : null;
+    }
+
+    /// <summary>
+    /// The lanes to follow after <paramref name="lane"/>: one road lane, or all the pieces of the way through the next
+    /// junction. The way through a junction is judged as a whole, by how far it turns the truck in the end: the first
+    /// pieces of a turn and of the way straight on often run in exactly the same direction.
+    /// </summary>
+    public IReadOnlyList<Lane> StraightestOn(Lane lane)
+    {
+        if (lane.Points.Length < 2) return [];
+        var options = new Dictionary<Lane, List<Lane>>(ReferenceEqualityComparer.Instance);
+        var first = Options(lane, options);
+        // No junction ahead (a road lane meets the next road), or no choice to make: nothing to search.
+        if (first.Count == 0 || first[0].Prefab == null) return first.Count == 0 ? [] : [first[0]];
+
+        List<Lane>? best = null;
+        float bestCost = float.MaxValue;
+        int budget = 2000;
+        var path = new List<Lane>();
+        Search(lane, 0f, 0f, 0f);
+        return best ?? [first[0]];
+
+        void Search(Lane at, float net, float total, float length)
+        {
+            foreach (var next in Options(at, options))
+            {
+                if (budget-- <= 0) return;
+                var dir = at.Points[^1] - at.Points[^2];
+                // A way ends at the first lane beyond the junction it entered.
+                bool leaves = next.Prefab == null || (path.Count > 0 && !ReferenceEquals(next.Prefab, path[0].Prefab));
+                if (leaves)
+                {
+                    var (n, t) = Turn(dir, next.Points[1] - next.Points[0], net, total);
+                    Consider(n, t, 0f, next);
+                    continue;
+                }
+                if (path.Contains(next)) continue;
+                float nn = net, tt = total, len = length;
+                for (int i = 0; i + 1 < next.Points.Length; i++)
+                {
+                    var seg = next.Points[i + 1] - next.Points[i];
+                    float l = seg.Length();
+                    if (l < 1e-3f) continue;
+                    (nn, tt) = Turn(dir, seg, nn, tt);
+                    dir = seg;
+                    len += l;
+                }
+                path.Add(next);
+                if (Options(next, options).Count == 0) Consider(nn, tt, 10f);     // ends in the middle of the junction
+                else if (len < MaxPassage) Search(next, nn, tt, len);
+                path.RemoveAt(path.Count - 1);
+            }
+        }
+
+        // How far the truck is turned in the end decides; between ways that end up the same, the one with less weaving.
+        void Consider(float net, float total, float penalty, Lane? exit = null)
+        {
+            float cost = MathF.Abs(net) + total * 0.1f + penalty;
+            if (cost >= bestCost - 1e-4f) return;
+            bestCost = cost;
+            best = path.Count > 0 ? [.. path] : [exit!];
+        }
+
+        static (float Net, float Total) Turn(Vector2 from, Vector2 to, float net, float total)
+        {
+            float a = MathF.Atan2(from.X * to.Y - from.Y * to.X, Vector2.Dot(from, to));
+            return (net + a, total + MathF.Abs(a));
+        }
+    }
+
+    /// <summary>The lanes that start where <paramref name="lane"/> ends and point the same way, the straightest first.</summary>
+    private List<Lane> Options(Lane lane, Dictionary<Lane, List<Lane>> known)
+    {
+        if (known.TryGetValue(lane, out var list)) return list;
         var end = lane.Points[^1];
-        if (lane.Points.Length < 2) return null;
         var endDir = SafeNormalize(end - lane.Points[^2], new Vector2(0, -1));
         float endHeight = lane.Heights[^1];
-        Lane? best = null;
-        float bestScore = float.MaxValue;
+        var found = new List<(Lane Lane, float Score)>();
         foreach (var c in _map.LanesNear(end.X, end.Y, 2f))
         {
             if (ReferenceEquals(c, lane) || !c.Drivable || c.Points.Length < 2) continue;
@@ -203,10 +279,9 @@ public sealed class LaneRoute
             var startDir = SafeNormalize(c.Points[1] - c.Points[0], endDir);
             if (Vector2.Dot(startDir, endDir) < 0.85f) continue;
             var exitDir = SafeNormalize(c.Points[^1] - c.Points[^2], startDir);
-            float score = (1 - Vector2.Dot(exitDir, endDir)) * 50f + gap;      // straight on beats turning off
-            if (score < bestScore) { bestScore = score; best = c; }
+            found.Add((c, (1 - Vector2.Dot(exitDir, endDir)) * 50f + gap));      // straight on beats turning off
         }
-        return best;
+        return known[lane] = found.OrderBy(f => f.Score).Select(f => f.Lane).Distinct().ToList();
     }
 
     /// <summary>
@@ -226,6 +301,7 @@ public sealed class LaneRoute
         int remove = _points.Count - keep - 1;
         if (remove <= 0) return;
         _points.RemoveRange(keep + 1, remove); _s.RemoveRange(keep + 1, remove); _heights.RemoveRange(keep + 1, remove); _laneOfPoint.RemoveRange(keep + 1, remove);
+        _passage.Clear();
         DeadEnd = false;
         _cursor = Math.Min(_cursor, Math.Max(0, _points.Count - 2));
     }

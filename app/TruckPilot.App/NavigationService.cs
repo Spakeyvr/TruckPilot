@@ -195,7 +195,7 @@ internal sealed class NavigationService : IDisposable
     {
         string sig = gps.Destinations.Length == 0
             ? ""
-            : string.Join("  ", gps.Destinations.Select((d, i) => string.Create(CultureInfo.InvariantCulture, $"[{i}]=0x{d.NodeUid:X}({d.X:0.1},{d.Y:0.1},{d.Z:0.1})")));
+            : string.Join("  ", gps.Destinations.Select((d, i) => string.Create(CultureInfo.InvariantCulture, $"[{i}]=0x{d.NodeUid:X}({d.X:0.0},{d.Y:0.0},{d.Z:0.0})")));
         if (sig == _lastLoggedGpsDests) return;
         _lastLoggedGpsDests = sig;
         try

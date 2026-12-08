@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Numerics;
 using TruckPilot.Core;
+using TruckPilot.Map;
 
 namespace TruckPilot.MapTool;
 
@@ -46,7 +47,10 @@ internal static class LaneSimCommand
         }
         {
             // Speed control on, and a lane change to the right that leads onto an exit ramp: it has to slow down for the ramp by itself.
-            var r = LaneKeepSim.Run(lanes, start, height, heading, kmh / 3.6f, 110f, 0.3f, laneChanges: [(45f, 1)], setSpeed: kmh / 3.6f, trace: Environment.GetEnvironmentVariable("TP_TRACE") == "1" ? Console.WriteLine : null);
+            // The ramp forks about evenly; the right branch is the one with the tight loop.
+            Lane? RightBranch(Lane lane) => Vector2.Distance(lane.Points[^1], new Vector2(17533f, 21194f)) > 3f ? null
+                : LaneGraph.Successors(lanes, lane).MaxBy(c => { var a = lane.Points[^1] - lane.Points[^2]; var b = c.Points[^1] - c.Points[^2]; return MathF.Atan2(a.X * b.Y - a.Y * b.X, Vector2.Dot(a, b)); });
+            var r = LaneKeepSim.Run(lanes, start, height, heading, kmh / 3.6f, 110f, 0.3f, laneChanges: [(45f, 1)], chooser: RightBranch, setSpeed: kmh / 3.6f, trace: Environment.GetEnvironmentVariable("TP_TRACE") == "1" ? Console.WriteLine : null);
             bool pass = r.MaxOffset < 0.6f && r.Ended == null && r.MaxLateralAcceleration < 3.8f && r.MaxSpeed < kmh / 3.6f + 1.5f && r.MinSpeed < 50f / 3.6f && r.MaxThrottleBrakeOverlap < 0.01f;
             ok &= pass;
             Console.WriteLine($"{(pass ? "PASS" : "FAIL")}  speed control, taking an exit: speed {r.MinSpeed * 3.6f:0}-{r.MaxSpeed * 3.6f:0} km/h (set {kmh:0}), end {r.EndSpeed * 3.6f:0}, max lateral {r.MaxLateralAcceleration:0.0} m/s2, max brake {r.MaxBrake:0.00}, max offset {r.MaxOffset:0.00} m, ended: {r.Ended ?? "time up"} after {r.Seconds:0} s at x {r.EndPosition.X:0.0} z {r.EndPosition.Y:0.0}");
@@ -105,6 +109,31 @@ internal static class LaneSimCommand
             bool ccOk = clear.Throttle == 0f && clear.Brake == 0f && slowed.Throttle == 0f && slowed.Brake > 0.1f;
             ok &= ccOk;
             Console.WriteLine($"{(ccOk ? "PASS" : "FAIL")}  braking with game cruise control on: clear (thr {clear.Throttle:0.00} brk {clear.Brake:0.00}), slower lead (thr {slowed.Throttle:0.00} brk {slowed.Brake:0.00})");
+        }
+        {
+            // The wheel motor's direction test, on simulated wheels: always right when left alone, never fooled by a hand.
+            var (problems, summary) = MotorDirectionTest.SelfCheck();
+            ok &= problems.Count == 0;
+            Console.WriteLine($"{(problems.Count == 0 ? "PASS" : "FAIL")}  wheel motor direction: {summary}");
+            foreach (string p in problems.Take(10)) Console.WriteLine($"         {p}");
+        }
+        {
+            // Intersections: goes straight on where it can (even if a turn starts in the same direction), and still sees a real turn coming.
+            (bool Found, float Distance, int TurnSign) Turn(float x, float z, float headingUnit)
+            {
+                float h = headingUnit * 2 * MathF.PI;
+                var fwd = new Vector2(-MathF.Sin(h), -MathF.Cos(h));
+                if (lanes.Locate(x, z, fwd, 37.7f) is not { } match) return (false, -1f, 0);
+                var route = new LaneRoute(lanes, match.Lane);
+                if (route.Track(new Vector2(x, z), fwd) is not RoutePose pose) return (false, -1f, 0);
+                route.Extend(pose.S, 320f);
+                return route.UpcomingIntersectionTurn(pose.S, 100f);
+            }
+            var straight = Turn(-11845f, -1875.4f, 0.66894f);
+            var forced = Turn(-11950.5f, -1989.8f, 0.42319f);
+            bool junctionsOk = !straight.Found && straight.Distance >= 0 && forced.Found;
+            ok &= junctionsOk;
+            Console.WriteLine($"{(junctionsOk ? "PASS" : "FAIL")}  intersections: {(straight.Found ? "turns" : "straight on")} where straight on is possible, {(forced.Found ? "sees the turn" : "misses the turn")} where it is not");
         }
         if (first != null)
         {

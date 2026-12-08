@@ -1025,7 +1025,8 @@ internal sealed class Autopilot : IDisposable
                     }
                     else
                     {
-                        _noaSignal = 0;
+                        // A lane change still waiting for this route is off. _noaSignal stays set: the block above then cancels its blinker.
+                        if (_noaSignal != 0 && _signal == _noaSignal) _signalHandled = _signal;
                         Say("Destination reached: following the road", false, Chime.Arrived);
                     }
                 }

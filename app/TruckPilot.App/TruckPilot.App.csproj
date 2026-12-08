@@ -33,6 +33,10 @@
     <ProjectReference Include="..\TruckPilot.Traffic\TruckPilot.Traffic.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <EmbeddedResource Include="..\..\THIRD-PARTY-NOTICES.txt" LogicalName="THIRD-PARTY-NOTICES.txt" />
+  </ItemGroup>
+
   <!-- The game plugin travels inside TruckPilot.exe: the setup copies it into the game. Build it first (plugin\build). -->
   <ItemGroup Condition="Exists('..\..\plugin\build\Release\truckpilot.dll')">
     <EmbeddedResource Include="..\..\plugin\build\Release\truckpilot.dll" LogicalName="truckpilot.dll" />

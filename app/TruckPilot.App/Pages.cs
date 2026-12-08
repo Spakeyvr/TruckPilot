@@ -447,7 +447,58 @@ internal sealed class GeneralPage : Page
         var setup = new UiButton("Run setup again");
         setup.Click += (_, _) => RunSetup?.Invoke();
         about.Add(new Row($"TruckPilot {Installer.Version}", $"Settings and drive logs are in {Settings.Folder}.", openData, setup));
+        var licenses = new UiButton("Licenses");
+        licenses.Click += (_, _) => ShowLicenses();
+        about.Add(new Row("Third-party licenses", "Open-source libraries included in TruckPilot.", licenses));
         Tick();
+    }
+
+    private void ShowLicenses()
+    {
+        string text;
+        try
+        {
+            using var stream = typeof(GeneralPage).Assembly.GetManifestResourceStream("THIRD-PARTY-NOTICES.txt");
+            using var reader = stream != null ? new StreamReader(stream) : null;
+            text = reader?.ReadToEnd() ?? "License notices could not be loaded.";
+        }
+        catch (Exception ex) { text = $"License notices could not be loaded: {ex.Message}"; }
+
+        var c = Theme.C;
+        using var dlg = new Form
+        {
+            Text = "Third-party licenses",
+            StartPosition = FormStartPosition.CenterParent,
+            Size = new Size(720, 560),
+            MinimumSize = new Size(480, 360),
+            BackColor = c.Window,
+            ForeColor = c.Text,
+            Font = Theme.Body,
+            ShowInTaskbar = false,
+        };
+        dlg.HandleCreated += (_, _) => Theme.TitleBar(dlg);
+        var box = new TextBox
+        {
+            Multiline = true,
+            ReadOnly = true,
+            ScrollBars = ScrollBars.Vertical,
+            WordWrap = true,
+            BorderStyle = BorderStyle.FixedSingle,
+            BackColor = c.Surface,
+            ForeColor = c.Text,
+            Font = new Font("Consolas", 9.5f),
+            Dock = DockStyle.Fill,
+            Text = text.Replace("\r\n", "\n").Replace("\n", Environment.NewLine),
+        };
+        box.SelectionStart = 0;
+        box.SelectionLength = 0;
+        var close = new Button { Text = "Close", DialogResult = DialogResult.Cancel, Visible = false };
+        dlg.CancelButton = close;
+        var pad = new Panel { Dock = DockStyle.Fill, Padding = new Padding(16), BackColor = c.Window };
+        pad.Controls.Add(box);
+        dlg.Controls.Add(pad);
+        dlg.Controls.Add(close);
+        dlg.ShowDialog(FindForm());
     }
 
     public override void Tick()

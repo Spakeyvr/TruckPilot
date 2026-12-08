@@ -141,9 +141,11 @@ While driving, TruckPilot records telemetry and controller data locally to `%LOC
 ## Credits & Third-Party Libraries
 
 - **SCS Software SDK 1.17** (`third_party/scs_sdk_1_17/`) — MIT-style license (`sdk_license.txt`). No ETS2 game assets are redistributed.
-- **NAudio** & **NAudio.Vorbis** — MIT License (audio decoding and mixing).
-- **Vortice.DirectInput** — MIT License (DirectInput wheel polling and force feedback).
+- **NAudio**, **NAudio.Vorbis**, and **NVorbis** — MIT License (audio decoding and mixing).
+- **Vortice.DirectInput** (with **Vortice.DirectX**, **Vortice.Mathematics**, and **SharpGen.Runtime**) — MIT License (DirectInput wheel polling and force feedback).
+- **CityHash** (Google, Inc.) — MIT License (path hashing for SCS HashFS archives).
 - Map binary format references: community SCS map-docs wiki and the MIT-licensed [ts-map](https://github.com/dariowouters/ts-map) project.
+- Full third-party license texts are included in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
 
 ---
 

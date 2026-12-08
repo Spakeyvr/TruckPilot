@@ -414,7 +414,7 @@ internal sealed class WheelFeedback : IDisposable
                     SetForce(stiffness * (center - x) - FeelDamping * _feelStrength * velocity, dt, FeelMaxForce * _feelStrength);
                     creep = 0; servoing = false; targetPos = float.NaN; servoStart = -1; servoTarget = float.NaN;
                     Publish(x, velocity, force, float.NaN, false, true, false, calibrated, slope, offset);
-                    Status = $"{DeviceName}: TruckPilot's wheel feel (F9 gives the wheel back to the game)";
+                    Status = $"{DeviceName}: TruckPilot's wheel feel ({KeyNames.Describe(Settings.Current.KeyFor(BindAction.WheelMotor))} gives the wheel back to the game)";
                     continue;
                 }
 

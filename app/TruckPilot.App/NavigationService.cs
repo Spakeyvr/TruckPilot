@@ -139,7 +139,7 @@ internal sealed class NavigationService : IDisposable
         if (!_jobs.PluginHasJobs)
         {
             _plan = null; _plannedKey = null;
-            _status = "Navigation: needs the new game plugin (quit the game, run tools\\install-plugin.ps1)";
+            _status = "Navigation: update the game plugin on the General page (quit the game first)";
             return;
         }
         if (!hasJob) return;

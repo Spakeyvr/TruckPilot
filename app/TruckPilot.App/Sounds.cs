@@ -21,7 +21,7 @@ internal enum SoundEvent
 /// recorded or third-party audio). A sound pack can replace any of them: a folder in
 /// Documents\TruckPilot\SoundPacks\&lt;name&gt;\ with a pack.json naming a .wav, .mp3 or .ogg file per event (see the
 /// README.txt written into that folder). Which pack is used and the master volume are in
-/// %LOCALAPPDATA%\TruckPilot\sounds.txt. A pack file that is missing or cannot be read falls back to the built-in
+/// %LOCALAPPDATA%\TruckPilot\settings.json. A pack file that is missing or cannot be read falls back to the built-in
 /// sound for that event; problems go to %LOCALAPPDATA%\TruckPilot\logs\sounds.log. No sound device: stays silent.
 ///
 /// Playback is one output stream (NAudio WaveOutEvent) fed by a mixer at a fixed format, so sounds can overlap.

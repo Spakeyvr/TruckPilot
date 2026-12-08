@@ -243,7 +243,7 @@ public sealed class LaneKeeper(LaneMap map)
         float curvature = Route.CurvatureAt(p.S + v * PreviewSeconds, curvWindow);
 
         float vGain = MathF.Max(v, 5f);
-        float stepDt = float.IsFinite(dt) && dt > 0 ? Math.Clamp(dt, 0f, 0.05f) : 0f;
+        float stepDt = float.IsFinite(dt) && dt > 0 ? Math.Clamp(dt, 0f, 0.1f) : 0f;
         if (_changeDirection != 0) _changeTime += stepDt;
         var (reference, referenceRate, referenceAcceleration) = ChangeReference(_changeTime);
         int changing = _changeDirection;

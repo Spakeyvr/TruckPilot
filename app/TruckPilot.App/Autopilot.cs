@@ -128,10 +128,10 @@ internal sealed class Autopilot : IDisposable
     // control-loop state
     private TpTelemetry _t;
     private bool _valid;
-    private ulong _lastFrame;
+    private readonly FrameClock _frameClock = new();
     private double _lastFrameChange;
     private float _lastHeading, _yawRate, _slipAngle;
-    private ulong _lastSimUs;
+    private bool _hasHeading;
     private float _wheelAtEngage, _wheelAtTakeOver, _wheelFiltered, _wheelBaseline, _command;
     private float _steerAtEngage, _steerBaseline;
     private const float FadeSeconds = 0.25f;
@@ -520,15 +520,14 @@ internal sealed class Autopilot : IDisposable
     private TpControl Tick(double now, float dt)
     {
         _valid = _link.TryReadTelemetry(out var t) && (t.PosX != 0 || t.PosZ != 0);
-        bool newFrame = false;
+        FrameStep frame = default;
         if (_valid)
         {
             _t = t;
-            if (t.FrameCounter != _lastFrame)
+            frame = _frameClock.Step(t.FrameCounter, t.PausedSimulationTimeUs);
+            if (frame.NewFrame)
             {
-                _lastFrame = t.FrameCounter;
                 _lastFrameChange = now;
-                newFrame = true;
                 // Wake traffic reader and read trailers on the exact same game frame as truck telemetry to avoid frame-skew jitter.
                 _traffic.NotifyFrame(t.PausedSimulationTimeUs);
                 (_latestTrailers, _truckHook) = _trailers.ReadWithHook();
@@ -550,21 +549,17 @@ internal sealed class Autopilot : IDisposable
         }
 
         // Turn rate from the heading over the game's own clock: smoother than the raw angular velocity.
-        float simDt = 0f;
-        bool simHitch = false;
-        if (t.PausedSimulationTimeUs != _lastSimUs)
+        if (frame.SimDt > 0 && _hasHeading)
         {
-            float rawSimDt = (t.PausedSimulationTimeUs - _lastSimUs) / 1e6f;
-            if (rawSimDt > 0 && rawSimDt < 0.25f)
-            {
-                simDt = rawSimDt;
-                float d = t.Heading - _lastHeading;
-                d -= MathF.Round(d);
-                _yawRate += (d * 2 * MathF.PI / simDt - _yawRate) * (1 - MathF.Exp(-simDt / 0.10f));
-            }
-            else if (_lastSimUs != 0) simHitch = true;
+            float d = t.Heading - _lastHeading;
+            d -= MathF.Round(d);
+            _yawRate += (d * 2 * MathF.PI / frame.SimDt - _yawRate) * (1 - MathF.Exp(-frame.SimDt / 0.10f));
             _lastHeading = t.Heading;
-            _lastSimUs = t.PausedSimulationTimeUs;
+        }
+        else if (frame.Hitch || !_hasHeading)
+        {
+            _lastHeading = t.Heading;
+            _hasHeading = true;
         }
 
         float h = t.Heading * 2 * MathF.PI;
@@ -575,7 +570,7 @@ internal sealed class Autopilot : IDisposable
         float rawSlip = t.Speed > 3f && -t.LinVelZ > 2f
             ? Math.Clamp(MathF.Atan2(t.LinVelX, -t.LinVelZ), -0.18f, 0.18f) * Math.Clamp((t.Speed - 3f) / 3f, 0f, 1f)
             : 0f;
-        if (newFrame && simDt > 0) _slipAngle += (rawSlip - _slipAngle) * (1f - MathF.Exp(-simDt / 0.06f));
+        if (frame.ControllerDt > 0) _slipAngle += (rawSlip - _slipAngle) * (1f - MathF.Exp(-frame.ControllerDt / 0.06f));
         else if (t.Speed <= 3f) _slipAngle = 0f;
 
         float playerWheel = t.InputSteering - t.SentSteering;       // input.steering includes what we sent
@@ -693,8 +688,8 @@ internal sealed class Autopilot : IDisposable
             }
         }
 
-        // Freeze lane-keeper integration on duplicate/frozen telemetry frames so brief game hitches don't advance controllers on stale data.
-        _out = _keeper.Update(position, (float)t.PosY, forward, t.Speed, newFrame ? dt : 0f, _yawRate, t.EffectiveSteering, learnDt: newFrame ? simDt : 0f, slipAngle: _slipAngle, allowLaneEnd: _takeOverStopping);
+        // Advance lane keeping by elapsed game time on new frames only, freezing across duplicate frames and hitches.
+        _out = _keeper.Update(position, (float)t.PosY, forward, t.Speed, frame.ControllerDt, _yawRate, t.EffectiveSteering, learnDt: frame.ControllerDt, slipAngle: _slipAngle, allowLaneEnd: _takeOverStopping);
 
         // Navigation: the plan to the destination guides forks only on highways (Navigate on Autopilot is highway-only).
         var plan = _noaEnabled ? _nav.Plan : null;
@@ -1065,8 +1060,8 @@ internal sealed class Autopilot : IDisposable
             _speedOffset = _cruise.SetSpeed - _speedBase;
             _throttleOverride = !_takeOverStopping && now < _throttleOverrideUntil;
             _cruise.TimeGap = Settings.Current.TimeGap;
-            _speedOut = _cruise.Update(t.Speed, dt, _keeper.Route, _out.S, _picture.Lead, _throttleOverride || t.CruiseControl > 0.5f,
-                speedDt: simHitch ? float.NaN : newFrame ? simDt : 0f, stopDistance: stopDistance, forceStop: _takeOverStopping);
+            _speedOut = _cruise.Update(t.Speed, frame.ControllerDt, _keeper.Route, _out.S, _picture.Lead, _throttleOverride || t.CruiseControl > 0.5f,
+                speedDt: frame.SpeedDt, stopDistance: stopDistance, forceStop: _takeOverStopping);
             _throttleCommand = _speedOut.Throttle; _brakeCommand = _speedOut.Brake;
         }
         else { _throttleCommand = _brakeCommand = 0; _throttleOverride = false; _speedOut = default; }

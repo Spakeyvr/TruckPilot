@@ -74,6 +74,28 @@ internal static class LaneSimCommand
             ok &= stop;
             Console.WriteLine($"{(stop ? "PASS" : "FAIL")}  stopping behind a standing car seen at 160 m: stops {q.EndGap:0.0} m behind it (smallest gap {q.MinGap:0.0} m), max brake {q.MaxBrake:0.00}, end speed {q.EndSpeed * 3.6f:0.0} km/h, ended: {q.Ended ?? "time up"}");
         }
+        {
+            // Regression test (A1): 100 Hz control loop fed by game frames at 30, 60 and 144 fps.
+            // Lane changes must stay at 5.5 s +/- 0.3 s and brake build-up must agree across frame rates within one frame.
+            float[] rates = [30f, 60f, 144f];
+            float[] brakeTimes = new float[rates.Length];
+            for (int i = 0; i < rates.Length; i++)
+            {
+                float fps = rates[i];
+                var r = LaneKeepSim.Run(lanes, start, height, heading, kmh / 3.6f, 70f, 0.3f, laneChanges: [(20f, -1), (40f, 1)], gameFps: fps);
+                bool lcOk = r.Ended == null && r.MaxOffset < 0.6f && r.LaneChangeDurations.Count == 2
+                            && r.LaneChangeDurations.All(d => MathF.Abs(d - 5.5f) <= 0.3f);
+                brakeTimes[i] = LaneKeepSim.MeasureBrakeBuildUp(fps);
+                ok &= lcOk && float.IsFinite(brakeTimes[i]);
+                string durs = string.Join(", ", r.LaneChangeDurations.Select(d => $"{d:0.00}s"));
+                Console.WriteLine($"{(lcOk ? "PASS" : "FAIL")}  100 Hz loop at {fps,3:0} fps: lane changes [{durs}], max offset {r.MaxOffset:0.00} m, brake build-up {brakeTimes[i] * 1000:0} ms, ended: {r.Ended ?? "time up"}");
+            }
+            float spread = brakeTimes.Max() - brakeTimes.Min();
+            float oneFrame = 1f / rates.Min();
+            bool brakeOk = brakeTimes.All(float.IsFinite) && spread <= oneFrame;
+            ok &= brakeOk;
+            Console.WriteLine($"{(brakeOk ? "PASS" : "FAIL")}  brake build-up spread across 30/60/144 fps: {spread * 1000:0} ms (limit {oneFrame * 1000:0} ms)");
+        }
         if (first != null)
         {
             Console.WriteLine("largest offset per 20 s of the first drive:");

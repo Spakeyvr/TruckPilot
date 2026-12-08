@@ -97,11 +97,11 @@ public sealed class SpeedKeeper
     /// <param name="forceStop">True during active Take Over stopping: decelerates firmly to 0 m/s and holds the brake until the driver takes over.</param>
     public SpeedOutput Update(float speed, float dt, LaneRoute? route, float s, LeadVehicle? lead = null, bool throttleOverride = false, float speedDt = -1f, float? stopDistance = null, bool forceStop = false)
     {
-        dt = Math.Clamp(dt, 0.001f, 0.05f);
+        float stepDt = float.IsFinite(dt) && dt > 0f ? Math.Clamp(dt, 0f, 0.1f) : 0f;
         if (!_started || float.IsNaN(speedDt)) { _lastSpeed = speed; _started = true; }
         else
         {
-            float accDt = speedDt < 0 ? dt : speedDt;
+            float accDt = speedDt < 0f ? stepDt : speedDt;
             if (accDt > 0.0005f)
             {
                 _acceleration += ((speed - _lastSpeed) / accDt - _acceleration) * (1 - MathF.Exp(-accDt / 0.3f));
@@ -193,8 +193,9 @@ public sealed class SpeedKeeper
         }
 
         // 4. The pedals.
-        bool stepActive = speedDt < 0 || speedDt > 0.0005f;
-        float pedalDt = stepActive ? dt : 0f;
+        // speedDt < 0 means caller didn't supply a separate game-frame delta (e.g. offline sim), so use dt;
+        // 0 means duplicate frame and NaN means hitch, both of which freeze pedal integration.
+        float pedalDt = speedDt < 0f ? stepDt : (speedDt > 0.0005f ? Math.Clamp(speedDt, 0f, 0.1f) : 0f);
         // Brake only when clearly more is wanted than lifting off gives, and stay on it until that is over.
         _braking = wanted < (_braking ? -(CoastDeceleration + 0.05f) : -(CoastDeceleration + 0.25f));
         float throttle = 0, brake = 0;

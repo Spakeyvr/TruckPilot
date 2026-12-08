@@ -11,7 +11,7 @@ A Tesla-style driver-assistance (ADAS) app and driving visualization for **Euro 
 - **Lane Keeping (`LaneKeeper`)** — Reads the road network directly from your installed ETS2 map archives (`base_map.scs`, `def.scs`, and `dlc_*.scs`), including prefab junction curves, smooth road-offset transitions at motorway tunnels, and unmarked/dirt road detection (disallows engaging on roads with no lane lines while continuing smoothly if already engaged).
 - **Adaptive Cruise & Curve Speed Control (`SpeedKeeper`)** — Follows road speed limits with a configurable offset, slows smoothly for curves and exit ramps, keeps a configurable time gap (`1.6 s`, `2.2 s`, or `3.0 s`) behind traffic down to a full stop, and lets the accelerator temporarily override speed without disengaging.
 - **Lane Changes** — Using the game's blinkers changes one lane smoothly when clear, checking adjacent traffic (including full trailer length) and aborting early if another vehicle cuts into the target lane.
-- **Highway-Only Navigate on Autopilot** — Reads your active job destination from the game plugin, plans a lane-level route across the map, takes motorway forks/exits, and performs automatic motorway lane changes when enabled. Always engages in normal Autopilot first and smoothly transitions into Navigate on Autopilot on highways.
+- **Highway-Only Navigate on Autopilot** — Follows any route set in the game's GPS (jobs, pickups, fuel/service stops, and custom map waypoints), falling back to the active job from the game plugin on other game versions. Plans a lane-level route across the map, takes motorway forks/exits, and performs automatic motorway lane changes when enabled. Always engages in normal Autopilot first and smoothly transitions into Navigate on Autopilot on highways.
 - **Driver-Assistance Display (`DriveView`)** — Clean dark/light 3D driving view featuring:
   - Smoothly animated merge/split transition between two blue lane lines (Autopilot) and the single centered blue path planner (Navigate on Autopilot)
   - Dashed blue crossing line and target-lane highlight during lane changes
@@ -28,7 +28,7 @@ A Tesla-style driver-assistance (ADAS) app and driving visualization for **Euro 
 - **OS:** Windows 10 / 11 (x64)
 - **Game:** Euro Truck Simulator 2 (singleplayer)
   - Map format version `907` (ETS2 1.59–1.62)
-  - AI traffic memory reader verified on **ETS2 1.62.x** (strictly read-only via `ReadProcessMemory`; on other game versions traffic detection disables itself safely and the rest of the app still runs)
+  - AI traffic and GPS memory readers verified on **ETS2 1.62.x** (strictly read-only via `ReadProcessMemory`; on other game versions traffic detection disables itself safely and navigation falls back to the active job)
 - **To build from source:**
   - [.NET 10 SDK](https://dotnet.microsoft.com/)
   - [CMake](https://cmake.org/) + Visual Studio C++ Build Tools (x64)
@@ -44,6 +44,8 @@ powershell -ExecutionPolicy Bypass -File tools\build-installer.ps1
 ```
 
 This builds `plugin\build\Release\truckpilot.dll`, embeds it inside a single self-contained `dist\TruckPilot-Setup.exe` (~50 MB, no .NET runtime required for end users), and lets you install to `%LOCALAPPDATA%\Programs\TruckPilot` with a guided first-run setup that copies the SDK plugin into ETS2.
+
+> **Note:** `TruckPilot-Setup.exe` is not code-signed, so Windows SmartScreen may show a warning on first run.
 
 ### Run directly while developing
 
@@ -98,7 +100,7 @@ plugin/                    C++ SCS SDK plugin (truckpilot.dll): telemetry -> sha
 app/TruckPilot.Ipc/        Shared-memory structs and seqlock readers/writers
 app/TruckPilot.Map/        ETS2 .scs HashFS archive reader, sector/road/prefab parser, lane map & router
 app/TruckPilot.Core/       LaneRoute, LaneKeeper, SpeedKeeper, TrafficLogic, offline simulation
-app/TruckPilot.Traffic/    Read-only ETS2 AI traffic reader (ReadProcessMemory)
+app/TruckPilot.Traffic/    Read-only ETS2 AI traffic and GPS memory readers (ReadProcessMemory)
 app/TruckPilot.App/        WinForms app (sidebar, settings, setup/installer), 3D DriveView, Autopilot loop, FFB wheel, sounds
 app/TruckPilot.Spike/      Early console test harness for the plugin
 tools/TruckPilot.MapTool/  Map diagnostics, offline lane-sim, navigation checks, and PNG map renderer
@@ -129,9 +131,10 @@ While driving, TruckPilot records telemetry and controller data locally to `%LOC
 
 - **Singleplayer only** — Designed for offline singleplayer ETS2; not intended for TruckersMP or multiplayer convoys.
 - **No traffic lights, stop signs, or parked vehicles** — Does not stop for red lights or stop signs; in cities and at intersections you are expected to steer manually.
-- **Game version dependency for AI traffic** — Because the SCS Telemetry SDK does not expose AI traffic, `TrafficReader` uses a read-only memory signature checked against ETS2 `1.62.x`. Future ETS2 updates may require updating the signature/offsets in `app/TruckPilot.Traffic/TrafficReader.cs`.
+- **Game version dependency for AI traffic and GPS** — Because the SCS Telemetry SDK does not expose AI traffic or GPS routes, `TrafficReader` and `GpsReader` use read-only memory signatures checked against ETS2 `1.62.x`. On other game versions traffic detection disables itself safely and navigation falls back to the active job. Future ETS2 updates may require updating the signatures/offsets in `app/TruckPilot.Traffic/`.
 - **DirectInput FFB exclusivity** — Controlling a force-feedback wheel requires DirectInput Exclusive mode, which causes ETS2 to drop its own FFB until you adjust an FFB slider in ETS2's Controls menu or restart the game. You can disable the wheel motor (`F9` or **General → Wheel motor on at start**) if you prefer to keep ETS2's native FFB.
-- **Active job required for Navigate on Autopilot** — Custom map waypoints without an active job and ferry crossings are not routed yet.
+- **Ferry crossings** — Routes across ferry crossings are not routed yet.
+- **Map mods and DLCs** — Map mods such as ProMods are not supported, because TruckPilot reads the base game archives and would steer by the original roads. Map DLCs are untested.
 
 ---
 

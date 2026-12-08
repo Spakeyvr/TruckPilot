@@ -190,6 +190,8 @@ internal sealed class DriveSurface : Control
         ThemeChanged();
     }
 
+    public void Detach() { _view = null; _autopilot = null; _showSpinner = false; Invalidate(); }
+
     public void Waiting(string message, string detail = "", bool spinner = false) { _message = message; _detail = detail; _showSpinner = spinner; Invalidate(); }
 
     private void ThemeChanged()
@@ -274,6 +276,7 @@ internal sealed class MainForm : Form
     private Autopilot? _autopilot;
     private DriveView? _view;
     private bool _loading;
+    private bool _loadFailed;
     private string? _loadedFrom;
     private readonly System.Windows.Forms.Timer _frame = new() { Interval = 16 }, _slow = new() { Interval = 1000 };
     private bool _fullscreen;
@@ -403,10 +406,12 @@ internal sealed class MainForm : Form
     private void StartLoading()
     {
         string? dir = GameFolder.Find();
-        if (dir == null) { _drive.Waiting("Euro Truck Simulator 2 not found", "Choose the game's folder under General.", spinner: false); return; }
+        if (dir == null) { _loadFailed = false; _drive.Waiting("Euro Truck Simulator 2 not found", "Choose the game's folder under General.", spinner: false); return; }
         if (_loading || dir == _loadedFrom) return;
         _loading = true;
+        _loadFailed = false;
         _drive.Waiting("Loading the map", "Reading the roads from the game's files. This takes a few seconds.", spinner: true);
+        SlowTick();
         var thread = new Thread(() =>
         {
             try
@@ -415,20 +420,48 @@ internal sealed class MainForm : Form
                 gameMap.LoadGame(dir);
                 LaneMap lanes;
                 using (var defs = new GameDefs(dir)) lanes = new LaneMap(gameMap, defs);
+                if (ValidateLoadedMap(gameMap, lanes) is string problem)
+                {
+                    UiPost(() => LoadFailed(problem));
+                    return;
+                }
                 UiPost(() => Loaded(dir, lanes));
             }
             catch (Exception ex)
             {
-                UiPost(() => { _loading = false; _drive.Waiting("Could not read the map", ex.Message, spinner: false); });
+                UiPost(() => LoadFailed(ex.Message));
             }
         }) { IsBackground = true, Name = "map loading" };
         thread.Start();
+    }
+
+    internal static string? ValidateLoadedMap(GameMap gameMap, LaneMap lanes)
+    {
+        int totalSectors = gameMap.Sectors.Count + gameMap.Failures.Count;
+        bool tooManyFailures = totalSectors > 0 && gameMap.Failures.Count * 20 > totalSectors; // > 5%
+        if (lanes.Lanes.Count == 0 || tooManyFailures)
+            return "This version of Euro Truck Simulator 2 isn't supported yet. Check for a TruckPilot update.";
+        return null;
+    }
+
+    private void LoadFailed(string detail)
+    {
+        if (IsDisposed || Disposing) return;
+        _loading = false;
+        _loadFailed = true;
+        _loadedFrom = null;
+        _drive.Detach();
+        _autopilot?.Dispose(); _autopilot = null;
+        _view?.Dispose(); _view = null;
+        _drive.Waiting("Could not read the map", detail, spinner: false);
+        SlowTick();
     }
 
     private void Loaded(string dir, LaneMap lanes)
     {
         if (IsDisposed || Disposing) return;
         _loading = false;
+        _loadFailed = false;
         _loadedFrom = dir;
         _autopilot?.Dispose();
         _view?.Dispose();
@@ -443,6 +476,7 @@ internal sealed class MainForm : Form
         var c = Theme.C;
         string? game = GameFolder.Find();
         if (game == null) _sidebar.SetStatus("Game not found", c.Bad);
+        else if (_loadFailed) _sidebar.SetStatus("Could not read the map", c.Bad);
         else if (_autopilot == null) _sidebar.SetStatus("Loading the map", c.SubText);
         else
         {

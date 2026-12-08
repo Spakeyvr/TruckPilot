@@ -394,4 +394,110 @@ public sealed class RoutePlan
         }
         return new Destination(company, city, where / found, targets.ToArray());
     }
+
+    /// <summary>
+    /// Resolves any ETS2 map node (from the in-game GPS navigator — custom waypoint, pickup company before
+    /// attaching a trailer, gas station, garage, or job destination) into a <see cref="Destination"/>.
+    /// If the node belongs to a company depot, reuses that company's depot entrance lanes and identity.
+    /// </summary>
+    public static Destination? FindAtNode(LaneGraph graph, ulong nodeUid, Vector3 fallbackPos, string fallbackLabel = "GPS destination")
+    {
+        var map = graph.Map;
+        // 1. Check whether this node belongs directly to a company depot (either its company node or one of its prefab's nodes).
+        foreach (var item in map.Source.Companies)
+        {
+            bool hit = item.NodeUid == nodeUid;
+            if (!hit && map.PrefabsByUid.TryGetValue(item.PrefabUid, out var pf))
+                hit = Array.IndexOf(pf.NodeUids, nodeUid) >= 0;
+            if (hit)
+            {
+                var depot = Find(graph, Token.ToString(item.Company), Token.ToString(item.City));
+                if (depot != null) return depot;
+            }
+        }
+
+        // 2. General map node or world point: find the drivable lanes touching this node or passing closest to it.
+        Vector3 spot = map.Source.Nodes.TryGetValue(nodeUid, out var node) ? node.Position : fallbackPos;
+        var sp = new Vector2(spot.X, spot.Z);
+        var targets = new HashSet<int>();
+
+        // If the node is part of a prefab (service, fuel station, garage, rest stop, toll, intersection), include its lanes first.
+        if (node != null)
+        {
+            foreach (ulong itemUid in (ReadOnlySpan<ulong>)[node.BackwardItemUid, node.ForwardItemUid])
+            {
+                if (itemUid != 0 && map.PrefabsByUid.TryGetValue(itemUid, out var pf))
+                {
+                    foreach (var l in map.LanesOf(pf))
+                        if (l.Drivable && graph.Prev[l.Index].Length > 0) targets.Add(l.Index);
+                }
+            }
+        }
+
+        // Otherwise pick the closest drivable lanes passing near the pin (first tight 25 m, widening to 140 m for off-road pins).
+        if (targets.Count == 0)
+        {
+            foreach (float radius in (ReadOnlySpan<float>)[25f, 140f])
+            {
+                var near = new List<(int Lane, float D)>();
+                foreach (var l in map.LanesNear(sp.X, sp.Y, radius))
+                {
+                    if (!l.Drivable || graph.Prev[l.Index].Length == 0) continue;
+                    float d = float.MaxValue, hAtClosest = l.Heights[0];
+                    for (int k = 0; k + 1 < l.Points.Length; k++)
+                    {
+                        var ab = l.Points[k + 1] - l.Points[k];
+                        float len2 = ab.LengthSquared();
+                        if (len2 < 1e-6f) continue;
+                        float u = Math.Clamp(Vector2.Dot(sp - l.Points[k], ab) / len2, 0, 1);
+                        float dk = Vector2.Distance(sp, l.Points[k] + ab * u);
+                        if (dk < d) { d = dk; hAtClosest = l.Heights[k] + (l.Heights[k + 1] - l.Heights[k]) * u; }
+                    }
+                    if (d < radius && MathF.Abs(hAtClosest - spot.Y) < 8f) near.Add((l.Index, d));
+                }
+                if (near.Count == 0) continue;
+                float best = near.Min(x => x.D);
+                float margin = radius <= 30f ? 8f : 14f;
+                foreach (var (ln, d) in near) if (d <= best + margin) targets.Add(ln);
+                break;
+            }
+        }
+
+        if (targets.Count == 0) return null;
+        foreach (int ln in targets.ToArray())
+        {
+            for (int k = graph.Left[ln]; k >= 0 && targets.Add(k); k = graph.Left[k]) { }
+            for (int k = graph.Right[ln]; k >= 0 && targets.Add(k); k = graph.Right[k]) { }
+        }
+
+        // Try to label with the nearest city within 2 km if no company matched.
+        string city = "";
+        float bestCityDist = 2000f;
+        foreach (var c in map.Source.Companies)
+        {
+            if (!map.Source.Nodes.TryGetValue(c.NodeUid, out var cn)) continue;
+            float d = Vector2.Distance(sp, new Vector2(cn.Position.X, cn.Position.Z));
+            if (d < bestCityDist) { bestCityDist = d; city = Token.ToString(c.City); }
+        }
+        return new Destination(fallbackLabel, city, sp, targets.ToArray());
+    }
+
+    /// <summary>Fallback for special-transport jobs that have a destination city but no company id.</summary>
+    public static Destination? FindCity(LaneGraph graph, string city)
+    {
+        var map = graph.Map;
+        ulong t;
+        try { t = Token.FromString(city); } catch (ArgumentException) { return null; }
+        var targets = new HashSet<int>();
+        var where = Vector2.Zero; int found = 0;
+        foreach (var item in map.Source.Companies)
+        {
+            if (item.City != t) continue;
+            var d = Find(graph, Token.ToString(item.Company), city);
+            if (d == null) continue;
+            where += d.Position; found++;
+            foreach (int ln in d.TargetLanes) targets.Add(ln);
+        }
+        return found > 0 && targets.Count > 0 ? new Destination("", city, where / found, targets.ToArray()) : null;
+    }
 }

@@ -363,12 +363,11 @@ internal sealed class DriveView(LaneMap map) : IDisposable
                 .OrderBy(i => road.Slots[i].Offset)
                 .ToList();
             if (ordered.Count == 0 || Weights(road.Points, road.Heights) is not float[] w) continue;
-            bool lowConfidence = !road.HasLaneLines;
-            void Line(float startLat, float endLat, bool dashed) =>
+            void Line(float startLat, float endLat, bool dashed, bool lowConfidence) =>
                 marks.Add(new Strip { P = road.Offset(startLat, endLat), H = road.Heights, W = w, Dashed = dashed, LowConfidence = lowConfidence });
             int first = ordered[0], last = ordered[^1];
-            Line(road.StartOffset(first) - road.Slots[first].Width / 2, road.Slots[first].Offset - road.Slots[first].Width / 2, false);
-            Line(road.StartOffset(last) + road.Slots[last].Width / 2, road.Slots[last].Offset + road.Slots[last].Width / 2, false);
+            Line(road.StartOffset(first) - road.Slots[first].Width / 2, road.Slots[first].Offset - road.Slots[first].Width / 2, false, !road.SlotMarked(first));
+            Line(road.StartOffset(last) + road.Slots[last].Width / 2, road.Slots[last].Offset + road.Slots[last].Width / 2, false, !road.SlotMarked(last));
             for (int i = 0; i + 1 < ordered.Count; i++)
             {
                 int a = ordered[i], b = ordered[i + 1];
@@ -377,10 +376,10 @@ internal sealed class DriveView(LaneMap map) : IDisposable
                 float endA = road.Slots[a].Offset, endB = road.Slots[b].Offset;
                 if (endB - endA > halfA + halfB + 0.3f || startB - startA > halfA + halfB + 0.3f)
                 {
-                    Line(startA + halfA, endA + halfA, false);
-                    Line(startB - halfB, endB - halfB, false);
+                    Line(startA + halfA, endA + halfA, false, !road.SlotMarked(a));
+                    Line(startB - halfB, endB - halfB, false, !road.SlotMarked(b));
                 }
-                else Line((startA + startB) / 2, (endA + endB) / 2, road.Slots[a].WithItem == road.Slots[b].WithItem);
+                else Line((startA + startB) / 2, (endA + endB) / 2, road.Slots[a].WithItem == road.Slots[b].WithItem, !road.SlotMarked(a) && !road.SlotMarked(b));
             }
         }
 
@@ -388,9 +387,11 @@ internal sealed class DriveView(LaneMap map) : IDisposable
         foreach (var prefab in prefabs)
         {
             // from all of the junction's paths, not only those near the truck now: the lines are kept for the junction
-            if (!_prefabMarks.TryGetValue(prefab, out var lines)) _prefabMarks[prefab] = lines = JunctionLines(map.LanesOf(prefab).Where(l => l.Drivable).ToList());
+            var prefabLanes = map.LanesOf(prefab);
+            bool prefabLowConf = prefabLanes.Count > 0 && !prefabLanes[0].HasLaneLines;
+            if (!_prefabMarks.TryGetValue(prefab, out var lines)) _prefabMarks[prefab] = lines = JunctionLines(prefabLanes.Where(l => l.Drivable).ToList());
             foreach (var line in lines)
-                if (Weights(line.P, line.H) is float[] w) marks.Add(new Strip { P = line.P, H = line.H, W = w, Dashed = line.Dashed });
+                if (Weights(line.P, line.H) is float[] w) marks.Add(new Strip { P = line.P, H = line.H, W = w, Dashed = line.Dashed, LowConfidence = prefabLowConf });
         }
         _marks = marks;
         Debug = $"corridor {corridor.Length} pts h {corridorHeights.Min():0.0}..{corridorHeights.Max():0.0}, prefabs {prefabs.Count}, prefab lines {prefabs.Sum(k => _prefabMarks[k].Count)}, marks {marks.Count}";
@@ -1292,7 +1293,8 @@ internal sealed class DriveView(LaneMap map) : IDisposable
 
         // Speed, top center; under it what is holding the speed down, if anything
         g.DrawString($"{MathF.Abs(s.Speed) * 3.6f:0}", huge, white, width / 2f, 14f * sc, _centerFmt);
-        string unit = !s.Engaged ? "km/h" : s.ThrottleOverride ? "km/h  ·  accelerator" : s.Limiter == TruckPilot.Core.SpeedLimiter.Curve ? "km/h  ·  slowing for a curve"
+        string unit = !s.Engaged ? "km/h" : s.ThrottleOverride ? "km/h  ·  accelerator" : s.Limiter == TruckPilot.Core.SpeedLimiter.Stop ? "km/h  ·  slowing for intersection"
+            : s.Limiter == TruckPilot.Core.SpeedLimiter.Curve ? "km/h  ·  slowing for a curve"
             : s.Limiter == TruckPilot.Core.SpeedLimiter.Vehicle ? "km/h  ·  following" : "km/h";
         g.DrawString(unit, small, dim, width / 2f, 84f * sc, _centerFmt);
 

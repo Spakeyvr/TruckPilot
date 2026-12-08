@@ -42,18 +42,18 @@ public sealed class LaneKeeper(LaneMap map)
     /// </summary>
     public float SteeringGain = 0.188f;
     public bool LearnSteeringGain = true;
-    /// <summary>How fast the truck returns to the lane center, rad/s (0.8 = settles in about 5 s).</summary>
-    public float Stiffness = 0.8f;
+    /// <summary>How fast the truck returns to the lane center, rad/s (0.85 = settles smoothly without spiking lateral acceleration on exit ramps).</summary>
+    public float Stiffness = 0.85f;
     public float Damping = 1.0f;
     /// <summary>Strength of the term that removes a steady offset, relative to the spring.</summary>
-    public float IntegralRatio = 0.25f;
+    public float IntegralRatio = 0.28f;
     /// <summary>The lane's curvature is read this many seconds ahead, to make up for steering and vehicle lag.</summary>
-    public float PreviewSeconds = 0.3f;
+    public float PreviewSeconds = 0.30f;
     public float MaxLateralAcceleration = 4.5f;     // m/s^2, comfort and rollover limit for the commanded curve
     public float MaxSteering = 0.85f;
     public float MaxSteeringRate = 0.45f;           // per second at highway speed (smooth, no sudden wheel flicks)
     public float LowSpeedMaxSteeringRate = 1.1f;    // per second at <= 10 m/s for tight turns & roundabouts
-    private const float EngageRampSeconds = 1.2f;   // gently ramps steering authority & rate on engage so the wheel glides smoothly to center
+    private const float EngageRampSeconds = 0.75f;  // gently ramps steering authority & rate on engage so the wheel glides smoothly to center without drifting wide
     private const float Backlash = 0.0005f;         // ignores changes smaller than this, so noise can't dither the wheel
 
     /// <summary>Beyond these the truck is not "in the lane" any more: lane keeping must not engage, and hands back if engaged.</summary>
@@ -216,7 +216,8 @@ public sealed class LaneKeeper(LaneMap map)
     /// <param name="dt">Seconds since the last call.</param>
     /// <param name="yawRate">Measured turn rate, rad/s, positive = turning left.</param>
     /// <param name="totalSteering">Steering the truck is getting right now (driver's wheel plus ours), positive = left.</param>
-    public LaneKeepOutput Update(Vector2 position, float height, Vector2 forward, float speed, float dt, float yawRate = 0, float totalSteering = 0, float learnDt = -1f)
+    /// <param name="slipAngle">Velocity direction minus chassis heading, rad (+ = moving right of nose). Removes wheelbase/tire slip drift in curves.</param>
+    public LaneKeepOutput Update(Vector2 position, float height, Vector2 forward, float speed, float dt, float yawRate = 0, float totalSteering = 0, float learnDt = -1f, float slipAngle = 0f, bool allowLaneEnd = false)
     {
         // While engaged the truck sticks to its route. While not, the route follows wherever the driver goes.
         RoutePose? pose = Route?.Track(position, forward);
@@ -249,7 +250,8 @@ public sealed class LaneKeeper(LaneMap map)
         float progress = changing != 0 ? Math.Clamp(_changeTime / MathF.Max(0.5f, _changeDuration), 0, 1) : 0;
         if (changing != 0 && progress >= 1) { if (!_abortingChange) _completedChange = changing; _changeDirection = 0; _abortingChange = false; _changeOriginLane = null; }
         float error = p.Offset - reference;                 // distance from where the truck should be right now
-        float angle = p.Angle - referenceRate / vGain;      // and how far it points away from where it should point
+        float slip = float.IsFinite(slipAngle) ? Math.Clamp(slipAngle, -0.18f, 0.18f) : 0f;
+        float angle = p.Angle + slip - referenceRate / vGain; // actual travel direction away from where it should go
         if (!float.IsFinite(error) || !float.IsFinite(angle) || !float.IsFinite(curvature))
         {
             if (Engaged) Disengage("lost the lane");
@@ -261,7 +263,7 @@ public sealed class LaneKeeper(LaneMap map)
         {
             if (MathF.Abs(error) > MaxOffset) Disengage("too far from the lane center");
             else if (MathF.Abs(angle) > MaxAngle) Disengage("pointing away from the lane");
-            else if (ahead < MathF.Max(15f, v * 1.5f)) Disengage("the lane ends");
+            else if (!allowLaneEnd && ahead < MathF.Max(15f, v * 1.5f)) Disengage("the lane ends");
         }
         if (!Engaged) return new LaneKeepOutput(true, p.Offset, p.Angle, curvature, 0, ahead, p.Lane) { S = p.S };
 
@@ -275,8 +277,8 @@ public sealed class LaneKeeper(LaneMap map)
         float k1 = Stiffness * Stiffness / (vGain * vGain);
         float k2 = 2 * Damping * Stiffness / vGain;
         float ki = IntegralRatio * Stiffness * k1;
-        // Gently ramp lateral centering gain right after engaging so an off-center engage glides smoothly instead of flicking the wheel.
-        float centerScale = 0.35f + 0.65f * engageEase;
+        // Gently ramp lateral centering gain right after engaging so an off-center engage glides smoothly without drifting wide.
+        float centerScale = 0.55f + 0.45f * engageEase;
         float maxCurvature = MaxLateralAcceleration / (vGain * vGain);
         float rawUnsat = _curvFiltered - referenceAcceleration / (vGain * vGain) + k1 * centerScale * error + k2 * angle + ki * _integral;
         bool saturated = MathF.Abs(rawUnsat) >= maxCurvature || MathF.Abs(rawUnsat / SteeringGain) >= MaxSteering;
@@ -291,8 +293,8 @@ public sealed class LaneKeeper(LaneMap map)
 
         float target = Math.Clamp(_steering, raw - Backlash, raw + Backlash);
         float normalRate = LowSpeedMaxSteeringRate + (MaxSteeringRate - LowSpeedMaxSteeringRate) * Math.Clamp((v - 10f) / 10f, 0f, 1f);
-        // Start with a calm slew rate on engage (~0.10/s = ~45 deg/s) and smoothly open up to full rate over 1.2 s.
-        float rateLimit = 0.10f + (normalRate - 0.10f) * engageEase;
+        // Start with a calm slew rate on engage and smoothly open up to full rate over EngageRampSeconds.
+        float rateLimit = 0.22f + (normalRate - 0.22f) * engageEase;
         float maxStep = rateLimit * stepDt;
         _steering += Math.Clamp(target - _steering, -maxStep, maxStep);
         if (!float.IsFinite(_steering)) _steering = 0f;
@@ -322,8 +324,8 @@ public sealed class LaneKeeper(LaneMap map)
         _yFiltered += (yawRate - _yFiltered) * a;
         if (MathF.Abs(_xFiltered) >= 0.12f)                 // less than about 0.03 deg/s per unit: not turning enough
         {
-            const double prior = 0.05;
-            double forget = Math.Exp(-dt / 30.0);
+            const double prior = 0.015;
+            double forget = Math.Exp(-dt / 15.0);
             double x2 = _xFiltered * _xFiltered * dt;
             double xy = _xFiltered * _yFiltered * dt;
             if (hiW > 0.05f)

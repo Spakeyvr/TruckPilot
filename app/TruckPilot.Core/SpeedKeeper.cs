@@ -5,7 +5,7 @@ namespace TruckPilot.Core;
 /// <param name="Speed">Its speed along the road, m/s.</param>
 public readonly record struct LeadVehicle(float Gap, float Speed);
 
-public enum SpeedLimiter { SetSpeed, Curve, Vehicle }
+public enum SpeedLimiter { SetSpeed, Curve, Vehicle, Stop }
 
 /// <summary>What speed control wants this moment.</summary>
 /// <param name="Throttle">0..1, added to the driver's pedal.</param>
@@ -93,7 +93,9 @@ public sealed class SpeedKeeper
 
     /// <param name="throttleOverride">The driver is pressing the accelerator: never brake against it.</param>
     /// <param name="speedDt">Actual simulation delta for acceleration estimation (0 on duplicate frames, NaN after a hitch to resync without spiking).</param>
-    public SpeedOutput Update(float speed, float dt, LaneRoute? route, float s, LeadVehicle? lead = null, bool throttleOverride = false, float speedDt = -1f)
+    /// <param name="stopDistance">Optional distance (m) to a required stop (e.g. intersection turn ahead); null when not stopping.</param>
+    /// <param name="forceStop">True during active Take Over stopping: decelerates firmly to 0 m/s and holds the brake until the driver takes over.</param>
+    public SpeedOutput Update(float speed, float dt, LaneRoute? route, float s, LeadVehicle? lead = null, bool throttleOverride = false, float speedDt = -1f, float? stopDistance = null, bool forceStop = false)
     {
         dt = Math.Clamp(dt, 0.001f, 0.05f);
         if (!_started || float.IsNaN(speedDt)) { _lastSpeed = speed; _started = true; }
@@ -158,6 +160,38 @@ public sealed class SpeedKeeper
             if (follow < wanted) { wanted = follow; limiter = SpeedLimiter.Vehicle; target = MathF.Min(target, leadSpeed); }
         }
 
+        // 3b. Planned stop (approaching an intersection turn, or bringing the truck to a full stop while waiting for driver takeover).
+        if (stopDistance is float sd)
+        {
+            float room = MathF.Max(0f, sd);
+            float vPos = MathF.Max(0f, speed);
+            if (forceStop)
+            {
+                float stopWanted;
+                if (vPos < 0.35f) stopWanted = -2.5f;
+                else if (room <= 1.0f) stopWanted = -MathF.Min(MaxDeceleration, MathF.Max(2.8f, vPos * 1.4f));
+                else
+                {
+                    float needed = -(vPos * vPos) / (2f * room) * 1.15f;
+                    stopWanted = Math.Clamp(MathF.Min(needed, -1.6f), -MaxDeceleration, -0.8f);
+                }
+                if (stopWanted < wanted) { wanted = stopWanted; limiter = SpeedLimiter.Stop; target = 0f; }
+            }
+            else if (vPos > 0.5f)
+            {
+                float needed = room <= 1.0f ? -MaxDeceleration : -(vPos * vPos) / (2f * room) * 1.10f;
+                if (needed <= -1.3f)
+                {
+                    float approach = Math.Clamp(needed, -3.8f, -0.6f);
+                    if (approach < wanted) { wanted = approach; limiter = SpeedLimiter.Stop; target = 0f; }
+                }
+                else if (needed <= -0.8f)
+                {
+                    wanted = MathF.Min(wanted, 0f);
+                }
+            }
+        }
+
         // 4. The pedals.
         bool stepActive = speedDt < 0 || speedDt > 0.0005f;
         float pedalDt = stepActive ? dt : 0f;
@@ -182,13 +216,15 @@ public sealed class SpeedKeeper
             bool pushing = (throttle >= 1 && error > 0) || (throttle <= 0 && error < 0);
             if (pedalDt > 0 && near && !pushing) _hold = Math.Clamp(_hold + 0.04f * error * pedalDt / shape, 0.02f, 0.9f);
         }
-        // Standstill hold with hysteresis: stay braked behind stopped traffic until the lead clearly pulls away.
-        if (throttleOverride || speed >= 0.6f || (lead == null && wanted > 0.1f) || (lead != null && leadGap > StandstillGap + 1.5f && leadSpeedActual > 0.5f))
+        // Standstill hold with hysteresis: stay braked behind stopped traffic or during a takeover stop until released.
+        if (forceStop && speed < 0.5f)
+            _standstillHold = true;
+        else if (throttleOverride || speed >= 0.6f || (lead == null && !forceStop && wanted > 0.1f) || (lead != null && !forceStop && leadGap > StandstillGap + 1.5f && leadSpeedActual > 0.5f))
             _standstillHold = false;
         else if (speed < 0.3f && (wanted <= 0 || (lead != null && leadGap <= StandstillGap + 0.5f && leadSpeedActual < 0.5f)))
             _standstillHold = true;
-        if (_standstillHold) { brake = MathF.Max(brake, 0.35f); throttle = 0; }
-        if (throttleOverride) { brake = 0; throttle = 0; _brake = 0; }
+        if (_standstillHold) { brake = MathF.Max(brake, forceStop ? 0.48f : 0.35f); throttle = 0; }
+        if (throttleOverride && !forceStop) { brake = 0; throttle = 0; _brake = 0; }
 
         // no jerks, and never both pedals
         if (pedalDt > 0)

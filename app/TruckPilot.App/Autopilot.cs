@@ -130,9 +130,9 @@ internal sealed class Autopilot : IDisposable
     private bool _valid;
     private ulong _lastFrame;
     private double _lastFrameChange;
-    private float _lastHeading, _yawRate;
+    private float _lastHeading, _yawRate, _slipAngle;
     private ulong _lastSimUs;
-    private float _wheelAtEngage, _wheelFiltered, _wheelBaseline, _command;
+    private float _wheelAtEngage, _wheelAtTakeOver, _wheelFiltered, _wheelBaseline, _command;
     private float _steerAtEngage, _steerBaseline;
     private const float FadeSeconds = 0.25f;
     private const float TakeoverFadeSeconds = 0.10f;
@@ -141,18 +141,20 @@ internal sealed class Autopilot : IDisposable
     private Vector2[] _routePoints = [];
     private float[] _routeHeights = [];
     private float _routeStartS;
-    private int _overrideCount;
+    private int _overrideCount, _throttleTakeoverCount;
     private LaneKeepOutput _out;
     private string _message = "";
     private bool _warning;
     private double _messageAt;
-    private double _takeOverAt, _takeOverUntil;
+    private double _takeOverAt, _takeOverUntil, _takeOverLastAlarmAt;
+    private bool _takeOverStopping;
     private string _takeOverReason = "";
     private float _nagProgress, _nagOverdue;
     private int _handsOnTicks, _nagStage;
     private bool _nagRed;
     private double _nagStartedAt, _nagLastBeepAt;
     private Chime _pendingChime;
+    private bool _stopTakeOverAudio;
     private bool _toggleRequested, _killRequested;
     private int _signal, _signalHandled;         // blinker lever now, and the direction already dealt with while it stays on
     private bool _signalWaiting;
@@ -202,6 +204,7 @@ internal sealed class Autopilot : IDisposable
     // Navigate on Autopilot: follows the route to the job's destination and changes lanes for it by itself
     private readonly NavigationService _nav;
     private bool _noaEnabled = Settings.Current.NavigationOnStart;     // the navigation key switches it
+    private bool _lastNavSetting = Settings.Current.NavigationOnStart;
     /// <summary>While the Controls page waits for a new key, the bindings do nothing.</summary>
     public volatile bool HotkeysPaused;
     private RoutePlan? _planUsed;
@@ -223,8 +226,18 @@ internal sealed class Autopilot : IDisposable
         _keeper = new LaneKeeper(map);
         _nav = new NavigationService(map);
         _feed = _traffic.Latest;
+        Settings.Changed += OnSettingsChanged;
         _thread = new Thread(Loop) { IsBackground = true, Name = "control", Priority = ThreadPriority.AboveNormal };
         _thread.Start();
+    }
+
+    private void OnSettingsChanged()
+    {
+        bool want = Settings.Current.NavigationOnStart;
+        lock (_gate)
+        {
+            if (want != _lastNavSetting) { _lastNavSetting = want; _noaEnabled = want; }
+        }
     }
 
     public void RequestToggle() { lock (_gate) _toggleRequested = true; }
@@ -239,6 +252,9 @@ internal sealed class Autopilot : IDisposable
     /// <summary>Returns the chime to play since the last call, once.</summary>
     public Chime TakeChime() { lock (_gate) { var c = _pendingChime; _pendingChime = Chime.None; return c; } }
 
+    /// <summary>True once when active takeover/nag alarm audio should be silenced immediately.</summary>
+    public bool TakeStopAlerts() { lock (_gate) { bool s = _stopTakeOverAudio; _stopTakeOverAudio = false; return s; } }
+
     public DriveState Snapshot()
     {
         lock (_gate)
@@ -247,11 +263,12 @@ internal sealed class Autopilot : IDisposable
             double now = _clock.Elapsed.TotalSeconds;
             bool hasLaneLines = _out.Lane?.HasLaneLines ?? false;
             bool onHighway = _out.HasLane && _keeper.Route is LaneRoute rHw && rHw.IsHighwayAt(_out.S);
-            bool intersectionAhead = IntersectionTurnReason(35f, onHighway) != null;
+            bool intersectionAhead = UpcomingIntersectionTurnInfo(22f, onHighway) != null;
+            bool active = _keeper.Engaged || _takeOverStopping;
             var feed = _traffic.Latest;
             var state = new DriveState
             {
-                Connected = _valid, Paused = _valid && _t.Paused != 0, Engaged = _keeper.Engaged,
+                Connected = _valid, Paused = _valid && _t.Paused != 0, Engaged = active,
                 CanEngage = _valid && _t.Paused == 0 && _clock.Elapsed.TotalSeconds - _lastFrameChange < 0.5
                     && LaneKeeper.CanEngage(_out) && hasLaneLines && _t.Speed >= 3f && _t.Gear >= 0
                     && _t.InputDeviceActive != 0 && _t.ParkingBrake == 0 && _t.EngineEnabled != 0 && _brakeCount < 3 && !intersectionAhead,
@@ -271,14 +288,14 @@ internal sealed class Autopilot : IDisposable
                 TrafficSeq = feed.Seq, TrafficSimTime = feed.SimTimeSeconds,
                 Trailers = _valid ? _latestTrailers : [], TruckHook = _valid ? _truckHook : Vector3.Zero,
                 NavStatus = NavLine(), Maneuver = ManeuverLine(),
-                NoaOn = _keeper.Engaged && _noaActive,
+                NoaOn = _keeper.Engaged && !_takeOverStopping && _noaActive,
                 OnHighway = onHighway,
-                ShowPathPlanner = _keeper.Engaged && _noaActive,
-                TakeOverNow = now < _takeOverUntil && !_keeper.Engaged,
+                ShowPathPlanner = _keeper.Engaged && !_takeOverStopping && _noaActive,
+                TakeOverNow = _takeOverStopping || (now < _takeOverUntil && !_keeper.Engaged),
                 TakeOverReason = _takeOverReason,
                 TakeOverAgeSeconds = now - _takeOverAt,
-                NagStage = _keeper.Engaged ? _nagStage : 0,
-                NagRed = _keeper.Engaged && _nagRed,
+                NagStage = _keeper.Engaged && !_takeOverStopping ? _nagStage : 0,
+                NagRed = _keeper.Engaged && !_takeOverStopping && _nagRed,
                 NagAgeSeconds = _nagStage > 0 ? now - _nagStartedAt : 0,
             };
             if (_blockerId != 0)
@@ -374,8 +391,23 @@ internal sealed class Autopilot : IDisposable
     {
         _takeOverAt = now;
         _takeOverUntil = now + 5.0;
+        _takeOverLastAlarmAt = now;
         _takeOverReason = reason;
+        _wheelAtTakeOver = _wheelFiltered;
         Say($"TAKE OVER: {reason}", true, Chime.TakeOver);
+    }
+
+    private void DismissTakeOver()
+    {
+        bool hadAlert = _takeOverStopping || _takeOverUntil > 0;
+        _takeOverStopping = false;
+        _takeOverUntil = 0;
+        _takeOverReason = "";
+        if (hadAlert)
+        {
+            _stopTakeOverAudio = true;
+            if (_pendingChime is Chime.TakeOver or Chime.NagBeep) _pendingChime = Chime.None;
+        }
     }
 
     private void ClearEngagedAuxState()
@@ -395,16 +427,20 @@ internal sealed class Autopilot : IDisposable
         _nagRed = false;
     }
 
-    /// <summary>Returns a reason string if the truck is approaching a non-highway intersection where it must turn.</summary>
-    private string? IntersectionTurnReason(float lookahead, bool onHighway)
+    /// <summary>Returns the reason and distance (m) if the truck is approaching a non-highway intersection where it must turn.</summary>
+    private (string Reason, float Distance)? UpcomingIntersectionTurnInfo(float lookahead, bool onHighway)
     {
         if (!_out.HasLane) return null;
+        (string Reason, float Distance)? best = null;
         if (!onHighway && _planUsed != null && _advice.OnRoute && _advice.Maneuver != null
             && _advice.Maneuver.StartsWith("Turn ", StringComparison.Ordinal) && _advice.ManeuverIn < lookahead)
-            return $"{_advice.Maneuver} ahead — steer manually";
+            best = ($"{_advice.Maneuver} ahead — take over", _advice.ManeuverIn);
         if (_keeper.Route is LaneRoute rt && rt.UpcomingIntersectionTurn(_out.S, lookahead) is { Found: true } turn)
-            return $"Intersection {(turn.TurnSign < 0 ? "left" : "right")} turn ahead — steer manually";
-        return null;
+        {
+            if (best == null || turn.Distance < best.Value.Distance)
+                best = ($"Intersection {(turn.TurnSign < 0 ? "left" : "right")} turn ahead — take over", turn.Distance);
+        }
+        return best;
     }
 
     private bool IsGameOrSelfForeground()
@@ -504,10 +540,11 @@ internal sealed class Autopilot : IDisposable
 
         if (!_valid)
         {
-            if (_keeper.Engaged) { _keeper.Disengage("lost the game"); TriggerTakeOver(now, "Lost contact with the game"); }
+            if (_keeper.Engaged || _takeOverStopping) { _takeOverStopping = false; _keeper.Disengage("lost the game"); TriggerTakeOver(now, "Lost contact with the game"); }
             _out = default;
             _latestTrailers = [];
             _command = _throttleCommand = _brakeCommand = 0;
+            _slipAngle = 0;
             _wheel?.Release();
             return new TpControl { Enable = false };
         }
@@ -533,6 +570,14 @@ internal sealed class Autopilot : IDisposable
         float h = t.Heading * 2 * MathF.PI;
         var forward = new Vector2(-MathF.Sin(h), -MathF.Cos(h));
         var position = new Vector2((float)t.PosX, (float)t.PosZ);
+        // True travel-direction slip angle (velocity relative to chassis heading, + = moving right of nose).
+        // Compensates for the truck's reference point sitting ahead of the rear axle and tire slip in curves.
+        float rawSlip = t.Speed > 3f && -t.LinVelZ > 2f
+            ? Math.Clamp(MathF.Atan2(t.LinVelX, -t.LinVelZ), -0.18f, 0.18f) * Math.Clamp((t.Speed - 3f) / 3f, 0f, 1f)
+            : 0f;
+        if (newFrame && simDt > 0) _slipAngle += (rawSlip - _slipAngle) * (1f - MathF.Exp(-simDt / 0.06f));
+        else if (t.Speed <= 3f) _slipAngle = 0f;
+
         float playerWheel = t.InputSteering - t.SentSteering;       // input.steering includes what we sent
         _wheelFiltered += (playerWheel - _wheelFiltered) * (1 - MathF.Exp(-dt / 0.15f));
         float playerBrake = t.InputBrake - t.SentAbackward, playerThrottle = t.InputThrottle - t.SentAforward;     // the pedals alone, as with the wheel
@@ -545,11 +590,14 @@ internal sealed class Autopilot : IDisposable
         bool braking = _brakeCount >= 3;                                        // 30 ms
         float throttleMargin = MathF.Min(0.15f, 0.8f * MathF.Abs(_throttleCommand - _throttleBaseline));
         if (playerThrottle > PedalThreshold + throttleMargin) _throttleOverrideUntil = now + 0.3;
+        bool throttleTakeover = _takeOverStopping && playerThrottle > 0.16f + throttleMargin;
+        _throttleTakeoverCount = throttleTakeover ? _throttleTakeoverCount + 1 : 0;
 
         bool wasEngaged = _keeper.Engaged;
+        bool wasActive = wasEngaged || _takeOverStopping;
         bool immediateCut = false;
         var wheelState = _wheel?.Current ?? new WheelFeedback.WheelState(float.NaN, 0, 0, float.NaN, false, false, false, float.NaN, float.NaN);
-        if (wasEngaged)
+        if (wasActive)
         {
             _wheelBaseline += (_wheelFiltered - _wheelBaseline) * (1 - MathF.Exp(-dt / QuickSeconds));
             _steerBaseline += (_out.Steering - _steerBaseline) * (1 - MathF.Exp(-dt / QuickSeconds));
@@ -621,20 +669,32 @@ internal sealed class Autopilot : IDisposable
                 }
             }
             else { _frozenWindowAt = 0; _frozenCount = 0; _wheelMismatchSince = 0; }
-            if (kill) { _keeper.Disengage("F8"); _takeOverUntil = 0; immediateCut = true; Say("TruckPilot off", false, Chime.Disengage); }
-            else if (toggle) { _keeper.Disengage("F5"); _takeoverFade = false; Say("TruckPilot off", false, Chime.Disengage); }
-            else if (!live) { _keeper.Disengage("paused"); immediateCut = true; Say("TruckPilot off: game paused", false, Chime.Disengage); }
-            else if (t.InputDeviceActive == 0) { _keeper.Disengage("input inactive"); immediateCut = true; TriggerTakeOver(now, "Game input device is inactive"); }
-            else if (t.ParkingBrake != 0) { _keeper.Disengage("parking brake"); immediateCut = true; Say("TruckPilot off: parking brake on", false, Chime.Disengage); }
-            else if (t.EngineEnabled == 0) { _keeper.Disengage("engine off"); immediateCut = true; Say("TruckPilot off: engine off", false, Chime.Disengage); }
-            else if (braking) { _keeper.Disengage("brake"); _takeoverFade = true; Say("TruckPilot off: brake pressed", false, Chime.Disengage); }
-            else if (_overrideCount >= OverrideTicks) { _keeper.Disengage("wheel"); _takeoverFade = true; Say("TruckPilot off: you turned the wheel", false, Chime.Disengage); }
-            else if (t.Gear < 0 || t.Speed < -0.5f) { _keeper.Disengage("reverse"); immediateCut = true; Say("TruckPilot off: reversing", false, Chime.Disengage); }
-            if (!_keeper.Engaged) ClearEngagedAuxState();
+            if (kill) { DismissTakeOver(); _keeper.Disengage("F8"); immediateCut = true; Say("TruckPilot off", false, Chime.Disengage); }
+            else if (toggle) { DismissTakeOver(); _keeper.Disengage("F5"); _takeoverFade = false; Say("TruckPilot off", false, Chime.Disengage); }
+            else if (!live) { DismissTakeOver(); _keeper.Disengage("paused"); immediateCut = true; Say("TruckPilot off: game paused", false, Chime.Disengage); }
+            else if (t.InputDeviceActive == 0) { _takeOverStopping = false; _keeper.Disengage("input inactive"); immediateCut = true; TriggerTakeOver(now, "Game input device is inactive"); }
+            else if (t.ParkingBrake != 0) { DismissTakeOver(); _keeper.Disengage("parking brake"); immediateCut = true; Say("TruckPilot off: parking brake on", false, Chime.Disengage); }
+            else if (t.EngineEnabled == 0) { DismissTakeOver(); _keeper.Disengage("engine off"); immediateCut = true; Say("TruckPilot off: engine off", false, Chime.Disengage); }
+            else if (braking) { DismissTakeOver(); _keeper.Disengage("brake"); _takeoverFade = true; Say("TruckPilot off: brake pressed", false, Chime.Disengage); }
+            else if (_overrideCount >= OverrideTicks) { DismissTakeOver(); _keeper.Disengage("wheel"); _takeoverFade = true; Say("TruckPilot off: you turned the wheel", false, Chime.Disengage); }
+            else if (_throttleTakeoverCount >= 3) { DismissTakeOver(); _keeper.Disengage("throttle"); _takeoverFade = true; Say("TruckPilot off: accelerator pressed", false, Chime.Disengage); }
+            else if (t.Gear < 0 || t.Speed < -0.5f) { DismissTakeOver(); _keeper.Disengage("reverse"); immediateCut = true; Say("TruckPilot off: reversing", false, Chime.Disengage); }
+            if (!_keeper.Engaged && !_takeOverStopping) ClearEngagedAuxState();
+        }
+        else if (now < _takeOverUntil)
+        {
+            // Even after an urgent disengaged takeover alert, taking over (wheel/brake/F5/F8) clears the overlay, stops the alarm, and plays disengage.
+            bool wheelMoved = MathF.Abs(_wheelFiltered - _wheelAtTakeOver) > 0.035f;
+            if (kill || toggle || braking || wheelMoved)
+            {
+                DismissTakeOver();
+                Say("TruckPilot off", false, Chime.Disengage);
+                toggle = false;
+            }
         }
 
         // Freeze lane-keeper integration on duplicate/frozen telemetry frames so brief game hitches don't advance controllers on stale data.
-        _out = _keeper.Update(position, (float)t.PosY, forward, t.Speed, newFrame ? dt : 0f, _yawRate, t.EffectiveSteering, learnDt: newFrame ? simDt : 0f);
+        _out = _keeper.Update(position, (float)t.PosY, forward, t.Speed, newFrame ? dt : 0f, _yawRate, t.EffectiveSteering, learnDt: newFrame ? simDt : 0f, slipAngle: _slipAngle, allowLaneEnd: _takeOverStopping);
 
         // Navigation: the plan to the destination guides forks only on highways (Navigate on Autopilot is highway-only).
         var plan = _noaEnabled ? _nav.Plan : null;
@@ -828,16 +888,47 @@ internal sealed class Autopilot : IDisposable
             if (_advice.ToGoMeters > 800) _arrivalWarned = false;
         }
 
-        // Intersections where the truck has to turn: TruckPilot must not steer through these; hand back with an urgent Take Over Immediately screen.
-        if (_keeper.Engaged && IntersectionTurnReason(Math.Clamp(MathF.Abs(t.Speed) * 4.5f, 35f, 80f), onHighway) is string turnReason)
+        // Intersections where the truck has to turn: smoothly slow down as the intersection approaches, and when close
+        // trigger the "Take Over Immediately" alert while continuing to steer in lane and braking to a complete stop
+        // until the driver takes over.
+        float? stopDistance = null;
+        float speedAbs = MathF.Abs(t.Speed);
+        if (_keeper.Engaged || _takeOverStopping)
         {
-            _keeper.Disengage("intersection turn");
-            ClearEngagedAuxState();
-            TriggerTakeOver(now, turnReason);
+            float approachHorizon = Math.Clamp(speedAbs * speedAbs / 2.6f + 22f, 40f, 115f);
+            var upcomingTurn = UpcomingIntersectionTurnInfo(approachHorizon, onHighway);
+            if (!_takeOverStopping && _keeper.Engaged && upcomingTurn is var (turnReason, turnDist))
+            {
+                stopDistance = MathF.Max(0f, turnDist - 5f);
+                float triggerDist = Math.Clamp(speedAbs * 2.0f, 16f, 30f);
+                if (turnDist <= triggerDist)
+                {
+                    _takeOverStopping = true;
+                    _takeOverAt = now;
+                    _takeOverLastAlarmAt = now;
+                    _takeOverUntil = 0;
+                    _takeOverReason = turnReason;
+                    _wheelAtTakeOver = _wheelFiltered;
+                    _noaActive = false;
+                    QueueChime(Chime.TakeOver);
+                }
+            }
+            else if (_takeOverStopping)
+            {
+                stopDistance = upcomingTurn is { } ut ? MathF.Max(0f, ut.Distance - 4f) : 0f;
+                if (speedAbs < 0.4f && !_takeOverReason.Contains("Stopped", StringComparison.Ordinal))
+                    _takeOverReason = "Stopped at intersection — take over to continue";
+                double alarmInterval = Math.Clamp(Sounds.DurationSeconds(SoundEvent.TakeOver) + 0.35, 1.8, 4.0);
+                if (now - _takeOverLastAlarmAt >= alarmInterval)
+                {
+                    _takeOverLastAlarmAt = now;
+                    QueueChime(Chime.TakeOver);
+                }
+            }
         }
 
         // Optional Tesla-style hands-on-wheel reminder ("Apply slight turning force to steering wheel").
-        if (_keeper.Engaged && Settings.Current.HandsOnWheelNag)
+        if (_keeper.Engaged && !_takeOverStopping && Settings.Current.HandsOnWheelNag)
         {
             bool servoOn = wheelState.Servoing && _servoSettled;
             float wForce = wheelState.Force;
@@ -895,13 +986,13 @@ internal sealed class Autopilot : IDisposable
         }
         else { _nagProgress = 0f; _nagOverdue = 0f; _handsOnTicks = 0; _nagStage = 0; _nagRed = false; }
 
-        if (wasEngaged && !_keeper.Engaged && _keeper.DisengageReason is "lost the lane" or "too far from the lane center" or "pointing away from the lane" or "the lane ends")
+        if (wasEngaged && !_keeper.Engaged && !_takeOverStopping && _keeper.DisengageReason is "lost the lane" or "too far from the lane center" or "pointing away from the lane" or "the lane ends")
         {
             ClearEngagedAuxState();
             TriggerTakeOver(now, _keeper.DisengageReason);
         }
 
-        if (!wasEngaged && toggle && !kill)
+        if (!wasActive && toggle && !kill)
         {
             if (!live) Say("Not available: game is paused", false, Chime.None);
             else if (t.InputDeviceActive == 0) Say("Not available: game input device is inactive", true, Chime.None);
@@ -909,13 +1000,13 @@ internal sealed class Autopilot : IDisposable
             else if (t.EngineEnabled == 0) Say("Not available: start the engine first", false, Chime.None);
             else if (t.Gear < 0 || t.Speed < 3f) Say("Not available: drive forward first", false, Chime.None);
             else if (braking) Say("Not available: release the brake", false, Chime.None);
-            else if (IntersectionTurnReason(35f, onHighway) != null) Say("Not available: intersection turn ahead", false, Chime.None);
+            else if (UpcomingIntersectionTurnInfo(22f, onHighway) != null) Say("Not available: intersection turn ahead", false, Chime.None);
             else if (_out.HasLane && _out.Lane is { HasLaneLines: false }) Say("Not available: no lane lines detected", false, Chime.None);
             else if (_keeper.TryEngage(_out, t.EffectiveSteering))
             {
                 // Update _out.Steering immediately so this engage tick doesn't counter-steer with 0 - wheelNow.
                 _out = _out with { Steering = _keeper.CurrentSteering };
-                _takeOverUntil = 0;
+                DismissTakeOver();
                 ClearEngagedAuxState();
                 _wheelAtEngage = _wheelBaseline = _wheelFiltered = playerWheel;
                 _steerAtEngage = _steerBaseline = _out.Steering;
@@ -944,7 +1035,7 @@ internal sealed class Autopilot : IDisposable
         // After handing back, our share fades out smoothly instead of dropping at once (crisp on takeover, instant on emergency/F8).
         // Speed: hold the set speed (it follows the speed limit, plus what the driver added or took off with F6 / F7),
         // slower where a curve or a vehicle ahead asks for it. The accelerator overrides it without switching anything off.
-        if (_keeper.Engaged)
+        if (_keeper.Engaged || _takeOverStopping)
         {
             if (t.NavigationSpeedLimit > 1f)
             {
@@ -972,9 +1063,10 @@ internal sealed class Autopilot : IDisposable
             _speedOffset += _speedSteps * SpeedStep;
             _cruise.SetSpeed = Math.Clamp(_speedBase + _speedOffset, 15f / 3.6f, 130f / 3.6f);
             _speedOffset = _cruise.SetSpeed - _speedBase;
-            _throttleOverride = now < _throttleOverrideUntil;
+            _throttleOverride = !_takeOverStopping && now < _throttleOverrideUntil;
             _cruise.TimeGap = Settings.Current.TimeGap;
-            _speedOut = _cruise.Update(t.Speed, dt, _keeper.Route, _out.S, _picture.Lead, _throttleOverride || t.CruiseControl > 0.5f, speedDt: simHitch ? float.NaN : newFrame ? simDt : 0f);
+            _speedOut = _cruise.Update(t.Speed, dt, _keeper.Route, _out.S, _picture.Lead, _throttleOverride || t.CruiseControl > 0.5f,
+                speedDt: simHitch ? float.NaN : newFrame ? simDt : 0f, stopDistance: stopDistance, forceStop: _takeOverStopping);
             _throttleCommand = _speedOut.Throttle; _brakeCommand = _speedOut.Brake;
         }
         else { _throttleCommand = _brakeCommand = 0; _throttleOverride = false; _speedOut = default; }
@@ -1022,7 +1114,7 @@ internal sealed class Autopilot : IDisposable
             if (now < _cancelCruiseUntil && _keeper.Engaged && t.CruiseControl > 0.5f) buttons |= TpButtons.CruiseControl;
             else _cancelCruiseUntil = 0;
         }
-        return new TpControl { Enable = _keeper.Engaged || _command != 0 || buttons != TpButtons.None, Steering = _command, Aforward = _throttleCommand, Abackward = _brakeCommand, Buttons = buttons };
+        return new TpControl { Enable = _keeper.Engaged || _takeOverStopping || _command != 0 || _brakeCommand != 0 || buttons != TpButtons.None, Steering = _command, Aforward = _throttleCommand, Abackward = _brakeCommand, Buttons = buttons };
     }
 
     /// <summary>A short press of a blinker key (TruckPilot's own blinker use for the route).</summary>
@@ -1040,6 +1132,7 @@ internal sealed class Autopilot : IDisposable
 
     public void Dispose()
     {
+        Settings.Changed -= OnSettingsChanged;
         _quit = true;
         _thread.Join(500);
         _wheel?.Dispose();

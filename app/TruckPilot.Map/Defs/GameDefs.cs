@@ -12,21 +12,22 @@ public sealed class RoadLook
     public float RoadOffset;                   // gap between the two directions (median), meters
     public float RoadSizeLeft, RoadSizeRight;  // legacy looks only
     public float ShoulderSpaceLeft, ShoulderSpaceRight;
-    public int CenterLineLeftStyle = -1, CenterLineRightStyle = -1;
-    public bool IsTemplate;
+    public int CenterLineLeftStyle = -1, CenterLineRightStyle = -1, OuterLineStyle = -1;
+    public bool IsTemplate, HasSeparateLeftTemplate;
 
-    /// <summary>False for dirt/gravel/cobble/invisible/narrow-unmarked roads and legacy two-way looks with no center line.</summary>
+    /// <summary>False for dirt/gravel/cobble/invisible/unmarked roads and legacy two-way looks with no lines at all.</summary>
     public bool HasLaneLines
     {
         get
         {
-            if (!IsTemplate && LanesLeft.Length > 0 && LanesRight.Length > 0 && CenterLineLeftStyle == 0 && CenterLineRightStyle == 0)
+            if (!IsTemplate && LanesLeft.Length > 0 && LanesRight.Length > 0 && CenterLineLeftStyle == 0 && CenterLineRightStyle == 0 && OuterLineStyle == 0)
                 return false;
             string n = Name.ToLowerInvariant();
             return !(n.Contains("no center") || n.Contains("no lane") || n.Contains("no_lane") || n.Contains("no line") || n.Contains("no_line")
-                  || n.Contains("dirt") || n.Contains("gravel") || n.Contains("cobble") || n.Contains("invis") || n.Contains("minim")
-                  || n.Contains("unpaved") || n.Contains("quarry") || n.Contains("forest") || n.Contains("sand") || n.Contains("mud")
-                  || n.Contains("village") || n.Contains("parking") || n.Contains("yard") || n.Contains("alley"));
+                  || n.Contains("dirt") || n.Contains("gravel") || n.Contains("gravl") || n.Contains("cobble") || n.Contains("invis")
+                  || n.Contains("unpaved") || n.Contains("quarry") || n.Contains("sand") || n.Contains("mud")
+                  || n.Contains("ground road") || n.Contains("parking") || n.Contains("yard") || n.Contains("alley")
+                  || n.Contains("walkers") || n.Contains("no traffic"));
         }
     }
 }
@@ -124,7 +125,9 @@ public sealed class GameDefs : IDisposable
             ShoulderSpaceRight = u.GetFloat("shoulder_space_right"),
             CenterLineLeftStyle = u.Get("center_line_left_style") is string cl && int.TryParse(cl, out int cli) ? cli : -1,
             CenterLineRightStyle = u.Get("center_line_right_style") is string cr && int.TryParse(cr, out int cri) ? cri : -1,
+            OuterLineStyle = u.Get("outer_line_style") is string ol && int.TryParse(ol, out int oli) ? oli : -1,
             IsTemplate = u.Get("template_right") != null || u.Get("template_left") != null,
+            HasSeparateLeftTemplate = u.Get("template_left") != null,
         };
     }
 

@@ -54,7 +54,8 @@ internal static class Sounds
 
     private sealed record Clip(float[] Samples, float Volume, int DelayMs, string Source);
 
-    private static readonly object LoadGate = new(), OutputGate = new(), LogGate = new();
+    private static readonly object LoadGate = new(), OutputGate = new(), LogGate = new(), ReadersGate = new();
+    private static readonly List<ClipReader> ActiveReaders = new();
     private static volatile Clip?[]? _clips;
     private static volatile float _master = 0.8f;
     private static string _pack = "default";
@@ -96,8 +97,14 @@ internal static class Sounds
         switch (chime)
         {
             case Chime.Engage: Play(SoundEvent.Engage); break;
-            case Chime.Disengage: Play(SoundEvent.Disengage); break;
-            case Chime.TakeOver: Play(SoundEvent.TakeOver); break;
+            case Chime.Disengage:
+                StopTakeOverAlerts();
+                Play(SoundEvent.Disengage);
+                break;
+            case Chime.TakeOver:
+                Stop(SoundEvent.TakeOver);
+                Play(SoundEvent.TakeOver);
+                break;
             case Chime.NoaEnding: Play(SoundEvent.NoaEnding); break;
             case Chime.Arrived: Play(SoundEvent.Arrived); break;
             case Chime.NoaEngage: Play(SoundEvent.NoaEngage); break;
@@ -107,6 +114,37 @@ internal static class Sounds
                     ThreadPool.QueueUserWorkItem(_ => { try { Load(); Output(); } catch (Exception ex) { Log($"start: {ex.Message}"); } });
                 break;
         }
+    }
+
+    /// <summary>Immediately fades out and stops all currently playing instances of <paramref name="e"/>.</summary>
+    public static void Stop(SoundEvent e)
+    {
+        lock (ReadersGate)
+        {
+            for (int i = ActiveReaders.Count - 1; i >= 0; i--)
+            {
+                var r = ActiveReaders[i];
+                if (r.Done) { ActiveReaders.RemoveAt(i); continue; }
+                if (r.Event == e) r.RequestStop();
+            }
+        }
+    }
+
+    /// <summary>Stops any active takeover alarm or hands-on-wheel alert chimes immediately.</summary>
+    public static void StopTakeOverAlerts()
+    {
+        Stop(SoundEvent.TakeOver);
+        Stop(SoundEvent.NagBeep);
+    }
+
+    /// <summary>Duration of the loaded clip for <paramref name="e"/> in seconds (0 if silent or not loaded yet).</summary>
+    public static double DurationSeconds(SoundEvent e)
+    {
+        var clips = _clips;
+        if (clips == null) return 0;
+        var clip = clips[(int)e];
+        if (clip == null || clip.Samples.Length == 0) return 0;
+        return clip.DelayMs / 1000.0 + clip.Samples.Length / 2.0 / Rate;
     }
 
     /// <summary>Starts the sound for an event and returns at once; sounds may overlap.</summary>
@@ -124,7 +162,13 @@ internal static class Sounds
             if (clip == null || clip.Samples.Length == 0) return;
             float volume = clip.Volume * _master;
             if (volume <= 0 || !Output()) return;
-            Mixer.AddMixerInput(new ClipReader(clip.Samples, volume, clip.DelayMs * Rate / 1000 * 2));
+            var reader = new ClipReader(e, clip.Samples, volume, clip.DelayMs * Rate / 1000 * 2);
+            lock (ReadersGate)
+            {
+                ActiveReaders.RemoveAll(r => r.Done);
+                ActiveReaders.Add(reader);
+            }
+            Mixer.AddMixerInput(reader);
         }
         catch (Exception ex) { Log($"playing {e}: {ex.Message}"); }
     }
@@ -355,18 +399,44 @@ internal static class Sounds
         }
     }
 
-    /// <summary>One playing sound: silence for the delay, then the samples at a volume. Ends (and leaves the mixer) when done.</summary>
-    private sealed class ClipReader(float[] samples, float volume, int delaySamples) : ISampleProvider
+    /// <summary>One playing sound: silence for the delay, then the samples at a volume. Ends (and leaves the mixer) when done or stopped.</summary>
+    private sealed class ClipReader(SoundEvent soundEvent, float[] samples, float volume, int delaySamples) : ISampleProvider
     {
+        private const int FadeSamples = 256; // ~3 ms stereo fade-out on Stop() to avoid clicks
         private int _pos = -delaySamples;
+        private volatile bool _stopRequested;
+        private int _fadeRemaining = -1;
+        public SoundEvent Event => soundEvent;
+        public volatile bool Done;
         public WaveFormat WaveFormat => Format;
+        public void RequestStop() => _stopRequested = true;
         public int Read(float[] buffer, int offset, int count)
         {
+            if (Done) return 0;
+            if (_stopRequested && _fadeRemaining < 0)
+            {
+                if (_pos <= 0) { Done = true; return 0; }
+                _fadeRemaining = FadeSamples;
+            }
+            if (_fadeRemaining == 0) { Done = true; return 0; }
+
             int n = 0;
             while (n < count && _pos < 0) { buffer[offset + n++] = 0; _pos++; }
             int take = Math.Min(count - n, samples.Length - _pos);
-            for (int i = 0; i < take; i++) buffer[offset + n + i] = samples[_pos + i] * volume;
+            if (_fadeRemaining > 0) take = Math.Min(take, _fadeRemaining);
+            for (int i = 0; i < take; i++)
+            {
+                float gain = volume;
+                if (_fadeRemaining > 0) gain *= (float)(_fadeRemaining - i) / FadeSamples;
+                buffer[offset + n + i] = samples[_pos + i] * gain;
+            }
             _pos += take;
+            if (_fadeRemaining > 0)
+            {
+                _fadeRemaining -= take;
+                if (_fadeRemaining <= 0) Done = true;
+            }
+            else if (_pos >= samples.Length) Done = true;
             return n + take;
         }
     }

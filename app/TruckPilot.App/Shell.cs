@@ -321,6 +321,7 @@ internal sealed class MainForm : Form
                 return;
             }
             _autopilot.HotkeysPaused = KeyChip.IsCapturingOrCoolingDown;
+            if (_autopilot.TakeStopAlerts()) Sounds.StopTakeOverAlerts();
             Sounds.Play(_autopilot.TakeChime());
             if (_drive.Visible && WindowState != FormWindowState.Minimized) _drive.Invalidate();
         };

@@ -246,7 +246,7 @@ internal sealed class ControlsPage : Page
         (BindAction.SpeedDown, "Set speed down", "5 km/h slower."),
         (BindAction.SpeedUp, "Set speed up", "5 km/h faster."),
         (BindAction.AllOff, "Everything off", "Hands back at once, also in the middle of a lane change."),
-        (BindAction.Navigation, "Navigation on / off", "Follow the route to the job's destination, or go straight on at junctions."),
+        (BindAction.Navigation, "Navigation on / off", "Follow the active GPS route, or go straight on at junctions."),
         (BindAction.WheelMotor, "Wheel motor on / off", "Whether TruckPilot turns your force feedback wheel while it steers."),
     ];
 
@@ -310,7 +310,7 @@ internal sealed class DrivingPage : Page
         var nav = Section("Navigate on Autopilot");
         var navOn = new Toggle(s.NavigationOnStart);
         navOn.Changed += on => Settings.Update(x => x.NavigationOnStart = on);
-        nav.Add(new Row("Navigation on at start", "Follow the job's route from the start. The navigation key switches it while driving.", navOn));
+        nav.Add(new Row("Navigation on at start", "Follow the active GPS route (jobs, pickups, and map waypoints) from the start. The navigation key switches it while driving.", navOn));
         var lanes = new Toggle(s.RouteLaneChanges);
         lanes.Changed += on => Settings.Update(x => x.RouteLaneChanges = on);
         nav.Add(new Row("Change lanes for the route", "On motorways TruckPilot moves over for exits and forks by itself. Off: it tells you which lane to take.", lanes));

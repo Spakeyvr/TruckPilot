@@ -119,6 +119,12 @@ TruckPilot.exe --sounds <pack-name>
 
 ---
 
+## Drive Logs & Privacy
+
+While driving, TruckPilot records telemetry and controller data locally to `%LOCALAPPDATA%\TruckPilot\logs\autopilot_*.csv` so issues can be reviewed afterwards. When a new log starts, the oldest `autopilot_*.csv` files are automatically removed to keep the total under 250 MB. Nothing is uploaded or sent over the network.
+
+---
+
 ## Known Limitations
 
 - **Singleplayer only** — Designed for offline singleplayer ETS2; not intended for TruckersMP or multiplayer convoys.

@@ -1368,10 +1368,13 @@ internal sealed class DriveLog : IDisposable
         {
             try
             {
-                Directory.CreateDirectory(Folder);
-                var stream = new FileStream(Path.Combine(Folder, $"autopilot_{DateTime.Now:yyyyMMdd_HHmmss}.csv"), FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
+                string folder = Folder;
+                Directory.CreateDirectory(folder);
+                string path = Path.Combine(folder, $"autopilot_{DateTime.Now:yyyyMMdd_HHmmss}.csv");
+                var stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
                 _writer = new StreamWriter(stream);
                 _writer.WriteLine("t,x,y,z,heading_unit,speed_ms,engaged,has_lane,offset_m,angle_deg,curvature,steering_wanted,command,sent,input_steering,effective_steering,player_wheel,yaw_rate,gain,brake,route_ahead,lane,reason,reference_m,lane_change,note,set_kmh,target_kmh,limiter,wanted_accel,throttle_cmd,brake_cmd,player_throttle,player_brake,wheel_pos,wheel_target,wheel_force,wheel_status,vehicles,lead_gap_m,lead_kmh,blocked_left,blocked_right,game_nav_m,route_nav_m,route_lane_change,route_deadline_m,route_maneuver");
+                ThreadPool.QueueUserWorkItem(_ => PruneOldLogs(folder, path));
             }
             catch { Disable(); return; }
         }
@@ -1380,6 +1383,36 @@ internal sealed class DriveLog : IDisposable
             $"{now:0.00},{t.PosX:0.00},{t.PosY:0.00},{t.PosZ:0.00},{t.Heading:0.00000},{t.Speed:0.00},{(keeper.Engaged ? 1 : 0)},{(o.HasLane ? 1 : 0)},{o.Offset:0.000},{o.Angle * 180 / MathF.PI:0.00},{o.Curvature:0.00000},{o.Steering:0.0000},{command:0.0000},{t.SentSteering:0.0000},{t.InputSteering:0.0000},{t.EffectiveSteering:0.0000},{playerWheel:0.0000},{yawRate:0.0000},{keeper.SteeringGain:0.0000},{t.InputBrake:0.00},{o.RouteAhead:0},{lane},{(keeper.Engaged ? "" : keeper.DisengageReason)},{o.Reference:0.000},{o.LaneChange},{_note}");
         _note = "";
         _pendingRow = true;
+    }
+
+    internal static void PruneOldLogs(string folder, string currentPath, long maxTotalBytes = 250L * 1024 * 1024)
+    {
+        try
+        {
+            string currentFull = Path.GetFullPath(currentPath);
+            var files = new DirectoryInfo(folder)
+                .EnumerateFiles("autopilot_*.csv")
+                .Select(f => { try { return (Info: f, Size: f.Length, Time: f.LastWriteTimeUtc); } catch { return (Info: f, Size: -1L, Time: DateTime.MinValue); } })
+                .Where(x => x.Size >= 0)
+                .OrderBy(x => x.Time)
+                .ThenBy(x => x.Info.Name, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            long total = 0;
+            foreach (var f in files) total += f.Size;
+            foreach (var f in files)
+            {
+                if (total < maxTotalBytes) break;
+                if (string.Equals(Path.GetFullPath(f.Info.FullName), currentFull, StringComparison.OrdinalIgnoreCase)) continue;
+                try
+                {
+                    f.Info.Delete();
+                    total -= f.Size;
+                }
+                catch { }
+            }
+        }
+        catch { }
     }
 
     private void Disable()

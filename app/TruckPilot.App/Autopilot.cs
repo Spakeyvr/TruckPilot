@@ -208,7 +208,13 @@ internal sealed class Autopilot : IDisposable
     /// <summary>While the Controls page waits for a new key, the bindings do nothing.</summary>
     public volatile bool HotkeysPaused;
     private RoutePlan? _planUsed;
+    private DestinationKey? _reachedDestination;
     private NavAdvice _advice;
+
+    private readonly record struct DestinationKey(string Company, string City, float X, float Y, bool IsDepot)
+    {
+        public static DestinationKey Of(Destination d) => new(d.Company, d.City, MathF.Round(d.Position.X, 1), MathF.Round(d.Position.Y, 1), d.IsDepot);
+    }
     private double _adviceAt;
     private bool _noaActive;                     // true only after smoothly transitioning into NoA on a highway
     private float _highwayStableSeconds;         // continuous engaged time on a highway (gates the normal -> NoA/path-planner transition)
@@ -348,6 +354,7 @@ internal sealed class Autopilot : IDisposable
     private string NavLine()
     {
         if (!_noaEnabled) return $"Navigation off ({KeyNames.Describe(Settings.Current.KeyFor(BindAction.Navigation))})";
+        if (_planUsed == null && _nav.Plan != null && _reachedDestination != null) return "Destination reached: following the road";
         string s = _nav.Status;
         if (_planUsed != null && _advice.OnRoute) s += $"  ·  {Km(_advice.ToGoMeters)}";
         else if (_planUsed != null && _out.HasLane) s += "  ·  off the route";
@@ -692,7 +699,17 @@ internal sealed class Autopilot : IDisposable
         _out = _keeper.Update(position, (float)t.PosY, forward, t.Speed, frame.ControllerDt, _yawRate, t.EffectiveSteering, learnDt: frame.ControllerDt, slipAngle: _slipAngle, allowLaneEnd: _takeOverStopping);
 
         // Navigation: the plan to the destination guides forks only on highways (Navigate on Autopilot is highway-only).
-        var plan = _noaEnabled ? _nav.Plan : null;
+        var navPlan = _nav.Plan;
+        if (_reachedDestination is { } reached)
+        {
+            if (navPlan != null && DestinationKey.Of(navPlan.Destination) != reached)
+                _reachedDestination = null; // genuinely new destination works straight away
+            else if (navPlan == null && Vector2.Distance(position, new Vector2(reached.X, reached.Y)) > 250f)
+                _reachedDestination = null; // cleared and moved away
+        }
+        var plan = _noaEnabled && navPlan != null && (_reachedDestination == null || DestinationKey.Of(navPlan.Destination) != _reachedDestination.Value)
+            ? navPlan
+            : null;
         bool onHighway = _out.HasLane && _keeper.Route is LaneRoute hwRoute && hwRoute.IsHighwayAt(_out.S);
         if (!ReferenceEquals(plan, _planUsed) || onHighway != _chooserOnHighway)
         {
@@ -869,15 +886,32 @@ internal sealed class Autopilot : IDisposable
                 }
             }
 
-            if (_keeper.Engaged && _planUsed != null && _advice.OnRoute)
+            if (_keeper.Engaged && !_takeOverStopping && _planUsed != null && _advice.OnRoute)
             {
+                // Only disengage on arrival at a company depot off the highway; custom GPS pins and highway points end
+                // navigation and stay in normal Autopilot so a waypoint never switches steering off at highway speed.
+                bool disengageOnArrival = _planUsed.Destination.IsDepot && !onHighway;
                 float directDestDist = Vector2.Distance(position, _planUsed.Destination.Position);
-                if (_advice.ToGoMeters < 400 && !_arrivalWarned) { _arrivalWarned = true; Say("Destination ahead: get ready to take over", false, Chime.NoaEnding); }
+                if (disengageOnArrival && _advice.ToGoMeters < 400 && !_arrivalWarned) { _arrivalWarned = true; Say("Destination ahead: get ready to take over", false, Chime.NoaEnding); }
                 if (_advice.ToGoMeters < 40 || (directDestDist < 55f && _advice.ToGoMeters < 180f))
                 {
-                    _keeper.Disengage("arrived");
-                    ClearEngagedAuxState();
-                    Say("Destination reached: TruckPilot off", false, Chime.Arrived);
+                    _reachedDestination = DestinationKey.Of(_planUsed.Destination);
+                    _planUsed = null;
+                    _keeper.RouteChooser = null;
+                    _advice = default;
+                    _noaActive = false;
+                    _arrivalWarned = false;
+                    if (disengageOnArrival)
+                    {
+                        _keeper.Disengage("arrived");
+                        ClearEngagedAuxState();
+                        Say("Destination reached: TruckPilot off", false, Chime.Arrived);
+                    }
+                    else
+                    {
+                        _noaSignal = 0;
+                        Say("Destination reached: following the road", false, Chime.Arrived);
+                    }
                 }
             }
             if (_advice.ToGoMeters > 800) _arrivalWarned = false;

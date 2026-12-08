@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Numerics;
 using TruckPilot.Ipc;
 using TruckPilot.Map;
@@ -28,6 +29,7 @@ internal sealed class NavigationService : IDisposable
     private volatile string _status = "";
     private (string Company, string City)? _manual;
     private string? _plannedKey;
+    private string _lastLoggedGpsDests = "";
     private readonly object _gate = new();
 
     public NavigationService(LaneMap map)
@@ -96,6 +98,7 @@ internal sealed class NavigationService : IDisposable
 
         if (gps.Ok)
         {
+            LogGpsDestinationsIfChanged(gps);
             if (!gps.HasRoute)
             {
                 if (_plannedKey != "none")
@@ -188,10 +191,28 @@ internal sealed class NavigationService : IDisposable
         Console.WriteLine($"navigation: planned to {company} in {city} in {sw.ElapsedMilliseconds} ms");
     }
 
+    private void LogGpsDestinationsIfChanged(in GpsSnapshot gps)
+    {
+        string sig = gps.Destinations.Length == 0
+            ? ""
+            : string.Join("  ", gps.Destinations.Select((d, i) => string.Create(CultureInfo.InvariantCulture, $"[{i}]=0x{d.NodeUid:X}({d.X:0.1},{d.Y:0.1},{d.Z:0.1})")));
+        if (sig == _lastLoggedGpsDests) return;
+        _lastLoggedGpsDests = sig;
+        try
+        {
+            Directory.CreateDirectory(DriveLog.Folder);
+            string path = Path.Combine(DriveLog.Folder, "gps_destinations.log");
+            if (File.Exists(path) && new FileInfo(path).Length > 512 * 1024) File.WriteAllText(path, "");
+            string line = string.Create(CultureInfo.InvariantCulture,
+                $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}  count={gps.Destinations.Length}  navDist={gps.NavDistance:0}m  {(sig.Length > 0 ? sig : "(none)")}{Environment.NewLine}");
+            File.AppendAllText(path, line);
+        }
+        catch (Exception) { }
+    }
+
     private static string DescribeGpsDestination(Destination dest, in TpJob job)
     {
-        bool isRealCompany = dest.Company.Length > 0 && !dest.Company.Equals("GPS point", StringComparison.OrdinalIgnoreCase);
-        if (isRealCompany && dest.City.Length > 0)
+        if (dest.IsDepot && dest.Company.Length > 0 && dest.City.Length > 0)
         {
             if (job.JobActive != 0
                 && dest.Company.Equals(job.SourceCompany, StringComparison.OrdinalIgnoreCase)

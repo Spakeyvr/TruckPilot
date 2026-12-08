@@ -140,8 +140,8 @@ public sealed class LaneGraph
     }
 }
 
-/// <summary>Where a job ends: the depot of a company in a city.</summary>
-public sealed record Destination(string Company, string City, Vector2 Position, int[] TargetLanes);
+/// <summary>Where navigation ends: either a company depot or a general GPS point.</summary>
+public sealed record Destination(string Company, string City, Vector2 Position, int[] TargetLanes, bool IsDepot = true);
 
 /// <summary>How a lane's best way to the destination begins.</summary>
 public enum Via : byte { None, Follow, Left, Right }
@@ -479,7 +479,7 @@ public sealed class RoutePlan
             float d = Vector2.Distance(sp, new Vector2(cn.Position.X, cn.Position.Z));
             if (d < bestCityDist) { bestCityDist = d; city = Token.ToString(c.City); }
         }
-        return new Destination(fallbackLabel, city, sp, targets.ToArray());
+        return new Destination(fallbackLabel, city, sp, targets.ToArray(), IsDepot: false);
     }
 
     /// <summary>Fallback for special-transport jobs that have a destination city but no company id.</summary>

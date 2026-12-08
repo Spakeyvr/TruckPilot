@@ -128,6 +128,8 @@ internal sealed class Autopilot : IDisposable
     // control-loop state
     private TpTelemetry _t;
     private bool _valid;
+    private bool _hasGoodTelemetry;
+    private double _lastGoodTelemetryAt = -10;
     private readonly FrameClock _frameClock = new();
     private double _lastFrameChange;
     private float _lastHeading, _yawRate, _slipAngle;
@@ -589,10 +591,13 @@ internal sealed class Autopilot : IDisposable
 
     private TpControl Tick(double now, float dt)
     {
-        _valid = _link.TryReadTelemetry(out var t) && (t.PosX != 0 || t.PosZ != 0);
+        bool readOk = _link.TryReadTelemetry(out var t) && (t.PosX != 0 || t.PosZ != 0);
         FrameStep frame = default;
-        if (_valid)
+        if (readOk)
         {
+            _valid = true;
+            _hasGoodTelemetry = true;
+            _lastGoodTelemetryAt = now;
             _t = t;
             frame = _frameClock.Step(t.FrameCounter, t.PausedSimulationTimeUs);
             if (frame.NewFrame)
@@ -602,6 +607,18 @@ internal sealed class Autopilot : IDisposable
                 _traffic.NotifyFrame(t.PausedSimulationTimeUs);
                 (_latestTrailers, _truckHook) = _trailers.ReadWithHook();
             }
+        }
+        else if (_hasGoodTelemetry && now - _lastGoodTelemetryAt < 0.15)
+        {
+            // Brief telemetry read miss within the 150 ms grace period: keep running on the last good snapshot as a duplicate frame.
+            _valid = true;
+            t = _t;
+            frame = default;
+        }
+        else
+        {
+            _valid = false;
+            _hasGoodTelemetry = false;
         }
         bool live = _valid && t.Paused == 0 && now - _lastFrameChange < 0.5;
         bool toggle = _toggleRequested, kill = _killRequested;

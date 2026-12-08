@@ -502,15 +502,16 @@ internal sealed class Autopilot : IDisposable
             var settings = Settings.Current;
             var wheel = _wheel;
             bool paused = HotkeysPaused || KeyChip.IsCapturingOrCoolingDown;
-            bool kbAllowed = !paused && IsGameOrSelfForeground()
-                && (GetAsyncKeyState(0x10) & 0x8000) == 0   // VK_SHIFT
-                && (GetAsyncKeyState(0x11) & 0x8000) == 0   // VK_CONTROL
-                && (GetAsyncKeyState(0x12) & 0x8000) == 0;  // VK_MENU (Alt)
+            bool fgAllowed = !paused && IsGameOrSelfForeground();
+            bool noMod = (GetAsyncKeyState(0x10) & 0x8000) == 0   // VK_SHIFT
+                      && (GetAsyncKeyState(0x11) & 0x8000) == 0   // VK_CONTROL
+                      && (GetAsyncKeyState(0x12) & 0x8000) == 0;  // VK_MENU (Alt)
             bool Down(BindAction action)
             {
                 if (paused) return false;
                 var b = settings.KeyFor(action);
-                return (kbAllowed && b.Key != 0 && (GetAsyncKeyState(b.Key) & 0x8000) != 0)
+                bool kbOk = fgAllowed && (action == BindAction.AllOff || noMod);
+                return (kbOk && b.Key != 0 && (GetAsyncKeyState(b.Key) & 0x8000) != 0)
                     || (b.WheelButton >= 0 && wheel != null && wheel.Button(b.WheelButton));
             }
             bool f5 = Down(BindAction.Engage), f8 = Down(BindAction.AllOff);

@@ -18,6 +18,10 @@ public sealed class RoadShape
     public required float[] Heights;       // world Y at each point
     public Vector2 Min, Max;
     public bool HasLaneLines = true;
+    /// <summary>True for actual unpaved surfaces (dirt, gravel, cobble, mud, sand, quarry); false for paved asphalt even if unmarked.</summary>
+    public bool IsUnpaved;
+    /// <summary>True when this road item carries motorway or expressway lanes.</summary>
+    public bool IsHighway;
     /// <summary>Per-slot lane-line confidence matching <see cref="Slots"/>.</summary>
     public bool[] SlotHasLaneLines = [];
 
@@ -147,7 +151,10 @@ public sealed class LaneMap
         }
 
         var nodeMarkedRoads = new HashSet<ulong>();
+        var nodePavedRoads = new HashSet<ulong>();
         var nodeAnyRoads = new HashSet<ulong>();
+        var nodeHighwayRoads = new HashSet<ulong>();
+        var nodeLocalRoads = new HashSet<ulong>();
         foreach (var road in map.Roads)
         {
             if (!map.Nodes.TryGetValue(road.Node0Uid, out var a) || !map.Nodes.TryGetValue(road.Node1Uid, out var b)) continue;
@@ -169,21 +176,36 @@ public sealed class LaneMap
                 hs[i] = p.Y;
             }
             var slotMarked = new bool[slots.Length];
-            bool anyDrivable = false, anyMarked = false;
+            bool anyDrivable = false, anyMarked = false, isHighway = false;
+            bool cityOrLocalVariant = (look?.Name.Contains("city", StringComparison.OrdinalIgnoreCase) ?? false)
+                || VariantIsLocalOrCity(road.RightLanesVariant)
+                || VariantIsLocalOrCity(road.LeftLanesVariant);
             for (int si = 0; si < slots.Length; si++)
             {
                 bool m = SlotHasLaneLines(road, look, slots[si]);
                 slotMarked[si] = m;
-                if (slots[si].Drivable) { anyDrivable = true; if (m) anyMarked = true; }
+                if (slots[si].Drivable)
+                {
+                    anyDrivable = true;
+                    if (m) anyMarked = true;
+                    if (!cityOrLocalVariant
+                        && (slots[si].Type.Contains("motorway", StringComparison.OrdinalIgnoreCase)
+                            || slots[si].Type.Contains("expressway", StringComparison.OrdinalIgnoreCase)))
+                        isHighway = true;
+                }
             }
             bool roadMarked = anyDrivable ? anyMarked : (look?.HasLaneLines ?? true);
+            bool roadUnpaved = RoadIsUnpaved(road, look);
             if (anyDrivable)
             {
                 nodeAnyRoads.Add(road.Node0Uid);
                 nodeAnyRoads.Add(road.Node1Uid);
                 if (anyMarked) { nodeMarkedRoads.Add(road.Node0Uid); nodeMarkedRoads.Add(road.Node1Uid); }
+                if (!roadUnpaved) { nodePavedRoads.Add(road.Node0Uid); nodePavedRoads.Add(road.Node1Uid); }
+                if (isHighway) { nodeHighwayRoads.Add(road.Node0Uid); nodeHighwayRoads.Add(road.Node1Uid); }
+                else { nodeLocalRoads.Add(road.Node0Uid); nodeLocalRoads.Add(road.Node1Uid); }
             }
-            var shape = new RoadShape { Road = road, Look = look, Slots = slots, StartOffsets = startOffsets, Points = pts, Normals = normals, Heights = hs, HasLaneLines = roadMarked, SlotHasLaneLines = slotMarked };
+            var shape = new RoadShape { Road = road, Look = look, Slots = slots, StartOffsets = startOffsets, Points = pts, Normals = normals, Heights = hs, HasLaneLines = roadMarked, IsUnpaved = roadUnpaved, IsHighway = isHighway, SlotHasLaneLines = slotMarked };
             (shape.Min, shape.Max) = Bounds(pts);
             float reach = LaneLayout.LaneWidth;
             for (int i = 0; i < slots.Length; i++)
@@ -202,10 +224,54 @@ public sealed class LaneMap
         }
 
         var companyPrefabs = new HashSet<ulong>(map.Companies.Select(c => c.PrefabUid));
+        Lane? FindIncomingRoadLane(Vector2 entryPos, float entryHeight, Vector2 entryDir)
+        {
+            Lane? best = null;
+            float bestD2 = 1.4f * 1.4f;
+            foreach (var c in LanesNear(entryPos.X, entryPos.Y, 2.5f))
+            {
+                if (c.Road == null || !c.Drivable || c.Points.Length < 2) continue;
+                float d2 = Vector2.DistanceSquared(c.Points[^1], entryPos);
+                if (d2 >= bestD2 || MathF.Abs(c.Heights[^1] - entryHeight) > 3f) continue;
+                var seg = c.Points[^1] - c.Points[^2];
+                if (seg.LengthSquared() < 1e-6f) continue;
+                if (Vector2.Dot(Vector2.Normalize(seg), entryDir) < 0.85f) continue;
+                bestD2 = d2;
+                best = c;
+            }
+            return best;
+        }
+
         foreach (var item in map.Prefabs)
         {
             if (PrefabPlacement.TryCreate(map, defs, item) is not PrefabPlacement p || p.Descriptor.Curves.Length == 0) { PrefabsWithoutLanes++; continue; }
             bool prefabMarked = PrefabHasLaneLines(item, defs, companyPrefabs, nodeAnyRoads, nodeMarkedRoads);
+            bool prefabDepot = PrefabIsDepotOrYard(item, defs, companyPrefabs);
+            bool prefabUnpaved = PrefabIsUnpaved(item, defs, nodeAnyRoads, nodePavedRoads);
+            bool touchesHw = false, touchesLocal = false;
+            var armKinds = new ArmKind[p.Descriptor.Nodes.Length];
+            for (int mi = 0; mi < item.NodeUids.Length; mi++)
+            {
+                ulong nu = item.NodeUids[mi];
+                if (nodeHighwayRoads.Contains(nu)) touchesHw = true;
+                if (nodeLocalRoads.Contains(nu)) touchesLocal = true;
+
+                int di = p.DescriptorNodeIndex(mi);
+                if (di < 0 || di >= armKinds.Length) continue;
+                if (!map.Nodes.TryGetValue(nu, out var mn)) { armKinds[di] = ArmKind.DeadEnd; continue; }
+                ulong other = mn.ForwardItemUid == item.Uid ? mn.BackwardItemUid : mn.ForwardItemUid;
+                if (other == 0) armKinds[di] = ArmKind.DeadEnd;
+                else if (roadByUid.ContainsKey(other)) armKinds[di] = ArmKind.Road;
+                else if (PrefabsByUid.TryGetValue(other, out var otherPf))
+                {
+                    bool otherDepot = PrefabIsDepotOrYard(otherPf, defs, companyPrefabs);
+                    bool otherHasCurves = defs.Descriptor(otherPf.Model)?.Curves.Length > 0;
+                    armKinds[di] = otherDepot || !otherHasCurves ? ArmKind.Driveway : ArmKind.Road;
+                }
+                else armKinds[di] = ArmKind.Driveway;
+            }
+            bool prefabHighway = touchesHw && !touchesLocal;
+            _prefabVisuals[item] = PrefabVisual.Build(item, p, prefabHighway, prefabDepot, prefabUnpaved, prefabMarked, armKinds, FindIncomingRoadLane);
             for (int ci = 0; ci < p.Descriptor.Curves.Length; ci++)
             {
                 var c = p.Descriptor.Curves[ci];
@@ -270,6 +336,66 @@ public sealed class LaneMap
             || s.Contains("nolane", StringComparison.OrdinalIgnoreCase);
     }
 
+    private static bool TokenIsUnpaved(ulong token)
+    {
+        if (token == 0) return false;
+        string s = Scs.Token.ToString(token);
+        return s.Contains("no_asphalt", StringComparison.OrdinalIgnoreCase)
+            || s.Contains("dirt", StringComparison.OrdinalIgnoreCase)
+            || s.Contains("gravel", StringComparison.OrdinalIgnoreCase)
+            || s.Contains("gravl", StringComparison.OrdinalIgnoreCase)
+            || s.Contains("mud", StringComparison.OrdinalIgnoreCase)
+            || s.Contains("sand", StringComparison.OrdinalIgnoreCase)
+            || s.Contains("dust", StringComparison.OrdinalIgnoreCase)
+            || s.Contains("cobble", StringComparison.OrdinalIgnoreCase)
+            || s.Contains("unpaved", StringComparison.OrdinalIgnoreCase)
+            || s.Contains("quarry", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool RoadIsUnpaved(RoadItem road, RoadLook? look)
+    {
+        if (TokenIsUnpaved(road.RightTemplateLook) || TokenIsUnpaved(road.LeftTemplateLook)
+            || TokenIsUnpaved(road.RightTemplateVariant) || TokenIsUnpaved(road.LeftTemplateVariant)
+            || TokenIsUnpaved(road.RightLanesVariant) || TokenIsUnpaved(road.LeftLanesVariant))
+            return true;
+        if (look != null)
+        {
+            string n = look.Name.ToLowerInvariant();
+            if (n.Contains("dirt") || n.Contains("gravel") || n.Contains("gravl") || n.Contains("cobble")
+                || n.Contains("unpaved") || n.Contains("quarry") || n.Contains("sand") || n.Contains("mud")
+                || n.Contains("ground road"))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool PrefabIsUnpaved(PrefabItem item, GameDefs defs, HashSet<ulong> nodeAnyRoads, HashSet<ulong> nodePavedRoads)
+    {
+        if (TokenIsUnpaved(item.Variant)) return true;
+        if (defs.PrefabDescriptorPaths.TryGetValue(item.Model, out string? desc))
+        {
+            string d = desc.ToLowerInvariant();
+            if (d.Contains("dirt") || d.Contains("gravel") || d.Contains("quarry") || d.Contains("mud")
+                || d.Contains("sand") || d.Contains("unpaved"))
+                return true;
+        }
+        bool touchesRoad = false, touchesPaved = false;
+        foreach (ulong nu in item.NodeUids)
+        {
+            if (nodeAnyRoads.Contains(nu)) touchesRoad = true;
+            if (nodePavedRoads.Contains(nu)) { touchesPaved = true; break; }
+        }
+        return touchesRoad && !touchesPaved;
+    }
+
+    private static bool VariantIsLocalOrCity(ulong token)
+    {
+        if (token == 0) return false;
+        string s = Scs.Token.ToString(token);
+        return s.Contains("local", StringComparison.OrdinalIgnoreCase)
+            || s.Contains("city", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static bool SlotHasLaneLines(RoadItem road, RoadLook? look, RoadLaneSlot slot)
     {
         if (look != null && !look.HasLaneLines) return false;
@@ -327,10 +453,28 @@ public sealed class LaneMap
         }
     }
 
+    private static bool PrefabIsDepotOrYard(PrefabItem item, GameDefs defs, HashSet<ulong> companyPrefabs)
+    {
+        if (companyPrefabs.Contains(item.Uid)) return true;
+        if (defs.PrefabDescriptorPaths.TryGetValue(item.Model, out string? desc))
+        {
+            string d = desc.ToLowerInvariant();
+            if (d.Contains("parking") || d.Contains("garage") || d.Contains("depot") || d.Contains("yard")
+                || d.Contains("quarry") || d.Contains("farm") || d.Contains("gas") || d.Contains("fuel")
+                || d.Contains("service") || d.Contains("toll") || d.Contains("border"))
+                return true;
+        }
+        return false;
+    }
+
     private readonly Dictionary<PrefabItem, List<Lane>> _prefabLanes = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<PrefabItem, PrefabVisual> _prefabVisuals = new(ReferenceEqualityComparer.Instance);
 
     /// <summary>All lane paths of one junction piece.</summary>
     public IReadOnlyList<Lane> LanesOf(PrefabItem prefab) => _prefabLanes.TryGetValue(prefab, out var list) ? list : [];
+
+    /// <summary>Precomputed visual metadata (arms, roundabout island, stop bars, turn arrows) for one prefab.</summary>
+    public PrefabVisual? VisualOf(PrefabItem prefab) => _prefabVisuals.TryGetValue(prefab, out var v) ? v : null;
 
     private static (Vector2 Min, Vector2 Max) Bounds(Vector2[] pts)
     {

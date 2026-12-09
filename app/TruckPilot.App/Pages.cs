@@ -434,6 +434,9 @@ internal sealed class GeneralPage : Page
         var theme = new Segmented(["System", "Dark", "Light"], (int)s.Theme);
         theme.Changed += i => Settings.Update(x => x.Theme = (ThemeChoice)i);
         look.Add(new Row("Theme", "The app and the driving view.", theme));
+        var roadVis = new Segmented(["Off-highway", "Always", "Off"], (int)s.RoadSurfaces);
+        roadVis.Changed += i => Settings.Update(x => x.RoadSurfaces = (RoadSurfaceMode)i);
+        look.Add(new Row("Road surfaces", "Show filled roads, curbs, stop lines and turn arrows in towns and intersections.", roadVis));
         var onTop = new Toggle(s.AlwaysOnTop);
         onTop.Changed += on => Settings.Update(x => x.AlwaysOnTop = on);
         look.Add(new Row("Always on top", "Keeps TruckPilot visible above borderless-windowed games.", onTop));

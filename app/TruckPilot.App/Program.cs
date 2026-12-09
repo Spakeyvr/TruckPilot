@@ -107,9 +107,17 @@ internal static class Program
             }
             float? blendOverride = args.FirstOrDefault(a => a.StartsWith("BLEND=", StringComparison.Ordinal)) is string bArg
                 && float.TryParse(bArg["BLEND=".Length..], CultureInfo.InvariantCulture, out float bv) ? bv : null;
+            float? surfBlendOverride = args.FirstOrDefault(a => a.StartsWith("SBLEND=", StringComparison.Ordinal)) is string sbArg
+                && float.TryParse(sbArg["SBLEND=".Length..], CultureInfo.InvariantCulture, out float sbv) ? sbv : null;
+            RoadSurfaceMode? surfOverride = args.FirstOrDefault(a => a.StartsWith("SURFACES=", StringComparison.OrdinalIgnoreCase)) is string sArg
+                && Enum.TryParse<RoadSurfaceMode>(sArg["SURFACES=".Length..], ignoreCase: true, out var sm) && Enum.IsDefined(sm) ? sm : null;
             using var bmp = new Bitmap(1280, 720, PixelFormat.Format24bppRgb);
             using (var g = Graphics.FromImage(bmp))
-            using (var view = new DriveView(lanes) { Instant = true, OverridePathBlend = blendOverride, Colors = args.Contains("light") ? DriveView.Light : DriveView.Dark }) view.Draw(g, bmp.Width, bmp.Height, state);
+            using (var view = new DriveView(lanes) { Instant = true, OverridePathBlend = blendOverride, OverrideSurfaceBlend = surfBlendOverride, OverrideRoadSurfaceMode = surfOverride, Colors = args.Contains("light") ? DriveView.Light : DriveView.Dark })
+            {
+                view.Draw(g, bmp.Width, bmp.Height, state);
+                if (args.Contains("DEBUG")) Console.WriteLine(view.Debug);
+            }
             bmp.Save(args[1], ImageFormat.Png);
             return 0;
         }
@@ -163,7 +171,9 @@ internal static class Program
             foreach (var grp in groups)
             {
                 var all = lanes.LanesNear(px, pz, 600f).Where(l => ReferenceEquals(l.Prefab, grp.Key)).ToList();
-                Console.WriteLine($"prefab {TruckPilot.Map.Scs.Token.ToString(grp.Key.Model)}: {all.Count} paths ({all.Count(l => l.Drivable)} drivable)");
+                var vis = lanes.VisualOf(grp.Key);
+                string semName = grp.Key.Semaphores == 0 ? "<0>" : TruckPilot.Map.Scs.Token.ToString(grp.Key.Semaphores);
+                Console.WriteLine($"prefab {TruckPilot.Map.Scs.Token.ToString(grp.Key.Model)}: sem={semName}, {all.Count} paths ({all.Count(l => l.Drivable)} drivable), stops={vis?.StopBars.Length ?? 0}, arrows={vis?.Arrows.Length ?? 0}");
                 foreach (var l in all.Take(12))
                     Console.WriteLine(FormattableString.Invariant($"   path {l.CurveIndex} drivable {l.Drivable} pts {l.Points.Length} from {l.Points[0].X:0.0},{l.Points[0].Y:0.0} to {l.Points[^1].X:0.0},{l.Points[^1].Y:0.0} h {l.Heights[0]:0.0}..{l.Heights[^1]:0.0} len {l.Points.Zip(l.Points.Skip(1), System.Numerics.Vector2.Distance).Sum():0}"));
                 var strips = DriveView.JunctionLines(all.Where(l => l.Drivable).ToList());

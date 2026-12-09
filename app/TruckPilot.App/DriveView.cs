@@ -14,7 +14,7 @@ namespace TruckPilot.App;
 /// Drawn with plain 2D calls: everything on the ground is projected by hand.
 /// Coordinates used here are the truck's own: x = right, y = ahead, z = up, origin on the ground under the truck.
 /// </summary>
-internal sealed class DriveView(LaneMap map) : IDisposable
+internal sealed partial class DriveView(LaneMap map) : IDisposable
 {
     // Where the picture is taken from: meters behind and above the truck, looking down this many degrees, and how
     // large (focal length per window height) and where (share of the height) the truck is. With a trailer the camera
@@ -39,11 +39,26 @@ internal sealed class DriveView(LaneMap map) : IDisposable
     private static readonly Color Blue = Color.FromArgb(34, 126, 255);
 
     /// <summary>The colours of the picture: dark (the default) or light, following the app's theme.</summary>
-    internal sealed record Palette(Color Back, Color Line, Color Text, Color Dim, Color Inactive, Color MessageBack, Color MessageText, Color LaneBand, Color Ghost, Color Trailer, float Shadow, float TrailerOpacity);
-    internal static readonly Palette Dark = new(Color.FromArgb(27, 28, 30), Color.FromArgb(106, 109, 116), Color.FromArgb(240, 242, 246), Color.FromArgb(128, 132, 142),
-        Color.FromArgb(70, 73, 80), Color.FromArgb(225, 44, 46, 51), Color.FromArgb(240, 242, 246), Color.FromArgb(34, 60, 122), Color.FromArgb(184, 202, 236), Color.FromArgb(222, 226, 233), 1f, 0.6f);
-    internal static readonly Palette Light = new(Color.FromArgb(234, 236, 240), Color.FromArgb(160, 165, 174), Color.FromArgb(28, 30, 34), Color.FromArgb(108, 113, 122),
-        Color.FromArgb(190, 194, 201), Color.FromArgb(240, 255, 255, 255), Color.FromArgb(28, 30, 34), Color.FromArgb(178, 202, 244), Color.FromArgb(60, 104, 196), Color.FromArgb(196, 202, 212), 0.3f, 0.72f);
+    internal sealed record Palette(
+        Color Back, Color Line, Color Text, Color Dim, Color Inactive, Color MessageBack, Color MessageText,
+        Color LaneBand, Color Ghost, Color Trailer, float Shadow, float TrailerOpacity,
+        Color Asphalt, Color DirtAsphalt, Color Curb, Color CurbBevel, Color SurfaceLine, Color CenterLine, Color StopBar, Color Arrow);
+    internal static readonly Palette Dark = new(
+        Color.FromArgb(27, 28, 30), Color.FromArgb(106, 109, 116), Color.FromArgb(240, 242, 246), Color.FromArgb(128, 132, 142),
+        Color.FromArgb(70, 73, 80), Color.FromArgb(225, 44, 46, 51), Color.FromArgb(240, 242, 246),
+        Color.FromArgb(34, 60, 122), Color.FromArgb(184, 202, 236), Color.FromArgb(222, 226, 233), 1f, 0.6f,
+        Asphalt: Color.FromArgb(40, 42, 48), DirtAsphalt: Color.FromArgb(34, 34, 36),
+        Curb: Color.FromArgb(78, 82, 92), CurbBevel: Color.FromArgb(46, 48, 55),
+        SurfaceLine: Color.FromArgb(144, 150, 162), CenterLine: Color.FromArgb(166, 172, 184),
+        StopBar: Color.FromArgb(204, 210, 220), Arrow: Color.FromArgb(128, 134, 146));
+    internal static readonly Palette Light = new(
+        Color.FromArgb(228, 232, 238), Color.FromArgb(160, 165, 174), Color.FromArgb(28, 30, 34), Color.FromArgb(108, 113, 122),
+        Color.FromArgb(190, 194, 201), Color.FromArgb(240, 255, 255, 255), Color.FromArgb(28, 30, 34),
+        Color.FromArgb(178, 202, 244), Color.FromArgb(60, 104, 196), Color.FromArgb(196, 202, 212), 0.3f, 0.72f,
+        Asphalt: Color.FromArgb(252, 253, 255), DirtAsphalt: Color.FromArgb(240, 239, 235),
+        Curb: Color.FromArgb(182, 189, 200), CurbBevel: Color.FromArgb(210, 215, 224),
+        SurfaceLine: Color.FromArgb(146, 154, 166), CenterLine: Color.FromArgb(122, 130, 144),
+        StopBar: Color.FromArgb(120, 128, 142), Arrow: Color.FromArgb(166, 174, 186));
 
     /// <summary>Colours in use; set by the window when the theme changes.</summary>
     public Palette Colors { get; set; } = Dark;
@@ -59,6 +74,11 @@ internal sealed class DriveView(LaneMap map) : IDisposable
         public bool Dashed;
         /// <summary>True on roads with no painted lane lines: drawn noticeably more faded when disengaged to show lower confidence.</summary>
         public bool LowConfidence;
+        public bool IsCenterDivider;
+        public bool IsPrefabOpenEdge;
+        public bool IsShortPrefabFragment;
+        /// <summary>True for clean junction painted lines that fade in with FSD surfaces (replacing raw JunctionLines).</summary>
+        public bool SurfaceOnly;
     }
 
     private List<Strip> _marks = new();
@@ -199,6 +219,7 @@ internal sealed class DriveView(LaneMap map) : IDisposable
 
         if (s.Connected)
         {
+            UpdateSurfaceBlend(s, wallDt);
             RefreshScene(s);
             bool changing = s.Engaged && s.Lane.LaneChange != 0;
             if (changing) _lastChangeDir = s.Lane.LaneChange;
@@ -219,9 +240,12 @@ internal sealed class DriveView(LaneMap map) : IDisposable
                     : MathF.Max(pathTarget, _pathBlend - step);
             }
 
+            DrawRoadSurfaces(g);
             if (_changeShown > 0.02f) DrawLaneBand(g, s);
             PrepareFollowedBoundaries(s);
             foreach (var m in _marks) DrawMark(g, m, !s.Engaged && m.LowConfidence);
+            DrawIntersectionMarkings(g);
+            DrawHorizonFog(g, width, height);
             if (s.Engaged) DrawAutopilotGuidance(g, s);
             if (_changeShown > 0.02f) DrawGhost(g, s);
         }
@@ -292,6 +316,7 @@ internal sealed class DriveView(LaneMap map) : IDisposable
         _centerFmt.Dispose();
         _hintFmt.Dispose();
         DisposeHudFonts();
+        DisposeRoadSurfaces();
     }
 
     // ---- what to show ---------------------------------------------------------------------------------------
@@ -304,10 +329,16 @@ internal sealed class DriveView(LaneMap map) : IDisposable
     /// </summary>
     private void RefreshScene(DriveState s)
     {
-        if (Vector2.Distance(_cachedAt, _pos) < 8f && ReferenceEquals(_cachedRoute, s.RoutePoints) && _cachedRouteLength == s.RoutePoints.Length) return;
+        var surfMode = EffectiveSurfaceMode();
+        bool offHw = IsOffHighwayForSurfaces(s);
+        if (Vector2.Distance(_cachedAt, _pos) < 8f && ReferenceEquals(_cachedRoute, s.RoutePoints) && _cachedRouteLength == s.RoutePoints.Length
+            && _cachedOffHighway == offHw && _cachedSurfaceMode == surfMode) return;
         _cachedAt = _pos; _cachedRoute = s.RoutePoints; _cachedRouteLength = s.RoutePoints.Length;
+        _cachedOffHighway = offHw; _cachedSurfaceMode = surfMode;
 
         // The corridor: the route around the truck, or just the truck's own spot when it is on no lane.
+        // Off-highway uses a slightly wider corridor so cross-streets at intersections stretch cleanly across the viewport.
+        bool wideCity = surfMode != RoadSurfaceMode.Off && (offHw || surfMode == RoadSurfaceMode.Always);
         Vector2[] corridor; float[] corridorHeights; float full, zero;
         if (s.Lane.HasLane && s.RoutePoints.Length >= 2)
         {
@@ -316,7 +347,7 @@ internal sealed class DriveView(LaneMap map) : IDisposable
             while (from > 0 && back < 60f) { back += Vector2.Distance(s.RoutePoints[from], s.RoutePoints[from - 1]); from--; }
             while (to < s.RoutePoints.Length - 1 && ahead < 260f) { ahead += Vector2.Distance(s.RoutePoints[to], s.RoutePoints[to + 1]); to++; }
             (corridor, corridorHeights) = Resample(s.RoutePoints.AsSpan(from, to - from + 1), s.RouteHeights.AsSpan(from, to - from + 1), 6f);
-            full = 30f; zero = 45f;
+            full = wideCity ? 46f : 30f; zero = wideCity ? 66f : 45f;
         }
         else { corridor = [_pos]; corridorHeights = [_height]; full = 90f; zero = 130f; }
 
@@ -325,27 +356,45 @@ internal sealed class DriveView(LaneMap map) : IDisposable
         min -= new Vector2(zero); max += new Vector2(zero);
         bool Touches(Vector2 lo, Vector2 hi) => hi.X >= min.X && lo.X <= max.X && hi.Y >= min.Y && lo.Y <= max.Y;
 
+        float PointWeight(Vector2 pt, float h)
+        {
+            float bestD = float.MaxValue, bestH = 0;
+            for (int k = 0; k < corridor.Length; k++)
+            {
+                float d = Vector2.DistanceSquared(pt, corridor[k]);
+                if (d < bestD) { bestD = d; bestH = corridorHeights[k]; }
+            }
+            float lateral = Math.Clamp((zero - MathF.Sqrt(bestD)) / (zero - full), 0, 1);
+            float level = Math.Clamp((5f - MathF.Abs(h - bestH)) / 1.5f, 0, 1);
+            return lateral * level;
+        }
+
         float[]? Weights(Vector2[] pts, float[] hs)
         {
             var w = new float[pts.Length];
             bool any = false;
             for (int i = 0; i < pts.Length; i++)
             {
-                float bestD = float.MaxValue, bestH = 0;
-                for (int k = 0; k < corridor.Length; k++)
-                {
-                    float d = Vector2.DistanceSquared(pts[i], corridor[k]);
-                    if (d < bestD) { bestD = d; bestH = corridorHeights[k]; }
-                }
-                float lateral = Math.Clamp((zero - MathF.Sqrt(bestD)) / (zero - full), 0, 1);
-                float level = Math.Clamp((5f - MathF.Abs(hs[i] - bestH)) / 1.5f, 0, 1);
-                w[i] = lateral * level;
+                w[i] = PointWeight(pts[i], hs[i]);
                 any |= w[i] > 0;
             }
             return any ? w : null;
         }
 
         var marks = new List<Strip>();
+        var bevelPolys = new List<SurfacePoly>();
+        var curbPolys = new List<SurfacePoly>();
+        var asphaltPolys = new List<SurfacePoly>();
+        var plateBevelPolys = new List<SurfacePoly>();
+        var plateCurbPolys = new List<SurfacePoly>();
+        var plateAsphaltPolys = new List<SurfacePoly>();
+        var apronPolys = new List<(SurfacePoly Poly, float Alpha)>();
+        var dirtPolys = new List<SurfacePoly>();
+        var islandCurbPolys = new List<SurfacePoly>();
+        var islandFillPolys = new List<SurfacePoly>();
+        var stopBars = new List<StopBar>();
+        var turnArrows = new List<LaneArrow>();
+
         var center = (min + max) / 2;
         float radius = Vector2.Distance(min, max) / 2;
         var prefabs = new HashSet<Sectors.PrefabItem>(ReferenceEqualityComparer.Instance);
@@ -363,11 +412,19 @@ internal sealed class DriveView(LaneMap map) : IDisposable
                 .OrderBy(i => road.Slots[i].Offset)
                 .ToList();
             if (ordered.Count == 0 || Weights(road.Points, road.Heights) is not float[] w) continue;
-            void Line(float startLat, float endLat, bool dashed, bool lowConfidence) =>
-                marks.Add(new Strip { P = road.Offset(startLat, endLat), H = road.Heights, W = w, Dashed = dashed, LowConfidence = lowConfidence });
+
+            AddRoadSurfacePolys(road, ordered, w, bevelPolys, curbPolys, asphaltPolys, dirtPolys);
+
+            void Line(float startLat, float endLat, bool dashed, bool lowConfidence, bool centerDivider) =>
+                marks.Add(new Strip
+                {
+                    P = road.Offset(startLat, endLat), H = road.Heights, W = w,
+                    Dashed = dashed, LowConfidence = lowConfidence,
+                    IsCenterDivider = centerDivider,
+                });
             int first = ordered[0], last = ordered[^1];
-            Line(road.StartOffset(first) - road.Slots[first].Width / 2, road.Slots[first].Offset - road.Slots[first].Width / 2, false, !road.SlotMarked(first));
-            Line(road.StartOffset(last) + road.Slots[last].Width / 2, road.Slots[last].Offset + road.Slots[last].Width / 2, false, !road.SlotMarked(last));
+            Line(road.StartOffset(first) - road.Slots[first].Width / 2, road.Slots[first].Offset - road.Slots[first].Width / 2, false, !road.SlotMarked(first), false);
+            Line(road.StartOffset(last) + road.Slots[last].Width / 2, road.Slots[last].Offset + road.Slots[last].Width / 2, false, !road.SlotMarked(last), false);
             for (int i = 0; i + 1 < ordered.Count; i++)
             {
                 int a = ordered[i], b = ordered[i + 1];
@@ -376,27 +433,160 @@ internal sealed class DriveView(LaneMap map) : IDisposable
                 float endA = road.Slots[a].Offset, endB = road.Slots[b].Offset;
                 if (endB - endA > halfA + halfB + 0.3f || startB - startA > halfA + halfB + 0.3f)
                 {
-                    Line(startA + halfA, endA + halfA, false, !road.SlotMarked(a));
-                    Line(startB - halfB, endB - halfB, false, !road.SlotMarked(b));
+                    Line(startA + halfA, endA + halfA, false, !road.SlotMarked(a), false);
+                    Line(startB - halfB, endB - halfB, false, !road.SlotMarked(b), false);
                 }
-                else Line((startA + startB) / 2, (endA + endB) / 2, road.Slots[a].WithItem == road.Slots[b].WithItem, !road.SlotMarked(a) && !road.SlotMarked(b));
+                else
+                {
+                    bool sameDir = road.Slots[a].WithItem == road.Slots[b].WithItem;
+                    Line((startA + startB) / 2, (endA + endB) / 2, sameDir, !road.SlotMarked(a) && !road.SlotMarked(b), !sameDir);
+                }
             }
         }
 
         if (_prefabMarks.Count > 300) _prefabMarks.Clear();
+        if (_prefabSurfaces.Count > 300) _prefabSurfaces.Clear();
         foreach (var prefab in prefabs)
         {
             // from all of the junction's paths, not only those near the truck now: the lines are kept for the junction
             var prefabLanes = map.LanesOf(prefab);
+            var vis = map.VisualOf(prefab);
             bool prefabLowConf = prefabLanes.Count > 0 && !prefabLanes[0].HasLaneLines;
+            bool multiArmJunction = vis != null && !vis.IsHighway && vis.Arms.Length >= 3 && !vis.IsDepotOrYard && !vis.IsMultiLevel;
+            bool clearInterior = vis is { HasCompactJunctionPlate: true };
+
             if (!_prefabMarks.TryGetValue(prefab, out var lines)) _prefabMarks[prefab] = lines = JunctionLines(prefabLanes.Where(l => l.Drivable).ToList());
             foreach (var line in lines)
-                if (Weights(line.P, line.H) is float[] w) marks.Add(new Strip { P = line.P, H = line.H, W = w, Dashed = line.Dashed, LowConfidence = prefabLowConf });
+            {
+                if (Weights(line.P, line.H) is float[] w)
+                {
+                    marks.Add(new Strip
+                    {
+                        P = line.P, H = line.H, W = w, Dashed = line.Dashed, LowConfidence = prefabLowConf,
+                        IsPrefabOpenEdge = clearInterior || (multiArmJunction && line.IsPrefabOpenEdge),
+                        IsShortPrefabFragment = multiArmJunction && line.IsShortPrefabFragment,
+                    });
+                }
+            }
+
+            // Emit clean continuous junction edge & through-road lines (faded in with FSD surfaces).
+            if (vis != null && vis.PaintedLines.Length > 0)
+            {
+                foreach (var pl in vis.PaintedLines)
+                {
+                    if (Weights(pl.Points, pl.Heights) is not float[] w) continue;
+                    if (pl.FadeStart || pl.FadeEnd) ApplyEndFade(pl.Points, w, pl.FadeStart, pl.FadeEnd, 3.2f);
+                    marks.Add(new Strip
+                    {
+                        P = pl.Points, H = pl.Heights, W = w,
+                        Dashed = pl.Dashed, LowConfidence = prefabLowConf,
+                        IsCenterDivider = pl.IsCenterDivider,
+                        SurfaceOnly = true,
+                    });
+                }
+            }
+
+            if (!_prefabSurfaces.TryGetValue(prefab, out var ps))
+                _prefabSurfaces[prefab] = ps = BuildPrefabSurfaceCache(prefabLanes, vis);
+
+            // Only emit prefab surfaces that lie on the corridor's vertical deck & within lateral reach.
+            bool PolyInCorridor(SurfacePoly sp)
+            {
+                if (!Touches(sp.Min, sp.Max)) return false;
+                // Check centroid and a few perimeter samples so multi-level decks above/below are dropped cleanly.
+                var c = (sp.Min + sp.Max) * 0.5f;
+                float ch = sp.H[sp.H.Length / 2];
+                if (PointWeight(c, ch) > 0.04f) return true;
+                int step = Math.Max(1, sp.P.Length / 6);
+                for (int k = 0; k < sp.P.Length; k += step)
+                    if (PointWeight(sp.P[k], sp.H[k]) > 0.04f) return true;
+                return false;
+            }
+
+            foreach (var sp in ps.Bevel) if (PolyInCorridor(sp)) bevelPolys.Add(sp);
+            foreach (var sp in ps.Curb) if (PolyInCorridor(sp)) curbPolys.Add(sp);
+            foreach (var sp in ps.Asphalt)
+            {
+                if (!PolyInCorridor(sp)) continue;
+                if (sp.IsDirt) dirtPolys.Add(sp); else asphaltPolys.Add(sp);
+            }
+            if (ps.PlateBevel != null && PolyInCorridor(ps.PlateBevel)) plateBevelPolys.Add(ps.PlateBevel);
+            if (ps.PlateCurb != null && PolyInCorridor(ps.PlateCurb)) plateCurbPolys.Add(ps.PlateCurb);
+            if (ps.PlateAsphalt != null && PolyInCorridor(ps.PlateAsphalt))
+            {
+                if (ps.PlateAsphalt.IsDirt) dirtPolys.Add(ps.PlateAsphalt); else plateAsphaltPolys.Add(ps.PlateAsphalt);
+            }
+            foreach (var apron in ps.Aprons)
+                if (PolyInCorridor(apron.Poly)) apronPolys.Add(apron);
+            if (ps.IslandCurb != null && PolyInCorridor(ps.IslandCurb)) islandCurbPolys.Add(ps.IslandCurb);
+            if (ps.IslandFill != null && PolyInCorridor(ps.IslandFill)) islandFillPolys.Add(ps.IslandFill);
+
+            if (vis != null)
+            {
+                foreach (var bar in vis.StopBars)
+                    if (PointWeight((bar.Left + bar.Right) * 0.5f, bar.Height) > 0.08f) stopBars.Add(bar);
+                foreach (var arrow in vis.Arrows)
+                {
+                    if (PointWeight(arrow.Position, arrow.Height) <= 0.08f) continue;
+                    // Only show turn arrows in lanes travelling the truck's direction (skip oncoming lanes pointing at the camera).
+                    var refDir = CorridorDirectionNear(corridor, arrow.Position, _fwd);
+                    if (Vector2.Dot(arrow.Direction, refDir) > 0.35f) turnArrows.Add(arrow);
+                }
+            }
         }
         _marks = marks;
-        Debug = $"corridor {corridor.Length} pts h {corridorHeights.Min():0.0}..{corridorHeights.Max():0.0}, prefabs {prefabs.Count}, prefab lines {prefabs.Sum(k => _prefabMarks[k].Count)}, marks {marks.Count}";
+        _bevelPolys = bevelPolys;
+        _curbPolys = curbPolys;
+        _asphaltPolys = asphaltPolys;
+        _plateBevelPolys = plateBevelPolys;
+        _plateCurbPolys = plateCurbPolys;
+        _plateAsphaltPolys = plateAsphaltPolys;
+        _apronPolys = apronPolys;
+        _dirtPolys = dirtPolys;
+        _islandCurbPolys = islandCurbPolys;
+        _islandFillPolys = islandFillPolys;
+        _stopBars = stopBars;
+        _turnArrows = turnArrows;
+        Debug = $"corridor {corridor.Length} pts h {corridorHeights.Min():0.0}..{corridorHeights.Max():0.0}, prefabs {prefabs.Count}, asphalt {asphaltPolys.Count}, stops {stopBars.Count}, arrows {turnArrows.Count}, marks {marks.Count}";
     }
     public string Debug = "";
+
+    private static void ApplyEndFade(Vector2[] pts, float[] w, bool fadeStart, bool fadeEnd, float fadeDist)
+    {
+        if (fadeStart)
+        {
+            float d = 0f;
+            for (int i = 0; i < pts.Length && d < fadeDist; i++)
+            {
+                if (i > 0) d += Vector2.Distance(pts[i - 1], pts[i]);
+                w[i] *= Math.Clamp(d / fadeDist, 0f, 1f);
+            }
+        }
+        if (fadeEnd)
+        {
+            float d = 0f;
+            for (int i = pts.Length - 1; i >= 0 && d < fadeDist; i--)
+            {
+                if (i + 1 < pts.Length) d += Vector2.Distance(pts[i + 1], pts[i]);
+                w[i] *= Math.Clamp(d / fadeDist, 0f, 1f);
+            }
+        }
+    }
+
+    private static Vector2 CorridorDirectionNear(Vector2[] corridor, Vector2 pt, Vector2 fallback)
+    {
+        if (corridor.Length < 2) return fallback;
+        int best = 0;
+        float bestD2 = float.MaxValue;
+        for (int i = 0; i < corridor.Length; i++)
+        {
+            float d2 = Vector2.DistanceSquared(corridor[i], pt);
+            if (d2 < bestD2) { bestD2 = d2; best = i; }
+        }
+        int i0 = Math.Max(0, best - 1), i1 = Math.Min(corridor.Length - 1, best + 1);
+        var seg = corridor[i1] - corridor[i0];
+        return seg.LengthSquared() > 1e-6f ? Vector2.Normalize(seg) : fallback;
+    }
 
     /// <summary>Copies a polyline, adding points so that no piece is longer than <paramref name="maxStep"/> meters.</summary>
     private static (Vector2[] P, float[] H) Resample(ReadOnlySpan<Vector2> pts, ReadOnlySpan<float> hs, float maxStep)
@@ -431,10 +621,21 @@ internal sealed class DriveView(LaneMap map) : IDisposable
             if (pts.Length < 2) continue;
             for (int side = -1; side <= 1; side += 2)
             {
-                var run = new List<Vector2>(); var runH = new List<float>(); int runKind = 0;      // 0 none, 1 solid, 2 dashed
+                var run = new List<Vector2>(); var runH = new List<float>(); int runKind = 0;      // 0 none, 1 solid open edge, 2 dashed same-dir, 3 solid opposite-dir
                 void Flush()
                 {
-                    if (run.Count >= 2) result.Add(new Strip { P = run.ToArray(), H = runH.ToArray(), W = [], Dashed = runKind == 2 });
+                    if (run.Count >= 2)
+                    {
+                        float totalLen = 0;
+                        for (int k = 1; k < run.Count; k++) totalLen += Vector2.Distance(run[k - 1], run[k]);
+                        result.Add(new Strip
+                        {
+                            P = run.ToArray(), H = runH.ToArray(), W = [],
+                            Dashed = runKind == 2,
+                            IsPrefabOpenEdge = runKind == 1,
+                            IsShortPrefabFragment = totalLen < 8f,
+                        });
+                    }
                     run = new List<Vector2>(); runH = new List<float>();
                 }
                 for (int i = 0; i < pts.Length; i++)
@@ -467,7 +668,7 @@ internal sealed class DriveView(LaneMap map) : IDisposable
                     int kind;
                     if (nearest < 2.0f) kind = 0;
                     else if (nearest <= 2.5f)
-                        kind = MathF.Abs(nearestDot) < 0.7f || a.CurveIndex > nearestLane!.CurveIndex ? 0 : nearestDot > 0 ? 2 : 1;      // drawn once, by the lower-numbered path
+                        kind = MathF.Abs(nearestDot) < 0.7f || a.CurveIndex > nearestLane!.CurveIndex ? 0 : nearestDot > 0 ? 2 : 3;      // drawn once, by the lower-numbered path
                     else kind = 1;
                     if (kind != runKind) { Flush(); runKind = kind; }
                     if (kind != 0) { run.Add(pts[i] + new Vector2(-dir.Y, dir.X) * (side * half)); runH.Add(hs[i]); }
@@ -483,7 +684,24 @@ internal sealed class DriveView(LaneMap map) : IDisposable
     /// <summary>A painted line; dashed lines are 6 m paint, 9 m gap. Faded when low-confidence and disengaged.</summary>
     private void DrawMark(Graphics g, Strip m, bool faded = false)
     {
+        float surf = SurfaceStrengthFor();
         float fadeScale = faded ? 0.32f : 1f;
+        if (m.SurfaceOnly)
+        {
+            fadeScale *= surf;
+        }
+        else if (surf > 0.01f)
+        {
+            // When FSD surfaces are active, replace raw prefab open edges & short scraps with the clean continuous
+            // junction lines, while keeping road outer edge lines crisp and aligned inside the curb.
+            if (m.IsPrefabOpenEdge || m.IsShortPrefabFragment) fadeScale *= 1f - surf;
+        }
+        if (fadeScale < 0.03f) return;
+
+        var baseColor = surf > 0.01f ? Mix(Back, Colors.Asphalt, surf) : Back;
+        var inkColor = surf > 0.01f ? Mix(Line, m.IsCenterDivider ? Colors.CenterLine : Colors.SurfaceLine, surf) : Line;
+        float widthMeters = m.IsCenterDivider && surf > 0.01f ? 0.20f + 0.03f * surf : 0.20f;
+
         bool checkFollowed = _followedLeft.Length >= 2 && (_followedLeftGrayScale < 0.99f || _followedRightGrayScale < 0.99f) && StripTouchesFollowed(m);
         float along = 0;
         for (int i = 0; i + 1 < m.P.Length; i++)
@@ -495,7 +713,7 @@ internal sealed class DriveView(LaneMap map) : IDisposable
             if (weight > 0.02f && len > 0.001f)
             {
                 float ha = m.H[i], hb = m.H[i + 1];
-                if (!m.Dashed) Paint(g, a, ha, b, hb, weight);
+                if (!m.Dashed) Paint(g, a, ha, b, hb, weight, baseColor, inkColor, widthMeters);
                 else
                 {
                     float t = 0;
@@ -504,7 +722,7 @@ internal sealed class DriveView(LaneMap map) : IDisposable
                         float phase = (along + t) % 15f;
                         float step = MathF.Max(0.01f, phase < 6f ? MathF.Min(6f - phase, len - t) : MathF.Min(15f - phase, len - t));
                         float t1 = MathF.Min(1, (t + step) / len);
-                        if (phase < 6f) Paint(g, Vector2.Lerp(a, b, t / len), ha + (hb - ha) * t / len, Vector2.Lerp(a, b, t1), ha + (hb - ha) * t1, weight);
+                        if (phase < 6f) Paint(g, Vector2.Lerp(a, b, t / len), ha + (hb - ha) * t / len, Vector2.Lerp(a, b, t1), ha + (hb - ha) * t1, weight, baseColor, inkColor, widthMeters);
                         t += step;
                     }
                 }
@@ -513,7 +731,7 @@ internal sealed class DriveView(LaneMap map) : IDisposable
         }
     }
 
-    private void Paint(Graphics g, Vector2 a, float ha, Vector2 b, float hb, float weight)
+    private void Paint(Graphics g, Vector2 a, float ha, Vector2 b, float hb, float weight, Color baseColor, Color inkColor, float widthMeters)
     {
         var ca = ToCamera(ToTruck(a, ha + 0.02f));
         var cb = ToCamera(ToTruck(b, hb + 0.02f));
@@ -521,8 +739,8 @@ internal sealed class DriveView(LaneMap map) : IDisposable
         float strength = weight * Visibility(depth);
         if (MathF.Max(ca.Z, cb.Z) < Near || strength < 0.03f || MathF.Abs(ca.X) > MathF.Max(depth, 0) * 1.6f + 40) return;
         if (!ProjectSegment(ca, cb, out var pa, out var pb)) return;
-        _roadPen.Color = Mix(Back, Line, strength);
-        _roadPen.Width = Math.Clamp(_focal * 0.2f / MathF.Max(depth, Near), 1f, 7f);
+        _roadPen.Color = Mix(baseColor, inkColor, strength);
+        _roadPen.Width = Math.Clamp(_focal * widthMeters / MathF.Max(depth, Near), 1f, 7f);
         g.DrawLine(_roadPen, pa, pb);
     }
 

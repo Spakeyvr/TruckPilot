@@ -15,6 +15,7 @@ internal sealed record Binding(int Key, int WheelButton = -1)
 
 internal enum ThemeChoice { System, Dark, Light }
 internal enum FollowDistance { Near, Normal, Far }
+internal enum RoadSurfaceMode { OffHighway, Always, Off }
 
 /// <summary>
 /// Everything the user can set, kept in %LOCALAPPDATA%\TruckPilot\settings.json. Read once at start; the app
@@ -23,6 +24,7 @@ internal enum FollowDistance { Near, Normal, Far }
 internal sealed class Settings
 {
     public ThemeChoice Theme { get; set; } = ThemeChoice.System;
+    public RoadSurfaceMode RoadSurfaces { get; set; } = RoadSurfaceMode.OffHighway;
     public Dictionary<BindAction, Binding> Keys { get; set; } = DefaultKeys();
     public bool NavigationOnStart { get; set; } = true;
     public bool RouteLaneChanges { get; set; } = true;
@@ -133,6 +135,7 @@ internal sealed class Settings
         foreach (var (action, binding) in DefaultKeys())
             if (!s.Keys.TryGetValue(action, out var existing) || existing == null) s.Keys[action] = binding;
         if (!Enum.IsDefined(s.Theme)) s.Theme = ThemeChoice.System;
+        if (!Enum.IsDefined(s.RoadSurfaces)) s.RoadSurfaces = RoadSurfaceMode.OffHighway;
         if (!Enum.IsDefined(s.Following)) s.Following = FollowDistance.Normal;
         s.Volume = float.IsFinite(s.Volume) ? Math.Clamp(s.Volume, 0, 1) : 0.8f;
         s.WheelMotorStrength = float.IsFinite(s.WheelMotorStrength) ? Math.Clamp(s.WheelMotorStrength, 0.1f, 1.0f) : 1.0f;

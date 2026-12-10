@@ -35,6 +35,9 @@ public readonly record struct PrefabArm(Vector2 Position, float Height, Vector2 
 /// <summary>A painted lane or edge line generated directly from a compact junction's geometry.</summary>
 public readonly record struct PrefabLine(Vector2[] Points, float[] Heights, bool Dashed, bool IsCenterDivider, bool FadeStart = false, bool FadeEnd = false);
 
+/// <summary>A raised median island nose extending from a divided-road arm into a junction prefab, capped with a rounded semicircle.</summary>
+public readonly record struct MedianNose(Vector2 BaseLeft, Vector2 BaseRight, Vector2 InDir, float Reach, float Height);
+
 /// <summary>A painted stop bar at a signalized intersection approach, in world coordinates.</summary>
 public readonly record struct StopBar(Vector2 Left, Vector2 Right, float Height);
 
@@ -59,6 +62,7 @@ public sealed class PrefabVisual
     public Vector2 Center;
     public PrefabArm[] Arms = [];
     public PrefabLine[] PaintedLines = [];
+    public MedianNose[] MedianNoses = [];
     public Vector2[] IslandRing = [];
     public float IslandHeight;
     public StopBar[] StopBars = [];
@@ -88,47 +92,90 @@ public sealed class PrefabVisual
             var d0 = a.InDir;
             var d1 = b.InDir;
             float det = d0.X * d1.Y - d0.Y * d1.X;
-            Vector2 cp1, cp2;
             if (MathF.Abs(det) > 0.14f)
             {
                 var dp = p1 - p0;
                 float t0 = (dp.X * d1.Y - dp.Y * d1.X) / det;
                 float t1 = -(d0.X * dp.Y - d0.Y * dp.X) / det;
-                if (t0 > 0.4f && t1 > 0.4f && t0 < chord * 1.45f && t1 < chord * 1.45f)
+                if (t0 > 0.5f && t1 > 0.5f && t0 < chord * 1.45f && t1 < chord * 1.45f)
                 {
-                    float h0 = MathF.Min(t0 * 0.58f, chord * 0.65f);
-                    float h1 = MathF.Min(t1 * 0.58f, chord * 0.65f);
-                    cp1 = p0 + d0 * h0;
-                    cp2 = p1 + d1 * h1;
+                    // City intersection curb: straight tangent lead-in up to the corner, then a concentric circular
+                    // fillet computed from the base (extra = 0) outline so asphalt, curb rim, and glow keep uniform width.
+                    var p0Base = a.Position - a.InDir * overA + rightA * a.LeftEdge;
+                    var p1Base = b.Position - b.InDir * overB + rightB * b.RightEdge;
+                    var dpBase = p1Base - p0Base;
+                    float t0Base = (dpBase.X * d1.Y - dpBase.Y * d1.X) / det;
+                    float t1Base = -(d0.X * dpBase.Y - d0.Y * dpBase.X) / det;
+                    float minTBase = t0Base > 0.5f && t1Base > 0.5f ? MathF.Min(t0Base, t1Base) : MathF.Min(t0, t1);
+
+                    float cosPhi = Math.Clamp(Vector2.Dot(d0, d1), -0.95f, 0.95f);
+                    float tanHalf = MathF.Sqrt((1f - cosPhi) / (1f + cosPhi));
+                    float rArcBase = Math.Clamp(minTBase * tanHalf * 0.68f, 2.8f, 8.2f);
+                    float rArc = MathF.Max(0.45f, rArcBase - extra);
+                    float tLen = MathF.Min(rArc / MathF.Max(tanHalf, 0.25f), MathF.Min(t0, t1) * 0.96f);
+
+                    var corner = p0 + d0 * t0;
+                    var f0 = corner - d0 * tLen;
+                    var f1 = corner - d1 * tLen;
+                    float hF0 = a.Height + (b.Height - a.Height) * Math.Clamp((t0 - tLen) / MathF.Max(t0 + t1, 1f), 0f, 1f);
+                    float hF1 = a.Height + (b.Height - a.Height) * Math.Clamp((t0 + tLen) / MathF.Max(t0 + t1, 1f), 0f, 1f);
+
+                    if (t0 - tLen > 0.35f) { pts.Add(f0); hs.Add(hF0); }
+
+                    // Exact circular-arc cubic Bézier handle length for the actual corner sweep angle (pi - phi).
+                    float sweep = MathF.PI - MathF.Acos(cosPhi);
+                    float effArcR = tLen * tanHalf;
+                    float handle = MathF.Min(effArcR * (4f / 3f) * MathF.Tan(sweep * 0.25f), tLen * 0.85f);
+                    var cp1 = f0 + d0 * handle;
+                    var cp2 = f1 + d1 * handle;
+                    float arcLen = Vector2.Distance(f0, f1) * 1.25f;
+                    int steps = Math.Clamp((int)MathF.Ceiling(arcLen / 0.55f), 8, 28);
+                    for (int k = 1; k < steps; k++)
+                    {
+                        float u = k / (float)steps;
+                        float om = 1f - u;
+                        var q = om * om * om * f0
+                              + 3f * om * om * u * cp1
+                              + 3f * om * u * u * cp2
+                              + u * u * u * f1;
+                        pts.Add(q);
+                        hs.Add(hF0 + (hF1 - hF0) * u);
+                    }
+
+                    if (t1 - tLen > 0.35f) { pts.Add(f1); hs.Add(hF1); }
                 }
                 else
                 {
-                    cp1 = p0 + d0 * (chord * 0.33f);
-                    cp2 = p1 + d1 * (chord * 0.33f);
+                    EmitSmoothBezier(p0, p1, d0, d1, a.Height, b.Height, chord, pts, hs);
                 }
             }
             else
             {
-                cp1 = p0 + d0 * (chord * 0.33f);
-                cp2 = p1 + d1 * (chord * 0.33f);
-            }
-
-            // Dynamic step density (~0.65 m per chord) keeps tight corners near the camera butter-smooth.
-            int steps = Math.Clamp((int)MathF.Ceiling(chord / 0.65f), 10, 36);
-            for (int k = 1; k < steps; k++)
-            {
-                float u = k / (float)steps;
-                float om = 1f - u;
-                var q = om * om * om * p0
-                      + 3f * om * om * u * cp1
-                      + 3f * om * u * u * cp2
-                      + u * u * u * p1;
-                pts.Add(q);
-                hs.Add(a.Height + (b.Height - a.Height) * u);
+                EmitSmoothBezier(p0, p1, d0, d1, a.Height, b.Height, chord, pts, hs);
             }
         }
 
         if (includeEndpoints) { pts.Add(p1); hs.Add(b.Height); }
+    }
+
+    private static void EmitSmoothBezier(
+        Vector2 p0, Vector2 p1, Vector2 d0, Vector2 d1,
+        float h0, float h1, float chord, List<Vector2> pts, List<float> hs)
+    {
+        var cp1 = p0 + d0 * (chord * 0.33f);
+        var cp2 = p1 + d1 * (chord * 0.33f);
+        int steps = Math.Clamp((int)MathF.Ceiling(chord / 0.65f), 8, 32);
+        for (int k = 1; k < steps; k++)
+        {
+            float u = k / (float)steps;
+            float om = 1f - u;
+            var q = om * om * om * p0
+                  + 3f * om * om * u * cp1
+                  + 3f * om * u * u * cp2
+                  + u * u * u * p1;
+            pts.Add(q);
+            hs.Add(h0 + (h1 - h0) * u);
+        }
     }
 
     internal static PrefabVisual Build(
@@ -234,7 +281,82 @@ public sealed class PrefabVisual
         if (vis.HasCompactJunctionPlate && hasLaneLines)
             vis.PaintedLines = BuildJunctionPaintedLines(vis, desc, placement);
 
+        // Rounded median island noses where divided-road arms enter a compact junction.
+        if (vis.HasCompactJunctionPlate)
+            vis.MedianNoses = BuildMedianNoses(vis, desc, placement);
+
         return vis;
+    }
+
+    /// <summary>
+    /// Detects compact center medians (0.5..6.5 m between opposing carriageways) at each junction arm and marches
+    /// inward along <see cref="PrefabArm.InDir"/> until clearing the prefab's turning curves, giving the exact
+    /// location of each rounded median curb nose.
+    /// </summary>
+    private static MedianNose[] BuildMedianNoses(PrefabVisual vis, PrefabDescriptor desc, PrefabPlacement placement)
+    {
+        var noses = new List<MedianNose>();
+        const float halfLane = LaneLayout.LaneWidth / 2f;
+
+        // Pre-sample all prefab curves in 2D once so median clearance checks are fast and accurate.
+        var curvePts = new List<Vector2>(desc.Curves.Length * 5);
+        for (int ci = 0; ci < desc.Curves.Length; ci++)
+        {
+            var c = desc.Curves[ci];
+            int segs = Math.Clamp((int)MathF.Ceiling(c.Length / 2.5f), 2, 16);
+            for (int k = 0; k <= segs; k++)
+            {
+                var w = placement.ToWorld(c.Point(k / (float)segs));
+                curvePts.Add(new Vector2(w.X, w.Z));
+            }
+        }
+
+        foreach (var arm in vis.Arms)
+        {
+            if (arm.Kind != ArmKind.Road) continue;
+            var slots = ArmLaneSlots(desc, placement, arm);
+            if (slots.Count < 2) continue;
+            var right = new Vector2(-arm.InDir.Y, arm.InDir.X);
+
+            for (int k = 0; k + 1 < slots.Count; k++)
+            {
+                float leftInner = slots[k].Lat + halfLane;
+                float rightInner = slots[k + 1].Lat - halfLane;
+                float gap = rightInner - leftInner;
+                if (gap < 0.55f || gap > 6.5f) continue;
+
+                // Inset slightly from lane edge so the raised concrete median sits cleanly inside the asphalt gutter.
+                float inset = MathF.Min(0.22f, gap * 0.18f);
+                float medL = leftInner + inset;
+                float medR = rightInner - inset;
+                float medHalf = (medR - medL) * 0.5f;
+                if (medHalf < 0.22f) continue;
+                float medMid = (medL + medR) * 0.5f;
+
+                // March inward along arm.InDir while the rounded nose stays clear of crossing/turning lane curves.
+                float clearRadius = halfLane + medHalf - 0.15f;
+                float clearR2 = clearRadius * clearRadius;
+                float reach = 0f;
+                for (float d = 0.5f; d <= 10f; d += 0.5f)
+                {
+                    var probe = arm.Position + right * medMid + arm.InDir * d;
+                    bool blocked = false;
+                    for (int p = 0; p < curvePts.Count; p++)
+                    {
+                        if (Vector2.DistanceSquared(probe, curvePts[p]) < clearR2) { blocked = true; break; }
+                    }
+                    if (blocked) break;
+                    reach = d;
+                }
+
+                // Always give at least a gentle ~0.8 m protruding rounded nose so the median never chops off flat.
+                reach = MathF.Max(reach, MathF.Min(medHalf + 0.35f, 1.4f));
+                var baseLeft = arm.Position + right * medL;
+                var baseRight = arm.Position + right * medR;
+                noses.Add(new MedianNose(baseLeft, baseRight, arm.InDir, reach, arm.Height));
+            }
+        }
+        return noses.ToArray();
     }
 
     private static bool ArmsSupportJunctionPlate(PrefabArm[] arms, Vector2 center)

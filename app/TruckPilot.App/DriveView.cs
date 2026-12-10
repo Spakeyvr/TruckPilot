@@ -42,23 +42,30 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
     internal sealed record Palette(
         Color Back, Color Line, Color Text, Color Dim, Color Inactive, Color MessageBack, Color MessageText,
         Color LaneBand, Color Ghost, Color Trailer, float Shadow, float TrailerOpacity,
-        Color Asphalt, Color DirtAsphalt, Color Curb, Color CurbBevel, Color SurfaceLine, Color CenterLine, Color StopBar, Color Arrow);
+        Color Asphalt, Color DirtAsphalt, Color SidewalkTop, Color CurbTop, Color CurbWall, Color CurbShadow,
+        Color SurfaceLine, Color CenterLine, Color StopBar, Color Arrow);
+    // Dark palette mimics Tesla FSD night mode: deep pitch-black midnight asphalt, warm lit matte-gray sidewalk
+    // blocks dissolving smoothly into midnight Back, sleek luminous curb rims over shaded 3D risers, and crisp white lines.
     internal static readonly Palette Dark = new(
-        Color.FromArgb(27, 28, 30), Color.FromArgb(106, 109, 116), Color.FromArgb(240, 242, 246), Color.FromArgb(128, 132, 142),
+        Color.FromArgb(18, 20, 26), Color.FromArgb(106, 109, 116), Color.FromArgb(240, 242, 246), Color.FromArgb(128, 132, 142),
         Color.FromArgb(70, 73, 80), Color.FromArgb(225, 44, 46, 51), Color.FromArgb(240, 242, 246),
         Color.FromArgb(34, 60, 122), Color.FromArgb(184, 202, 236), Color.FromArgb(222, 226, 233), 1f, 0.6f,
-        Asphalt: Color.FromArgb(40, 42, 48), DirtAsphalt: Color.FromArgb(34, 34, 36),
-        Curb: Color.FromArgb(78, 82, 92), CurbBevel: Color.FromArgb(46, 48, 55),
-        SurfaceLine: Color.FromArgb(144, 150, 162), CenterLine: Color.FromArgb(166, 172, 184),
-        StopBar: Color.FromArgb(204, 210, 220), Arrow: Color.FromArgb(128, 134, 146));
+        Asphalt: Color.FromArgb(10, 12, 17), DirtAsphalt: Color.FromArgb(24, 25, 29),
+        SidewalkTop: Color.FromArgb(86, 89, 96), CurbTop: Color.FromArgb(212, 218, 228),
+        CurbWall: Color.FromArgb(38, 42, 50), CurbShadow: Color.FromArgb(7, 9, 13),
+        SurfaceLine: Color.FromArgb(236, 240, 246), CenterLine: Color.FromArgb(244, 246, 250),
+        StopBar: Color.FromArgb(238, 242, 248), Arrow: Color.FromArgb(182, 188, 200));
+    // Light palette mimics Tesla FSD day mode: crisp pure-white road, elevated soft cool-gray sidewalk blocks fading
+    // outward into airy mist, sunlit curb bevel rim over shaded 3D drop wall, and crisp slate markings.
     internal static readonly Palette Light = new(
-        Color.FromArgb(228, 232, 238), Color.FromArgb(160, 165, 174), Color.FromArgb(28, 30, 34), Color.FromArgb(108, 113, 122),
+        Color.FromArgb(238, 241, 246), Color.FromArgb(160, 165, 174), Color.FromArgb(28, 30, 34), Color.FromArgb(108, 113, 122),
         Color.FromArgb(190, 194, 201), Color.FromArgb(240, 255, 255, 255), Color.FromArgb(28, 30, 34),
         Color.FromArgb(178, 202, 244), Color.FromArgb(60, 104, 196), Color.FromArgb(196, 202, 212), 0.3f, 0.72f,
-        Asphalt: Color.FromArgb(252, 253, 255), DirtAsphalt: Color.FromArgb(240, 239, 235),
-        Curb: Color.FromArgb(182, 189, 200), CurbBevel: Color.FromArgb(210, 215, 224),
-        SurfaceLine: Color.FromArgb(146, 154, 166), CenterLine: Color.FromArgb(122, 130, 144),
-        StopBar: Color.FromArgb(120, 128, 142), Arrow: Color.FromArgb(166, 174, 186));
+        Asphalt: Color.FromArgb(252, 253, 255), DirtAsphalt: Color.FromArgb(242, 240, 236),
+        SidewalkTop: Color.FromArgb(204, 209, 218), CurbTop: Color.FromArgb(224, 229, 237),
+        CurbWall: Color.FromArgb(160, 167, 180), CurbShadow: Color.FromArgb(136, 144, 158),
+        SurfaceLine: Color.FromArgb(132, 140, 154), CenterLine: Color.FromArgb(112, 120, 134),
+        StopBar: Color.FromArgb(110, 118, 132), Arrow: Color.FromArgb(154, 162, 176));
 
     /// <summary>Colours in use; set by the window when the theme changes.</summary>
     public Palette Colors { get; set; } = Dark;
@@ -75,6 +82,7 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
         /// <summary>True on roads with no painted lane lines: drawn noticeably more faded when disengaged to show lower confidence.</summary>
         public bool LowConfidence;
         public bool IsCenterDivider;
+        public bool IsMedianEdge;
         public bool IsPrefabOpenEdge;
         public bool IsShortPrefabFragment;
         /// <summary>True for clean junction painted lines that fade in with FSD surfaces (replacing raw JunctionLines).</summary>
@@ -240,7 +248,7 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
                     : MathF.Max(pathTarget, _pathBlend - step);
             }
 
-            DrawRoadSurfaces(g);
+            DrawRoadSurfaces(g, width, height);
             if (_changeShown > 0.02f) DrawLaneBand(g, s);
             PrepareFollowedBoundaries(s);
             foreach (var m in _marks) DrawMark(g, m, !s.Engaged && m.LowConfidence);
@@ -382,16 +390,15 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
         }
 
         var marks = new List<Strip>();
-        var bevelPolys = new List<SurfacePoly>();
-        var curbPolys = new List<SurfacePoly>();
+        var curbGlowPolys = new List<SurfacePoly>();
+        var curbRimPolys = new List<SurfacePoly>();
         var asphaltPolys = new List<SurfacePoly>();
-        var plateBevelPolys = new List<SurfacePoly>();
-        var plateCurbPolys = new List<SurfacePoly>();
+        var plateCurbGlowPolys = new List<SurfacePoly>();
+        var plateCurbRimPolys = new List<SurfacePoly>();
         var plateAsphaltPolys = new List<SurfacePoly>();
-        var apronPolys = new List<(SurfacePoly Poly, float Alpha)>();
+        var aprons = new List<DrivewayApron>();
         var dirtPolys = new List<SurfacePoly>();
-        var islandCurbPolys = new List<SurfacePoly>();
-        var islandFillPolys = new List<SurfacePoly>();
+        var islandPolys = new List<IslandPoly>();
         var stopBars = new List<StopBar>();
         var turnArrows = new List<LaneArrow>();
 
@@ -413,28 +420,33 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
                 .ToList();
             if (ordered.Count == 0 || Weights(road.Points, road.Heights) is not float[] w) continue;
 
-            AddRoadSurfacePolys(road, ordered, w, bevelPolys, curbPolys, asphaltPolys, dirtPolys);
+            AddRoadSurfacePolys(road, ordered, w, curbGlowPolys, curbRimPolys, asphaltPolys, dirtPolys, islandPolys);
 
-            void Line(float startLat, float endLat, bool dashed, bool lowConfidence, bool centerDivider) =>
+            void Line(float startLat, float endLat, bool dashed, bool lowConfidence, bool centerDivider, bool curbSideEdge = false) =>
                 marks.Add(new Strip
                 {
                     P = road.Offset(startLat, endLat), H = road.Heights, W = w,
                     Dashed = dashed, LowConfidence = lowConfidence,
-                    IsCenterDivider = centerDivider,
+                    IsCenterDivider = centerDivider, IsMedianEdge = curbSideEdge,
                 });
             int first = ordered[0], last = ordered[^1];
-            Line(road.StartOffset(first) - road.Slots[first].Width / 2, road.Slots[first].Offset - road.Slots[first].Width / 2, false, !road.SlotMarked(first), false);
-            Line(road.StartOffset(last) + road.Slots[last].Width / 2, road.Slots[last].Offset + road.Slots[last].Width / 2, false, !road.SlotMarked(last), false);
+            // Road outer edges are framed by the luminous sculpted 3D curb when FSD surfaces are active (matching Tesla FSD),
+            // while remaining full-strength gray lines when surfaces are off (e.g. motorways).
+            Line(road.StartOffset(first) - road.Slots[first].Width / 2, road.Slots[first].Offset - road.Slots[first].Width / 2, false, !road.SlotMarked(first), false, curbSideEdge: !road.IsUnpaved);
+            Line(road.StartOffset(last) + road.Slots[last].Width / 2, road.Slots[last].Offset + road.Slots[last].Width / 2, false, !road.SlotMarked(last), false, curbSideEdge: !road.IsUnpaved);
             for (int i = 0; i + 1 < ordered.Count; i++)
             {
                 int a = ordered[i], b = ordered[i + 1];
                 float halfA = road.Slots[a].Width / 2, halfB = road.Slots[b].Width / 2;
                 float startA = road.StartOffset(a), startB = road.StartOffset(b);
                 float endA = road.Slots[a].Offset, endB = road.Slots[b].Offset;
-                if (endB - endA > halfA + halfB + 0.3f || startB - startA > halfA + halfB + 0.3f)
+                float gapEnd = endB - endA - halfA - halfB;
+                float gapStart = startB - startA - halfA - halfB;
+                if (gapEnd > 0.3f || gapStart > 0.3f)
                 {
-                    Line(startA + halfA, endA + halfA, false, !road.SlotMarked(a), false);
-                    Line(startB - halfB, endB - halfB, false, !road.SlotMarked(b), false);
+                    bool curbedEdge = !road.IsUnpaved && (gapEnd > MaxCompactMedianGap || gapStart > MaxCompactMedianGap || HasCompactMedianIsland(road, a, b));
+                    Line(startA + halfA, endA + halfA, false, !road.SlotMarked(a), false, curbSideEdge: curbedEdge);
+                    Line(startB - halfB, endB - halfB, false, !road.SlotMarked(b), false, curbSideEdge: curbedEdge);
                 }
                 else
                 {
@@ -446,6 +458,7 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
 
         if (_prefabMarks.Count > 300) _prefabMarks.Clear();
         if (_prefabSurfaces.Count > 300) _prefabSurfaces.Clear();
+        if (_lotSurfaces.Count > 1200) _lotSurfaces.Clear();
         foreach (var prefab in prefabs)
         {
             // from all of the junction's paths, not only those near the truck now: the lines are kept for the junction
@@ -469,11 +482,12 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
                 }
             }
 
-            // Emit clean continuous junction edge & through-road lines (faded in with FSD surfaces).
+            // Emit clean continuous junction through-road lane & center lines (outer corner curbs are rendered in 3D).
             if (vis != null && vis.PaintedLines.Length > 0)
             {
                 foreach (var pl in vis.PaintedLines)
                 {
+                    if (!pl.IsCenterDivider && !pl.Dashed) continue; // outer corner edge is already the luminous 3D curb
                     if (Weights(pl.Points, pl.Heights) is not float[] w) continue;
                     if (pl.FadeStart || pl.FadeEnd) ApplyEndFade(pl.Points, w, pl.FadeStart, pl.FadeEnd, 3.2f);
                     marks.Add(new Strip
@@ -503,23 +517,51 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
                 return false;
             }
 
-            foreach (var sp in ps.Bevel) if (PolyInCorridor(sp)) bevelPolys.Add(sp);
-            foreach (var sp in ps.Curb) if (PolyInCorridor(sp)) curbPolys.Add(sp);
+            bool IslandInCorridor(IslandPoly isl)
+            {
+                if (!Touches(isl.Min, isl.Max)) return false;
+                var c = (isl.Min + isl.Max) * 0.5f;
+                float ch = isl.H[isl.H.Length / 2];
+                if (PointWeight(c, ch) > 0.04f) return true;
+                int step = Math.Max(1, isl.P.Length / 6);
+                for (int k = 0; k < isl.P.Length; k += step)
+                    if (PointWeight(isl.P[k], isl.H[k]) > 0.04f) return true;
+                return false;
+            }
+
+            foreach (var sp in ps.CurbGlow) if (PolyInCorridor(sp)) curbGlowPolys.Add(sp);
+            foreach (var sp in ps.CurbRim) if (PolyInCorridor(sp)) curbRimPolys.Add(sp);
             foreach (var sp in ps.Asphalt)
             {
                 if (!PolyInCorridor(sp)) continue;
                 if (sp.IsDirt) dirtPolys.Add(sp); else asphaltPolys.Add(sp);
             }
-            if (ps.PlateBevel != null && PolyInCorridor(ps.PlateBevel)) plateBevelPolys.Add(ps.PlateBevel);
-            if (ps.PlateCurb != null && PolyInCorridor(ps.PlateCurb)) plateCurbPolys.Add(ps.PlateCurb);
+            if (ps.PlateCurbGlow != null && PolyInCorridor(ps.PlateCurbGlow)) plateCurbGlowPolys.Add(ps.PlateCurbGlow);
+            if (ps.PlateCurbRim != null && PolyInCorridor(ps.PlateCurbRim)) plateCurbRimPolys.Add(ps.PlateCurbRim);
             if (ps.PlateAsphalt != null && PolyInCorridor(ps.PlateAsphalt))
             {
                 if (ps.PlateAsphalt.IsDirt) dirtPolys.Add(ps.PlateAsphalt); else plateAsphaltPolys.Add(ps.PlateAsphalt);
             }
             foreach (var apron in ps.Aprons)
-                if (PolyInCorridor(apron.Poly)) apronPolys.Add(apron);
-            if (ps.IslandCurb != null && PolyInCorridor(ps.IslandCurb)) islandCurbPolys.Add(ps.IslandCurb);
-            if (ps.IslandFill != null && PolyInCorridor(ps.IslandFill)) islandFillPolys.Add(ps.IslandFill);
+            {
+                var nearMid = (apron.NearLeft + apron.NearRight) * 0.5f;
+                if (PointWeight(nearMid, apron.Height) <= 0.04f) continue;
+                var farMid = (apron.FarLeft + apron.FarRight) * 0.5f;
+                var outVec = farMid - nearMid;
+                float len = outVec.Length();
+                var outDir = len > 1e-3f ? outVec / len : Vector2.UnitY;
+                if (map.IsInsideLot(nearMid + outDir * 1.8f, apron.Height, margin: 1.5f)
+                    || map.IsInsideLot(nearMid + outDir * 4.5f, apron.Height, margin: 1.5f))
+                {
+                    AddDrivewayBridge(apron, outDir, curbGlowPolys, curbRimPolys, asphaltPolys, dirtPolys);
+                }
+                else
+                {
+                    aprons.Add(apron);
+                }
+            }
+            foreach (var isl in ps.Islands)
+                if (IslandInCorridor(isl)) islandPolys.Add(isl);
 
             if (vis != null)
             {
@@ -528,23 +570,49 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
                 foreach (var arrow in vis.Arrows)
                 {
                     if (PointWeight(arrow.Position, arrow.Height) <= 0.08f) continue;
-                    // Only show turn arrows in lanes travelling the truck's direction (skip oncoming lanes pointing at the camera).
                     var refDir = CorridorDirectionNear(corridor, arrow.Position, _fwd);
                     if (Vector2.Dot(arrow.Direction, refDir) > 0.35f) turnArrows.Add(arrow);
                 }
             }
         }
         _marks = marks;
-        _bevelPolys = bevelPolys;
-        _curbPolys = curbPolys;
+        _curbGlowPolys = curbGlowPolys;
+        _curbRimPolys = curbRimPolys;
         _asphaltPolys = asphaltPolys;
-        _plateBevelPolys = plateBevelPolys;
-        _plateCurbPolys = plateCurbPolys;
+        _plateCurbGlowPolys = plateCurbGlowPolys;
+        _plateCurbRimPolys = plateCurbRimPolys;
         _plateAsphaltPolys = plateAsphaltPolys;
-        _apronPolys = apronPolys;
+        _aprons = aprons;
         _dirtPolys = dirtPolys;
-        _islandCurbPolys = islandCurbPolys;
-        _islandFillPolys = islandFillPolys;
+        // Paved parking lots, truck dealers, garages, service shops, rest plazas, and building/grass cutouts inside them.
+        bool AreaInCorridor(PaveArea area)
+        {
+            if (!Touches(area.Min, area.Max)) return false;
+            float midH = (area.MinHeight + area.MaxHeight) * 0.5f;
+            if (_pos.X >= area.Min.X - 25f && _pos.X <= area.Max.X + 25f
+                && _pos.Y >= area.Min.Y - 25f && _pos.Y <= area.Max.Y + 25f
+                && MathF.Abs(_height - midH) <= 5.5f)
+                return true;
+            if (PointWeight((area.Min + area.Max) * 0.5f, midH) > 0.04f) return true;
+            for (int k = 0; k < area.Points.Length; k++)
+                if (PointWeight(area.Points[k], area.Heights[k]) > 0.04f) return true;
+            return false;
+        }
+        foreach (var area in map.AreasNear(center.X, center.Y, radius))
+        {
+            if (!AreaInCorridor(area)) continue;
+            if (!_lotSurfaces.TryGetValue(area, out var ls)) _lotSurfaces[area] = ls = BuildLotSurfaceCache(area);
+            if (ls.Asphalt != null)
+            {
+                if (ls.Asphalt.IsDirt) dirtPolys.Add(ls.Asphalt); else plateAsphaltPolys.Add(ls.Asphalt);
+                if (ls.CurbRim != null) plateCurbRimPolys.Add(ls.CurbRim);
+                if (ls.CurbGlow != null) plateCurbGlowPolys.Add(ls.CurbGlow);
+            }
+            if (ls.CutoutIsland != null) islandPolys.Add(ls.CutoutIsland);
+        }
+
+        CloseDanglingIslandEnds(islandPolys);
+        _islandPolys = islandPolys;
         _stopBars = stopBars;
         _turnArrows = turnArrows;
         Debug = $"corridor {corridor.Length} pts h {corridorHeights.Min():0.0}..{corridorHeights.Max():0.0}, prefabs {prefabs.Count}, asphalt {asphaltPolys.Count}, stops {stopBars.Count}, arrows {turnArrows.Count}, marks {marks.Count}";
@@ -693,8 +761,8 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
         else if (surf > 0.01f)
         {
             // When FSD surfaces are active, replace raw prefab open edges & short scraps with the clean continuous
-            // junction lines, while keeping road outer edge lines crisp and aligned inside the curb.
-            if (m.IsPrefabOpenEdge || m.IsShortPrefabFragment) fadeScale *= 1f - surf;
+            // junction lines, and hide redundant inner edge stripes alongside 3D raised concrete median islands.
+            if (m.IsPrefabOpenEdge || m.IsShortPrefabFragment || m.IsMedianEdge) fadeScale *= 1f - surf;
         }
         if (fadeScale < 0.03f) return;
 

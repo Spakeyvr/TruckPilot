@@ -57,6 +57,19 @@ public sealed class CompanyItem
     public ulong NodeUid;
 }
 
+/// <summary>A map-area polygon placed directly in a sector (parking lots, plazas, rest areas, custom yards, buildings).</summary>
+public sealed class MapAreaItem
+{
+    public ulong Uid;
+    public uint Flags;
+    public ulong[] NodeUids = [];
+    public uint ColorIndex;
+
+    public bool DrawOutline => (Flags & 1u) != 0;
+    public bool DrawOver => (Flags & 2u) != 0;
+    public bool Secret => (Flags & (1u << 16)) != 0;
+}
+
 public sealed class Sector
 {
     public required string Name;
@@ -66,5 +79,6 @@ public sealed class Sector
     public readonly List<RoadItem> Roads = new();
     public readonly List<PrefabItem> Prefabs = new();
     public readonly List<CompanyItem> Companies = new();
+    public readonly List<MapAreaItem> MapAreas = new();
     public readonly List<MapNode> Nodes = new();
 }

@@ -80,7 +80,13 @@ public static class SectorReader
                 case 41: // Trajectory
                     r.SkipItems(r.Count(), 8); r.Skip(8); r.SkipItems(r.Count(), 0x1C); r.SkipItems(r.Count(), 0x10); r.SkipItems(r.Count(), 8); break;
                 case 42: // Map area
-                    r.SkipItems(r.Count(), 8); r.Skip(4); break;
+                {
+                    int areaNodes = r.Count();
+                    var nodes = new ulong[areaNodes];
+                    for (int n = 0; n < areaNodes; n++) nodes[n] = r.U64();
+                    sector.MapAreas.Add(new MapAreaItem { Uid = uid, Flags = flags, NodeUids = nodes, ColorIndex = r.U32() });
+                    break;
+                }
                 case 44: SkipCurve(ref r); break;
                 case 46: SkipCutscene(ref r); break;
                 case 48: // Visibility area

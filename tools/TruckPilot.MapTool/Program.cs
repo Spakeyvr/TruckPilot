@@ -140,6 +140,7 @@ internal static class Program
                 return 0;
             }
             case "ls": return Ls(Path.Combine(gameDir, args[1]), args.Length > 2 ? args[2] : "");
+            case "lots-census": return LotsCensus(gameDir);
             default: Console.WriteLine($"unknown command {args[0]}"); return 2;
         }
     }
@@ -182,6 +183,68 @@ internal static class Program
         if (l == null) { Console.WriteLine("not found"); return 1; }
         foreach (var d in l.Value.Dirs) Console.WriteLine($"[{d}]");
         foreach (var f in l.Value.Files) Console.WriteLine(f);
+        return 0;
+    }
+
+    private static int LotsCensus(string gameDir)
+    {
+        var map = new TruckPilot.Map.GameMap();
+        map.LoadGame(gameDir);
+        using var defs = new TruckPilot.Map.Defs.GameDefs(gameDir);
+        Console.WriteLine($"MapAreas: {map.MapAreas.Count}");
+        foreach (var g in map.MapAreas.GroupBy(a => a.ColorIndex).OrderBy(g => g.Key))
+            Console.WriteLine($"  color={g.Key}: {g.Count()} (outline={g.Count(x => x.DrawOutline)}, over={g.Count(x => x.DrawOver)}, secret={g.Count(x => x.Secret)})");
+        foreach (var g in map.MapAreas.GroupBy(a => a.Flags).OrderByDescending(g => g.Count()).Take(8))
+            Console.WriteLine($"  flags=0x{g.Key:X8}: {g.Count()}");
+
+        int zeroCurve = 0, zeroCurveWithMp = 0, curveWithPoly = 0, totalPolyPts = 0;
+        var colBytes = new Dictionary<byte, int>();
+        var samples = new List<string>();
+        foreach (var pf in map.Prefabs)
+        {
+            var d = defs.Descriptor(pf.Model);
+            if (d == null) continue;
+            bool hasPoly = d.MapPoints.Any(m => m.IsPolygon);
+            if (d.Curves.Length == 0)
+            {
+                zeroCurve++;
+                if (d.MapPoints.Length > 0) zeroCurveWithMp++;
+            }
+            else if (hasPoly) curveWithPoly++;
+            foreach (var mp in d.MapPoints)
+            {
+                if (!mp.IsPolygon) continue;
+                totalPolyPts++;
+                byte cb = (byte)((mp.VisualFlags >> 16) & 0xFF);
+                colBytes[cb] = colBytes.GetValueOrDefault(cb) + 1;
+            }
+            if (samples.Count < 12 && defs.PrefabDescriptorPaths.TryGetValue(pf.Model, out var path)
+                && (path.Contains("dealer", StringComparison.OrdinalIgnoreCase)
+                    || path.Contains("parking", StringComparison.OrdinalIgnoreCase)
+                    || path.Contains("service", StringComparison.OrdinalIgnoreCase)
+                    || path.Contains("garage", StringComparison.OrdinalIgnoreCase))
+                && pf.NodeUids.Length > 0 && map.Nodes.TryGetValue(pf.NodeUids[0], out var mn))
+            {
+                samples.Add($"{path} curves={d.Curves.Length} mps={d.MapPoints.Length} at ({mn.Position.X:0.0}, {mn.Position.Y:0.0}, {mn.Position.Z:0.0})");
+            }
+        }
+        Console.WriteLine($"Prefabs zeroCurve={zeroCurve} (withMapPoints={zeroCurveWithMp}), curveWithPoly={curveWithPoly}, polyPts={totalPolyPts}");
+        Console.WriteLine("Poly color bytes: " + string.Join(", ", colBytes.OrderByDescending(kv => kv.Value).Take(12).Select(kv => $"0x{kv.Key:X2}:{kv.Value}")));
+        var cwpPaths = map.Prefabs
+            .Where(pf => defs.Descriptor(pf.Model) is { Curves.Length: > 0 } d && d.MapPoints.Any(m => m.IsPolygon))
+            .GroupBy(pf => defs.PrefabDescriptorPaths.GetValueOrDefault(pf.Model, "?"))
+            .OrderByDescending(g => g.Count())
+            .Take(12);
+        Console.WriteLine("Top curveWithPoly prefabs:");
+        foreach (var g in cwpPaths) Console.WriteLine($"  {g.Count(),3}x {g.Key}");
+        Console.WriteLine("Sample dealer/parking/service/garage prefabs:");
+        foreach (var s in samples) Console.WriteLine("  " + s);
+        Console.WriteLine("Sample color=0/1 MapAreas:");
+        foreach (var a in map.MapAreas.Where(a => a.ColorIndex <= 1 && a.NodeUids.Length >= 3).Take(6))
+        {
+            var mn = map.Nodes[a.NodeUids[0]];
+            Console.WriteLine($"  uid={a.Uid} color={a.ColorIndex} flags=0x{a.Flags:X} pts={a.NodeUids.Length} at ({mn.Position.X:0.0}, {mn.Position.Y:0.0}, {mn.Position.Z:0.0})");
+        }
         return 0;
     }
 }

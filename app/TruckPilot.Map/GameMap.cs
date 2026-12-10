@@ -15,6 +15,7 @@ public sealed class GameMap
     public readonly List<RoadItem> Roads = new();
     public readonly List<PrefabItem> Prefabs = new();
     public readonly List<CompanyItem> Companies = new();
+    public readonly List<MapAreaItem> MapAreas = new();
     public readonly List<(string Sector, string Error)> Failures = new();
 
     private readonly Dictionary<string, Sector> _sectorsByName = new(StringComparer.OrdinalIgnoreCase);
@@ -85,15 +86,18 @@ public sealed class GameMap
         Roads.Clear();
         Prefabs.Clear();
         Companies.Clear();
+        MapAreas.Clear();
         var seenRoads = new HashSet<ulong>();
         var seenPrefabs = new HashSet<ulong>();
         var seenCompanies = new HashSet<ulong>();
+        var seenAreas = new HashSet<ulong>();
         foreach (var sector in _sectorsByName.Values)
         {
             Sectors.Add(sector);
             foreach (var r in sector.Roads) if (seenRoads.Add(r.Uid)) Roads.Add(r);
             foreach (var p in sector.Prefabs) if (seenPrefabs.Add(p.Uid)) Prefabs.Add(p);
             foreach (var c in sector.Companies) if (seenCompanies.Add(c.Uid)) Companies.Add(c);
+            foreach (var a in sector.MapAreas) if (seenAreas.Add(a.Uid)) MapAreas.Add(a);
             foreach (var n in sector.Nodes) Nodes[n.Uid] = n;
         }
     }

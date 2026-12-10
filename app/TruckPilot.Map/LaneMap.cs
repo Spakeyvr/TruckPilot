@@ -81,14 +81,30 @@ public sealed class Lane
 /// <param name="Direction">Unit vector of the lane's direction of travel at the closest point.</param>
 public readonly record struct LaneMatch(Lane Lane, float Distance, float SignedOffset, Vector2 Closest, Vector2 Direction, float Height);
 
+/// <summary>A paved parking lot / yard / plaza polygon, or a raised building / grass cutout inside a lot.</summary>
+public sealed class PaveArea
+{
+    public required Vector2[] Points;
+    public required float[] Heights;
+    public Vector2 Min, Max;
+    public float MinHeight, MaxHeight;
+    public MapAreaKind Kind;
+    public bool IsUnpaved;
+    public bool DrawOver;
+    public PrefabItem? Prefab;
+    public ulong MapAreaUid;
+}
+
 /// <summary>Every lane of the map as a polyline, with a grid index: what's near a point, and which lane a vehicle is in.</summary>
 public sealed class LaneMap
 {
     private const float Cell = 200f;
     private readonly Dictionary<(int, int), List<Lane>> _laneCells = new();
     private readonly Dictionary<(int, int), List<RoadShape>> _roadCells = new();
+    private readonly Dictionary<(int, int), List<PaveArea>> _areaCells = new();
     public readonly List<RoadShape> Roads = new();
     public readonly List<Lane> Lanes = new();
+    public readonly List<PaveArea> Areas = new();
     public int PrefabsWithoutLanes;
     /// <summary>The map the lanes were made from (nodes, companies).</summary>
     public readonly GameMap Source;
@@ -242,12 +258,93 @@ public sealed class LaneMap
             return best;
         }
 
+        var descPolys = new Dictionary<PrefabDescriptor, (List<PrefabMapPolygon> Polys, bool[] UsedPts)>(ReferenceEqualityComparer.Instance);
+        void AddArea(Vector2[] pts, float[] hs, MapAreaKind kind, bool isUnpaved, bool drawOver, PrefabItem? prefab, ulong areaUid)
+        {
+            if (pts.Length < 3) return;
+            var (min, max) = Bounds(pts);
+            if ((max.X - min.X) < 0.4f && (max.Y - min.Y) < 0.4f) return;
+            float minH = float.MaxValue, maxH = float.MinValue;
+            for (int k = 0; k < hs.Length; k++) { minH = MathF.Min(minH, hs[k]); maxH = MathF.Max(maxH, hs[k]); }
+            var area = new PaveArea
+            {
+                Points = pts, Heights = hs, Min = min, Max = max, MinHeight = minH, MaxHeight = maxH,
+                Kind = kind, IsUnpaved = isUnpaved, DrawOver = drawOver, Prefab = prefab, MapAreaUid = areaUid,
+            };
+            Areas.Add(area);
+            AddToGrid(_areaCells, area, min, max);
+        }
+
         foreach (var item in map.Prefabs)
         {
-            if (PrefabPlacement.TryCreate(map, defs, item) is not PrefabPlacement p || p.Descriptor.Curves.Length == 0) { PrefabsWithoutLanes++; continue; }
+            if (PrefabPlacement.TryCreate(map, defs, item) is not PrefabPlacement p) { PrefabsWithoutLanes++; continue; }
+            bool prefabUnpaved = PrefabIsUnpaved(item, defs, nodeAnyRoads, nodePavedRoads);
+
+            // Extract paved lot, building, and grass polygons from .ppd MapPoints for ALL prefabs (including
+            // curve-less dealers, garages, service shops, rest stops, and parking lots).
+            if (!descPolys.TryGetValue(p.Descriptor, out var polyInfo))
+            {
+                var extracted = p.Descriptor.ExtractPolygons(out var usedPts);
+                descPolys[p.Descriptor] = polyInfo = (extracted, usedPts);
+            }
+            var polyList = polyInfo.Polys;
+            var usedInPoly = polyInfo.UsedPts;
+            bool hasLotPoly = false;
+            for (int k = 0; k < polyList.Count; k++)
+                if (polyList[k].Kind == MapAreaKind.Lot) { hasLotPoly = true; break; }
+
+            if (hasLotPoly)
+            {
+                foreach (var poly in polyList)
+                {
+                    var wPts = new Vector2[poly.Points.Length];
+                    var wHs = new float[poly.Points.Length];
+                    for (int k = 0; k < poly.Points.Length; k++)
+                    {
+                        var w = p.ToWorld(poly.Points[k]);
+                        wPts[k] = new Vector2(w.X, w.Z);
+                        wHs[k] = w.Y;
+                    }
+                    AddArea(wPts, wHs, poly.Kind, prefabUnpaved && poly.Kind == MapAreaKind.Lot, poly.DrawOver, item, 0);
+                }
+            }
+
+            // On curve-less lot prefabs, also emit non-polygon road-width MapPoint connector segments (including RoadSize 0 = one-way).
+            if (p.Descriptor.Curves.Length == 0 && p.Descriptor.MapPoints.Length >= 2)
+            {
+                var mps = p.Descriptor.MapPoints;
+                for (int mi = 0; mi < mps.Length; mi++)
+                {
+                    if (usedInPoly[mi]) continue;
+                    var a = mps[mi];
+                    int rsA = a.RoadSize;
+                    if (rsA == 0xD || rsA == 0xF) continue;
+                    foreach (int ni in a.Neighbours)
+                    {
+                        if (ni <= mi || usedInPoly[ni]) continue;
+                        var b = mps[ni];
+                        int rsB = b.RoadSize;
+                        if (rsB == 0xD || rsB == 0xF) continue;
+                        var wa = p.ToWorld(a.Position);
+                        var wb = p.ToWorld(b.Position);
+                        var pa = new Vector2(wa.X, wa.Z);
+                        var pb = new Vector2(wb.X, wb.Z);
+                        var delta = pb - pa;
+                        float len = delta.Length();
+                        if (len < 0.5f) continue;
+                        var dir = delta / len;
+                        var right = new Vector2(-dir.Y, dir.X);
+                        float halfW = rsA == 0 ? 2.6f : rsA == 0xE ? 3.8f : Math.Clamp(rsA, 1, 4) * 2.1f;
+                        var qPts = new[] { pa - right * halfW, pb - right * halfW, pb + right * halfW, pa + right * halfW };
+                        var qHs = new[] { wa.Y, wb.Y, wb.Y, wa.Y };
+                        AddArea(qPts, qHs, MapAreaKind.Lot, prefabUnpaved, false, item, 0);
+                    }
+                }
+            }
+
+            if (p.Descriptor.Curves.Length == 0) { PrefabsWithoutLanes++; continue; }
             bool prefabMarked = PrefabHasLaneLines(item, defs, companyPrefabs, nodeAnyRoads, nodeMarkedRoads);
             bool prefabDepot = PrefabIsDepotOrYard(item, defs, companyPrefabs);
-            bool prefabUnpaved = PrefabIsUnpaved(item, defs, nodeAnyRoads, nodePavedRoads);
             bool touchesHw = false, touchesLocal = false;
             var armKinds = new ArmKind[p.Descriptor.Nodes.Length];
             for (int mi = 0; mi < item.NodeUids.Length; mi++)
@@ -292,6 +389,51 @@ public sealed class LaneMap
                 }
                 AddLane(new Lane { Points = pts, Heights = hs, Prefab = item, CurveIndex = ci, HasLaneLines = prefabMarked });
             }
+        }
+
+        // Index sector MapArea items (type 42): color 0/1 = paved lots/plazas, color 2/3 = buildings/grass cutouts
+        // (buildings and grass cutouts are only kept when they overlap a paved lot so standalone scenery never clutters streets).
+        var pendingCutouts = new List<(Vector2[] Pts, float[] Hs, MapAreaKind Kind, bool DrawOver, ulong Uid)>();
+        foreach (var ma in map.MapAreas)
+        {
+            if (ma.NodeUids.Length < 3 || ma.Secret) continue;
+            var pts = new Vector2[ma.NodeUids.Length];
+            var hs = new float[ma.NodeUids.Length];
+            bool ok = true;
+            for (int k = 0; k < ma.NodeUids.Length; k++)
+            {
+                if (!map.Nodes.TryGetValue(ma.NodeUids[k], out var mn)) { ok = false; break; }
+                pts[k] = new Vector2(mn.Position.X, mn.Position.Z);
+                hs[k] = mn.Position.Y;
+            }
+            if (!ok) continue;
+            if (ma.ColorIndex <= 1)
+            {
+                AddArea(pts, hs, MapAreaKind.Lot, isUnpaved: false, ma.DrawOver, prefab: null, ma.Uid);
+            }
+            else if (ma.ColorIndex is 2 or 3)
+            {
+                pendingCutouts.Add((pts, hs, ma.ColorIndex == 2 ? MapAreaKind.Building : MapAreaKind.Green, ma.DrawOver, ma.Uid));
+            }
+        }
+        foreach (var c in pendingCutouts)
+        {
+            var (cMin, cMax) = Bounds(c.Pts);
+            float cMinH = float.MaxValue, cMaxH = float.MinValue;
+            for (int k = 0; k < c.Hs.Length; k++) { cMinH = MathF.Min(cMinH, c.Hs[k]); cMaxH = MathF.Max(cMaxH, c.Hs[k]); }
+            var mid = (cMin + cMax) * 0.5f;
+            float r = Vector2.Distance(cMin, cMax) * 0.5f + 2f;
+            bool overlapsLot = false;
+            foreach (var other in AreasNear(mid.X, mid.Y, r))
+            {
+                if (other.Kind != MapAreaKind.Lot) continue;
+                if (other.Max.X < cMin.X || other.Min.X > cMax.X || other.Max.Y < cMin.Y || other.Min.Y > cMax.Y) continue;
+                if (other.MaxHeight < cMinH - 4.5f || other.MinHeight > cMaxH + 4.5f) continue;
+                overlapsLot = true;
+                break;
+            }
+            if (overlapsLot)
+                AddArea(c.Pts, c.Hs, c.Kind, isUnpaved: false, c.DrawOver, prefab: null, c.Uid);
         }
     }
 
@@ -517,6 +659,51 @@ public sealed class LaneMap
 
     /// <summary>Lanes whose grid cells touch the square of the given radius around a point.</summary>
     public IEnumerable<Lane> LanesNear(float x, float z, float radius) => Near(_laneCells, x, z, radius);
+
+    /// <summary>Paved lot, building, and grass cutout areas whose grid cells touch the square around a point.</summary>
+    public IEnumerable<PaveArea> AreasNear(float x, float z, float radius) => Near(_areaCells, x, z, radius);
+
+    /// <summary>True when <paramref name="p"/> lies inside (or within <paramref name="margin"/> m of) a paved lot at matching elevation.</summary>
+    public bool IsInsideLot(Vector2 p, float height, float margin = 0f)
+    {
+        foreach (var area in AreasNear(p.X, p.Y, margin + 4f))
+        {
+            if (area.Kind != MapAreaKind.Lot) continue;
+            if (p.X < area.Min.X - margin || p.X > area.Max.X + margin || p.Y < area.Min.Y - margin || p.Y > area.Max.Y + margin) continue;
+            if (height < area.MinHeight - 5.5f || height > area.MaxHeight + 5.5f) continue;
+            if (PointInPolygon(p, area.Points)) return true;
+            if (margin > 0f && DistanceSqToPolygonEdges(p, area.Points) <= margin * margin) return true;
+        }
+        return false;
+    }
+
+    private static bool PointInPolygon(Vector2 p, Vector2[] poly)
+    {
+        bool inside = false;
+        for (int i = 0, j = poly.Length - 1; i < poly.Length; j = i++)
+        {
+            var a = poly[i];
+            var b = poly[j];
+            if ((a.Y > p.Y) != (b.Y > p.Y) && p.X < (b.X - a.X) * (p.Y - a.Y) / (b.Y - a.Y) + a.X)
+                inside = !inside;
+        }
+        return inside;
+    }
+
+    private static float DistanceSqToPolygonEdges(Vector2 p, Vector2[] poly)
+    {
+        float best = float.MaxValue;
+        for (int i = 0, j = poly.Length - 1; i < poly.Length; j = i++)
+        {
+            var a = poly[j];
+            var ab = poly[i] - a;
+            float len2 = ab.LengthSquared();
+            float t = len2 > 1e-6f ? Math.Clamp(Vector2.Dot(p - a, ab) / len2, 0f, 1f) : 0f;
+            float d2 = Vector2.DistanceSquared(p, a + ab * t);
+            if (d2 < best) best = d2;
+        }
+        return best;
+    }
 
     public const float MinAdjacentGap = 2.2f, MaxAdjacentGap = 6.5f;
 

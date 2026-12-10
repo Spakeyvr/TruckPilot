@@ -2,6 +2,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Numerics;
 using TruckPilot.Map;
+using TruckPilot.Map.Defs;
 using Sectors = TruckPilot.Map.Sectors;
 
 namespace TruckPilot.App;
@@ -14,12 +15,15 @@ internal sealed partial class DriveView
     /// <summary>Optional fixed surface blend (0..1) for --snapshot previews of highway/city transitions.</summary>
     public float? OverrideSurfaceBlend;
 
-    private const float AsphaltGutter = 0.24f;
-    private const float CurbLipExtra = 0.26f;
-    private const float CurbBevelExtra = 0.68f;
+    private const float AsphaltGutter = 0.20f;
+    private const float CurbRimWidth = 0.12f;
+    private const float CurbGlowWidth = 0.36f;
+    private const float CurbHeight = 0.22f;
+    private const float IslandHeight = 0.22f;
     private const float EndOverlap = 0.35f;
+    private const float MaxCompactMedianGap = 6.5f;
 
-    /// <summary>One world-space polygon for a road carriageway, prefab curve ribbon, junction plate, or island.</summary>
+    /// <summary>One world-space polygon for a road carriageway, prefab curve ribbon, junction plate, or apron.</summary>
     private sealed class SurfacePoly
     {
         public required Vector2[] P;
@@ -28,30 +32,60 @@ internal sealed partial class DriveView
         public bool IsDirt;
     }
 
+    /// <summary>A soft fading driveway/dead-end apron segment melting smoothly from asphalt into the sidewalk plateau.</summary>
+    private readonly record struct DrivewayApron(Vector2 NearLeft, Vector2 NearRight, Vector2 FarLeft, Vector2 FarRight, float Height, bool IsDirt);
+
+    /// <summary>One exposed vertical curb wall + rim segment along a lot cutout boundary that genuinely faces drivable asphalt.</summary>
+    private readonly record struct IslandWallSpan(Vector2 A, float Ha, Vector2 B, float Hb, Vector2 OutN);
+
+    /// <summary>
+    /// A raised 3D island (divided-road median, rounded median nose, roundabout center island, or lot cutout) with
+    /// optional open-edge skipping or clipped asphalt-facing wall spans so abutting shapes fuse with zero interior seams.
+    /// </summary>
+    private sealed class IslandPoly
+    {
+        public required Vector2[] P;
+        public required float[] H;
+        public Vector2 Min, Max;
+        /// <summary>When true, edge i -> (i+1)%n is an interior joint (no vertical wall or rim highlight drawn).</summary>
+        public bool[]? OpenEdges;
+        /// <summary>True for parking-lot grass/building cutouts merged seamlessly into the elevated sidewalk plateau.</summary>
+        public bool IsCutout;
+        /// <summary>For <see cref="IsCutout"/> islands: exact wall/rim spans facing drivable asphalt.</summary>
+        public IslandWallSpan[]? CustomWalls;
+    }
+
+    private sealed class LotSurfaceCache
+    {
+        public SurfacePoly? CurbGlow;
+        public SurfacePoly? CurbRim;
+        public SurfacePoly? Asphalt;
+        public IslandPoly? CutoutIsland;
+    }
+
     private sealed class PrefabSurfaceCache
     {
+        public required List<SurfacePoly> CurbGlow;
+        public required List<SurfacePoly> CurbRim;
         public required List<SurfacePoly> Asphalt;
-        public required List<SurfacePoly> Curb;
-        public required List<SurfacePoly> Bevel;
+        public SurfacePoly? PlateCurbGlow;
+        public SurfacePoly? PlateCurbRim;
         public SurfacePoly? PlateAsphalt;
-        public SurfacePoly? PlateCurb;
-        public SurfacePoly? PlateBevel;
-        public required List<(SurfacePoly Poly, float Alpha)> Aprons;
-        public SurfacePoly? IslandCurb;
-        public SurfacePoly? IslandFill;
+        public required List<DrivewayApron> Aprons;
+        public required List<IslandPoly> Islands;
     }
 
     private readonly Dictionary<Sectors.PrefabItem, PrefabSurfaceCache> _prefabSurfaces = new(ReferenceEqualityComparer.Instance);
-    private List<SurfacePoly> _bevelPolys = new();
-    private List<SurfacePoly> _curbPolys = new();
+    private readonly Dictionary<PaveArea, LotSurfaceCache> _lotSurfaces = new(ReferenceEqualityComparer.Instance);
+    private List<SurfacePoly> _curbGlowPolys = new();
+    private List<SurfacePoly> _curbRimPolys = new();
     private List<SurfacePoly> _asphaltPolys = new();
-    private List<SurfacePoly> _plateBevelPolys = new();
-    private List<SurfacePoly> _plateCurbPolys = new();
+    private List<SurfacePoly> _plateCurbGlowPolys = new();
+    private List<SurfacePoly> _plateCurbRimPolys = new();
     private List<SurfacePoly> _plateAsphaltPolys = new();
-    private List<(SurfacePoly Poly, float Alpha)> _apronPolys = new();
+    private List<DrivewayApron> _aprons = new();
     private List<SurfacePoly> _dirtPolys = new();
-    private List<SurfacePoly> _islandCurbPolys = new();
-    private List<SurfacePoly> _islandFillPolys = new();
+    private List<IslandPoly> _islandPolys = new();
     private List<StopBar> _stopBars = new();
     private List<LaneArrow> _turnArrows = new();
 
@@ -63,19 +97,19 @@ internal sealed partial class DriveView
     private RoadSurfaceMode _cachedSurfaceMode;
 
     // Reusable GDI+ paths, brushes and projection scratch buffers (disposed in Dispose()).
-    private readonly GraphicsPath _bevelPath = new(FillMode.Winding);
     private readonly GraphicsPath _curbPath = new(FillMode.Winding);
-    private readonly GraphicsPath _asphaltPath = new(FillMode.Winding);
-    private readonly GraphicsPath _plateBevelPath = new(FillMode.Winding);
     private readonly GraphicsPath _plateCurbPath = new(FillMode.Winding);
+    private readonly GraphicsPath _asphaltTopPath = new(FillMode.Winding);
+    private readonly GraphicsPath _asphaltPath = new(FillMode.Winding);
     private readonly GraphicsPath _plateAsphaltPath = new(FillMode.Winding);
     private readonly GraphicsPath _dirtPath = new(FillMode.Winding);
-    private readonly GraphicsPath _islandCurbPath = new(FillMode.Winding);
-    private readonly GraphicsPath _islandFillPath = new(FillMode.Winding);
+    private readonly GraphicsPath _islandShadowPath = new(FillMode.Winding);
+    private readonly GraphicsPath _islandTopPath = new(FillMode.Winding);
     private readonly GraphicsPath _markingPath = new(FillMode.Winding);
     private readonly SolidBrush _surfaceBrush = new(Color.Gray);
+    private readonly Pen _islandRimPen = new(Color.Gray, 1f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
 
-    private LinearGradientBrush? _fogBrush;
+    private Bitmap? _overlayBmp;
     private int _fogW, _fogH;
     private float _fogCy, _fogFocal, _fogPitch, _fogAlpha = -1f;
     private Color _fogBack;
@@ -88,22 +122,23 @@ internal sealed partial class DriveView
     private readonly float[] _stopQuadHs = new float[4];
     private readonly Vector2[] _arrowPts = new Vector2[8];
     private readonly float[] _arrowHs = new float[8];
+    private readonly Vector3[] _wallCam = new Vector3[4];
 
     private void DisposeRoadSurfaces()
     {
-        _bevelPath.Dispose();
         _curbPath.Dispose();
-        _asphaltPath.Dispose();
-        _plateBevelPath.Dispose();
         _plateCurbPath.Dispose();
+        _asphaltTopPath.Dispose();
+        _asphaltPath.Dispose();
         _plateAsphaltPath.Dispose();
         _dirtPath.Dispose();
-        _islandCurbPath.Dispose();
-        _islandFillPath.Dispose();
+        _islandShadowPath.Dispose();
+        _islandTopPath.Dispose();
         _markingPath.Dispose();
         _surfaceBrush.Dispose();
-        _fogBrush?.Dispose();
-        _fogBrush = null;
+        _islandRimPen.Dispose();
+        _overlayBmp?.Dispose();
+        _overlayBmp = null;
     }
 
     private RoadSurfaceMode EffectiveSurfaceMode() => OverrideRoadSurfaceMode ?? Settings.Current.RoadSurfaces;
@@ -118,12 +153,10 @@ internal sealed partial class DriveView
         if (s.Lane.HasLane)
         {
             if (!s.OnHighway) return true;
-            // City boulevards with expressway default lanes (marked IsHighway = false via "city"/local_road variant)
             if (s.Lane.Lane?.Road is { IsHighway: false }) return true;
             return false;
         }
-        // Brief lane loss on a motorway shouldn't flash city surfaces; fall back to city view after ~1.2 s off any lane.
-        return !_lastKnownHighway || _noLaneSeconds >= 1.2f || Instant;
+        return !_lastKnownHighway || _noLaneSeconds >= 1.2f || Instant || map.IsInsideLot(s.Position, s.Height, margin: 2f);
     }
 
     private void UpdateSurfaceBlend(DriveState s, float wallDt)
@@ -179,23 +212,340 @@ internal sealed partial class DriveView
         return new SurfacePoly { P = pts, H = hs, Min = min, Max = max, IsDirt = isDirt };
     }
 
+    private static IslandPoly MakeIsland(Vector2[] pts, float[] hs, bool[]? openEdges = null)
+    {
+        float area2 = 0f;
+        for (int i = 0, j = pts.Length - 1; i < pts.Length; j = i++)
+            area2 += pts[j].X * pts[i].Y - pts[i].X * pts[j].Y;
+        if (area2 < 0f)
+        {
+            Array.Reverse(pts);
+            Array.Reverse(hs);
+            if (openEdges != null)
+            {
+                var rev = new bool[openEdges.Length];
+                int n = openEdges.Length;
+                for (int i = 0; i < n; i++) rev[(n - 2 - i + n) % n] = openEdges[i];
+                openEdges = rev;
+            }
+        }
+        var min = new Vector2(float.MaxValue);
+        var max = new Vector2(float.MinValue);
+        for (int i = 0; i < pts.Length; i++) { min = Vector2.Min(min, pts[i]); max = Vector2.Max(max, pts[i]); }
+        return new IslandPoly { P = pts, H = hs, Min = min, Max = max, OpenEdges = openEdges };
+    }
+
+    private static (Vector2[] Pts, float[] Hs)? CleanClosedPolygon(Vector2[] srcPts, float[] srcHs)
+    {
+        if (srcPts.Length < 3) return null;
+        var pts = new List<Vector2>(srcPts.Length);
+        var hs = new List<float>(srcPts.Length);
+        for (int i = 0; i < srcPts.Length; i++)
+        {
+            if (pts.Count > 0 && Vector2.DistanceSquared(pts[^1], srcPts[i]) < 0.15f * 0.15f) continue;
+            pts.Add(srcPts[i]);
+            hs.Add(srcHs[i]);
+        }
+        while (pts.Count > 2 && Vector2.DistanceSquared(pts[0], pts[^1]) < 0.15f * 0.15f)
+        {
+            pts.RemoveAt(pts.Count - 1);
+            hs.RemoveAt(hs.Count - 1);
+        }
+        if (pts.Count < 3) return null;
+
+        float area2 = 0f;
+        for (int i = 0, j = pts.Count - 1; i < pts.Count; j = i++)
+            area2 += pts[j].X * pts[i].Y - pts[i].X * pts[j].Y;
+        if (MathF.Abs(area2) < 0.5f) return null;
+        if (area2 < 0f) { pts.Reverse(); hs.Reverse(); }
+        return (pts.ToArray(), hs.ToArray());
+    }
+
     /// <summary>
-    /// Builds closed world-space polygons for each contiguous drivable carriageway of a road item (preserving center
-    /// medians on divided roads) across sub-runs that lie inside the visible corridor.
+    /// Expands a canonical CCW (<c>area2 &gt; 0</c>) closed polygon outward by <paramref name="extra"/> meters with
+    /// miter clamping so parking lots get crisp uniform 3D curbs without spiking at acute corners.
+    /// </summary>
+    private static SurfacePoly OffsetClosedPolygon(Vector2[] pts, float[] hs, float extra, bool isDirt)
+    {
+        int n = pts.Length;
+        if (MathF.Abs(extra) < 1e-4f) return MakePoly(pts, hs, isDirt);
+        var outPts = new Vector2[n];
+        for (int i = 0; i < n; i++)
+        {
+            var prev = pts[(i - 1 + n) % n];
+            var curr = pts[i];
+            var next = pts[(i + 1) % n];
+            var e0 = curr - prev;
+            var e1 = next - curr;
+            float l0 = e0.Length(), l1 = e1.Length();
+            if (l0 < 1e-4f || l1 < 1e-4f) { outPts[i] = curr; continue; }
+            var n0 = new Vector2(e0.Y, -e0.X) / l0;
+            var n1 = new Vector2(e1.Y, -e1.X) / l1;
+            var b = n0 + n1;
+            float bLen = b.Length();
+            float denom = Vector2.Dot(b, n1);
+            if (bLen > 1e-3f && denom > 0.2f)
+            {
+                float scale = MathF.Min(extra / denom, extra * 2.2f / bLen);
+                outPts[i] = curr + b * scale;
+            }
+            else
+            {
+                outPts[i] = curr + n1 * extra;
+            }
+        }
+        return MakePoly(outPts, hs, isDirt);
+    }
+
+    private LotSurfaceCache BuildLotSurfaceCache(PaveArea area)
+    {
+        if (CleanClosedPolygon(area.Points, area.Heights) is not { } clean)
+            return new LotSurfaceCache();
+
+        if (area.Kind == MapAreaKind.Lot)
+        {
+            const float lotOverlap = 0.04f;
+            var asphalt = OffsetClosedPolygon(clean.Pts, clean.Hs, lotOverlap, area.IsUnpaved);
+            SurfacePoly? rim = null, glow = null;
+            if (!area.IsUnpaved)
+            {
+                rim = OffsetClosedPolygon(clean.Pts, clean.Hs, lotOverlap + CurbRimWidth, false);
+                glow = OffsetClosedPolygon(clean.Pts, clean.Hs, lotOverlap + CurbGlowWidth * 0.72f, false);
+            }
+            return new LotSurfaceCache { Asphalt = asphalt, CurbRim = rim, CurbGlow = glow };
+        }
+
+        return new LotSurfaceCache { CutoutIsland = BuildCutoutIsland(area, clean.Pts, clean.Hs) };
+    }
+
+    /// <summary>
+    /// Builds and caches one unified raised sidewalk cutout from a parking-lot grass or building footprint using
+    /// map-local neighbours (independent of the moving corridor so walls never flicker and work runs once per lot):
+    /// measures exact setback to the lot edge on outer perimeter sides so the lot's outer curb rim is buried without
+    /// spilling onto adjacent streets, and emits 3D curb walls/rims ONLY along sub-segments facing drivable asphalt.
+    /// </summary>
+    private IslandPoly? BuildCutoutIsland(PaveArea area, Vector2[] pts, float[] hs)
+    {
+        int n = pts.Length;
+        if (n < 3) return null;
+
+        var aMid = (area.Min + area.Max) * 0.5f;
+        float queryR = Vector2.Distance(area.Min, area.Max) * 0.5f + 3f;
+        var localLots = new List<PaveArea>();
+        var localCutouts = new List<PaveArea>();
+
+        foreach (var other in map.AreasNear(aMid.X, aMid.Y, queryR))
+        {
+            if (other.MaxHeight < area.MinHeight - 5.5f || other.MinHeight > area.MaxHeight + 5.5f) continue;
+            if (other.Kind == MapAreaKind.Lot)
+            {
+                if (other.Max.X < area.Min.X - 2.0f || other.Min.X > area.Max.X + 2.0f
+                    || other.Max.Y < area.Min.Y - 2.0f || other.Min.Y > area.Max.Y + 2.0f) continue;
+                localLots.Add(other);
+            }
+            else if (!ReferenceEquals(other, area))
+            {
+                if (other.Max.X < area.Min.X - 1.0f || other.Min.X > area.Max.X + 1.0f
+                    || other.Max.Y < area.Min.Y - 1.0f || other.Min.Y > area.Max.Y + 1.0f) continue;
+                localCutouts.Add(other);
+            }
+        }
+        if (localLots.Count == 0) return null;
+
+        static bool InAny(List<PaveArea> list, Vector2 p, float h)
+        {
+            for (int i = 0; i < list.Count; i++)
+            {
+                var a = list[i];
+                if (p.X < a.Min.X || p.X > a.Max.X || p.Y < a.Min.Y || p.Y > a.Max.Y) continue;
+                if (h < a.MinHeight - 5.5f || h > a.MaxHeight + 5.5f) continue;
+                if (PointInPoly2D(p, a.Points)) return true;
+            }
+            return false;
+        }
+
+        const float rimCoverMargin = 0.44f; // covers lotOverlap + CurbRimWidth + CurbGlowWidth*0.72
+        var edgeNormals = new Vector2[n];
+        var edgeTangents = new Vector2[n];
+        var edgeLens = new float[n];
+        var edgeCover = new float[n];
+        var walls = new List<IslandWallSpan>(16);
+
+        for (int e = 0; e < n; e++)
+        {
+            int next = (e + 1) % n;
+            var a = pts[e];
+            var b = pts[next];
+            float ha = hs[e], hb = hs[next];
+            var edge = b - a;
+            float len = edge.Length();
+            edgeLens[e] = len;
+            if (len < 1e-3f) continue;
+            var tang = edge / len;
+            var outN = new Vector2(tang.Y, -tang.X);
+            edgeTangents[e] = tang;
+            edgeNormals[e] = outN;
+
+            int steps = Math.Clamp((int)MathF.Ceiling(len / 0.8f), 1, 80);
+            int segStart = -1;
+            bool anyDrivable = false, anyOnLot = false, anyNearInLot = false, anyFarInLot = false;
+            float maxSetback = 0f;
+
+            for (int s = 0; s < steps; s++)
+            {
+                float tMid = (s + 0.5f) / steps;
+                var mid = a + edge * tMid;
+                float hMid = ha + (hb - ha) * tMid;
+                bool insideLotAtEdge = InAny(localLots, mid - outN * 0.15f, hMid);
+                if (insideLotAtEdge) anyOnLot = true;
+                var probeNear = mid + outN * 0.35f;
+                var probeFar = mid + outN * 1.40f;
+                bool nearInLot = InAny(localLots, probeNear, hMid);
+                bool farInLot = InAny(localLots, probeFar, hMid);
+                if (nearInLot) anyNearInLot = true;
+                if (farInLot) anyFarInLot = true;
+
+                bool drivable = nearInLot && farInLot && !InAny(localCutouts, probeNear, hMid);
+                if (drivable)
+                {
+                    anyDrivable = true;
+                    if (segStart < 0) segStart = s;
+                }
+                else
+                {
+                    if (nearInLot && !farInLot)
+                    {
+                        // Measure actual distance to the lot boundary (0.35..1.40 m) so cover never spills past the lot.
+                        float lo = 0.35f, hi = 1.40f;
+                        for (int it = 0; it < 4; it++)
+                        {
+                            float m = (lo + hi) * 0.5f;
+                            if (InAny(localLots, mid + outN * m, hMid)) lo = m; else hi = m;
+                        }
+                        if (lo > maxSetback) maxSetback = lo;
+                    }
+                    if (segStart >= 0)
+                    {
+                        float t0 = segStart / (float)steps, t1 = s / (float)steps;
+                        walls.Add(new IslandWallSpan(a + edge * t0, ha + (hb - ha) * t0, a + edge * t1, ha + (hb - ha) * t1, outN));
+                        segStart = -1;
+                    }
+                }
+            }
+            if (segStart >= 0)
+            {
+                float t0 = segStart / (float)steps;
+                walls.Add(new IslandWallSpan(a + edge * t0, ha + (hb - ha) * t0, b, hb, outN));
+            }
+
+            // Only apply outer rim cover to edges that actually lie on or inset inside a lot boundary (never street-side edges outside all lots).
+            if (!anyDrivable && !anyFarInLot && (anyOnLot || anyNearInLot))
+                edgeCover[e] = maxSetback + rimCoverMargin;
+        }
+
+        // Clamp per-edge cover to half of its shorter adjacent edge so small architectural jogs never self-intersect.
+        for (int e = 0; e < n; e++)
+        {
+            if (edgeCover[e] <= 0f) continue;
+            float minAdj = MathF.Min(edgeLens[(e - 1 + n) % n], edgeLens[(e + 1) % n]);
+            if (minAdj > 1e-3f) edgeCover[e] = MathF.Min(edgeCover[e], minAdj * 0.5f);
+        }
+
+        var capPts = new Vector2[n];
+        for (int i = 0; i < n; i++)
+        {
+            int prevE = (i - 1 + n) % n;
+            float c0 = edgeCover[prevE];
+            float c1 = edgeCover[i];
+            if (c0 > 0f && c1 > 0f)
+            {
+                // Exact intersection of two offset lines dot(x, n0) = c0 and dot(x, n1) = c1.
+                var n0 = edgeNormals[prevE];
+                var n1 = edgeNormals[i];
+                float det = n0.X * n1.Y - n0.Y * n1.X;
+                float maxC = MathF.Max(c0, c1);
+                if (MathF.Abs(det) > 0.2f)
+                {
+                    var off = new Vector2((c0 * n1.Y - n0.Y * c1) / det, (n0.X * c1 - c0 * n1.X) / det);
+                    float offLen = off.Length();
+                    if (offLen > maxC * 2.2f) off *= (maxC * 2.2f) / offLen;
+                    capPts[i] = pts[i] + off;
+                }
+                else
+                {
+                    capPts[i] = pts[i] + n1 * maxC;
+                }
+            }
+            else if (c0 > 0f)
+            {
+                // Slide along curr edge's line (works for both convex and reflex corners without leaving a wedge gap).
+                var slide = -edgeTangents[i];
+                float d = Vector2.Dot(slide, edgeNormals[prevE]);
+                capPts[i] = MathF.Abs(d) > 0.25f ? pts[i] + slide * Math.Clamp(c0 / d, -c0 * 2.0f, c0 * 2.0f) : pts[i];
+            }
+            else if (c1 > 0f)
+            {
+                var slide = edgeTangents[prevE];
+                float d = Vector2.Dot(slide, edgeNormals[i]);
+                capPts[i] = MathF.Abs(d) > 0.25f ? pts[i] + slide * Math.Clamp(c1 / d, -c1 * 2.0f, c1 * 2.0f) : pts[i];
+            }
+            else
+            {
+                capPts[i] = pts[i];
+            }
+        }
+
+        var min = new Vector2(float.MaxValue);
+        var max = new Vector2(float.MinValue);
+        for (int i = 0; i < n; i++) { min = Vector2.Min(min, capPts[i]); max = Vector2.Max(max, capPts[i]); }
+        return new IslandPoly
+        {
+            P = capPts, H = hs, Min = min, Max = max,
+            IsCutout = true, CustomWalls = walls.ToArray(),
+        };
+    }
+
+    /// <summary>Bridges a street driveway mouth seamlessly into an adjacent paved parking lot with asphalt and side curbs.</summary>
+    private static void AddDrivewayBridge(
+        in DrivewayApron apron, Vector2 outDir,
+        List<SurfacePoly> curbGlow, List<SurfacePoly> curbRim,
+        List<SurfacePoly> asphalt, List<SurfacePoly> dirt)
+    {
+        var span = apron.NearRight - apron.NearLeft;
+        float spanLen = span.Length();
+        if (spanLen < 1e-3f) return;
+        var right = span / spanLen;
+        var farL = apron.NearLeft + outDir * 2.2f;
+        var farR = apron.NearRight + outDir * 2.2f;
+        var hs = new[] { apron.Height, apron.Height, apron.Height, apron.Height };
+        var basePoly = MakePoly([apron.NearLeft, farL, farR, apron.NearRight], hs, apron.IsDirt);
+        if (apron.IsDirt)
+        {
+            dirt.Add(basePoly);
+            return;
+        }
+        asphalt.Add(basePoly);
+        curbRim.Add(MakePoly([apron.NearLeft - right * CurbRimWidth, farL - right * CurbRimWidth, farR + right * CurbRimWidth, apron.NearRight + right * CurbRimWidth], hs, false));
+        curbGlow.Add(MakePoly([apron.NearLeft - right * CurbGlowWidth, farL - right * CurbGlowWidth, farR + right * CurbGlowWidth, apron.NearRight + right * CurbGlowWidth], hs, false));
+    }
+
+    /// <summary>
+    /// Builds closed world-space road polygons and explicit 3D raised median islands for compact divided roads
+    /// (gap 0.55..6.5 m). Wide dividers (> 6.5 m) split into separate carriageways.
     /// </summary>
     private static void AddRoadSurfacePolys(
         RoadShape road,
         List<int> ordered,
         float[] weights,
-        List<SurfacePoly> bevel,
-        List<SurfacePoly> curb,
+        List<SurfacePoly> curbGlow,
+        List<SurfacePoly> curbRim,
         List<SurfacePoly> asphalt,
-        List<SurfacePoly> dirt)
+        List<SurfacePoly> dirt,
+        List<IslandPoly> islands)
     {
         int nPts = road.Points.Length;
         if (nPts < 2 || ordered.Count == 0) return;
 
-        // Partition ordered drivable slots into contiguous carriageways (split wherever there is a median gap).
         int gStart = 0;
         while (gStart < ordered.Count)
         {
@@ -204,9 +554,9 @@ internal sealed partial class DriveView
             {
                 int a = ordered[gEnd], b = ordered[gEnd + 1];
                 float halfA = road.Slots[a].Width / 2f, halfB = road.Slots[b].Width / 2f;
-                if (road.Slots[b].Offset - road.Slots[a].Offset > halfA + halfB + 0.3f
-                    || road.StartOffset(b) - road.StartOffset(a) > halfA + halfB + 0.3f)
-                    break;
+                float gapEnd = road.Slots[b].Offset - road.Slots[a].Offset - halfA - halfB;
+                float gapStart = road.StartOffset(b) - road.StartOffset(a) - halfA - halfB;
+                if (gapEnd > MaxCompactMedianGap || gapStart > MaxCompactMedianGap) break;
                 gEnd++;
             }
 
@@ -218,7 +568,6 @@ internal sealed partial class DriveView
             float sR = road.StartOffset(last) + road.Slots[last].Width / 2f;
             float eR = road.Slots[last].Offset + road.Slots[last].Width / 2f;
 
-            // Emit contiguous runs of points that pass the corridor + vertical-deck weight gate.
             int i = 0;
             while (i < nPts - 1)
             {
@@ -229,26 +578,185 @@ internal sealed partial class DriveView
                 int runEnd = Math.Min(nPts - 1, i);
                 if (runEnd - runStart < 1) continue;
 
-                void EmitRibbon(List<SurfacePoly> dest, float extra)
+                void Emit(List<SurfacePoly> dest, float extra, bool dirtFlag)
                 {
-                    var poly = BuildRoadSliceRibbon(road, runStart, runEnd, sL - extra, eL - extra, sR + extra, eR + extra, isDirt);
-                    if (poly != null) dest.Add(poly);
+                    if (BuildRoadSliceRibbon(road, runStart, runEnd, sL - extra, eL - extra, sR + extra, eR + extra, dirtFlag) is { } poly)
+                        dest.Add(poly);
                 }
 
                 if (isDirt)
                 {
-                    EmitRibbon(dirt, AsphaltGutter);
+                    Emit(dirt, AsphaltGutter, true);
                 }
                 else
                 {
-                    EmitRibbon(bevel, AsphaltGutter + CurbBevelExtra);
-                    EmitRibbon(curb, AsphaltGutter + CurbLipExtra);
-                    EmitRibbon(asphalt, AsphaltGutter);
+                    Emit(curbGlow, AsphaltGutter + CurbGlowWidth, false);
+                    Emit(curbRim, AsphaltGutter + CurbRimWidth, false);
+                    Emit(asphalt, AsphaltGutter, false);
+
+                    for (int m = gStart; m < gEnd; m++)
+                    {
+                        int a = ordered[m], b = ordered[m + 1];
+                        float halfA = road.Slots[a].Width / 2f, halfB = road.Slots[b].Width / 2f;
+                        float msL = road.StartOffset(a) + halfA, msR = road.StartOffset(b) - halfB;
+                        float meL = road.Slots[a].Offset + halfA, meR = road.Slots[b].Offset - halfB;
+                        float minGap = MathF.Min(msR - msL, meR - meL);
+                        if (minGap < 0.55f) continue;
+                        float inset = MathF.Min(0.22f, minGap * 0.18f);
+                        if (BuildRoadMedianIsland(road, runStart, runEnd, msL + inset, meL + inset, msR - inset, meR - inset) is { } med)
+                            islands.Add(med);
+                    }
                 }
             }
 
             gStart = gEnd + 1;
         }
+    }
+
+    /// <summary>True when a pair of adjacent road slots has a compact divided median that gets a raised 3D island.</summary>
+    private static bool HasCompactMedianIsland(RoadShape road, int a, int b)
+    {
+        float halfA = road.Slots[a].Width / 2f, halfB = road.Slots[b].Width / 2f;
+        float gapStart = road.StartOffset(b) - road.StartOffset(a) - halfA - halfB;
+        float gapEnd = road.Slots[b].Offset - road.Slots[a].Offset - halfA - halfB;
+        return MathF.Min(gapStart, gapEnd) >= 0.55f && MathF.Max(gapStart, gapEnd) <= MaxCompactMedianGap;
+    }
+
+    /// <summary>
+    /// Closes any island edge previously marked open (for joining an abutting median or nose) when no neighboring
+    /// island actually meets that edge (e.g. road ends at an uncurbed prefab or non-divided road).
+    /// </summary>
+    private static void CloseDanglingIslandEnds(List<IslandPoly> islands)
+    {
+        const float joinDist2 = 1.6f * 1.6f;
+        for (int i = 0; i < islands.Count; i++)
+        {
+            var isl = islands[i];
+            if (isl.OpenEdges == null) continue;
+            var pts = isl.P;
+            int n = pts.Length;
+            bool[]? copy = null;
+            for (int e = 0; e < n; e++)
+            {
+                if (!isl.OpenEdges[e]) continue;
+                var mid = (pts[e] + pts[(e + 1) % n]) * 0.5f;
+                bool joined = false;
+                for (int j = 0; j < islands.Count && !joined; j++)
+                {
+                    if (j == i) continue;
+                    var other = islands[j];
+                    if (mid.X < other.Min.X - 1.6f || mid.X > other.Max.X + 1.6f
+                        || mid.Y < other.Min.Y - 1.6f || mid.Y > other.Max.Y + 1.6f)
+                        continue;
+                    var opts = other.P;
+                    for (int k = 0; k < opts.Length; k++)
+                    {
+                        if (Vector2.DistanceSquared(mid, opts[k]) <= joinDist2) { joined = true; break; }
+                    }
+                }
+                if (!joined)
+                {
+                    copy ??= (bool[])isl.OpenEdges.Clone();
+                    copy[e] = false;
+                }
+            }
+            if (copy != null)
+                islands[i] = new IslandPoly { P = isl.P, H = isl.H, Min = isl.Min, Max = isl.Max, OpenEdges = copy };
+        }
+    }
+
+    private static bool PointInPoly2D(Vector2 p, Vector2[] poly)
+    {
+        bool inside = false;
+        for (int i = 0, j = poly.Length - 1; i < poly.Length; j = i++)
+        {
+            var a = poly[i];
+            var b = poly[j];
+            if ((a.Y > p.Y) != (b.Y > p.Y) && p.X < (b.X - a.X) * (p.Y - a.Y) / (b.Y - a.Y) + a.X)
+                inside = !inside;
+        }
+        return inside;
+    }
+
+    private static IslandPoly? BuildRoadMedianIsland(
+        RoadShape road, int i0, int i1,
+        float startLeft, float endLeft, float startRight, float endRight)
+    {
+        int count = i1 - i0 + 1;
+        if (count < 2) return null;
+        int last = road.Points.Length - 1;
+        int total = count * 2;
+        var pts = new Vector2[total];
+        var hs = new float[total];
+        float dL = endLeft - startLeft, dR = endRight - startRight;
+
+        for (int k = 0; k < count; k++)
+        {
+            int idx = i0 + k;
+            float t = last > 0 ? idx / (float)last : 0f;
+            float s = t * t * (3f - 2f * t);
+            float latL = startLeft + dL * s;
+            float latR = startRight + dR * s;
+            var p = road.Points[idx];
+            var n = road.Normals[idx];
+            var lPt = p + n * latL;
+            var rPt = p + n * latR;
+            if (idx == 0)
+            {
+                var fwd = new Vector2(n.Y, -n.X);
+                lPt -= fwd * EndOverlap;
+                rPt -= fwd * EndOverlap;
+            }
+            else if (idx == last)
+            {
+                var fwd = new Vector2(n.Y, -n.X);
+                lPt += fwd * EndOverlap;
+                rPt += fwd * EndOverlap;
+            }
+            pts[k] = lPt;
+            hs[k] = road.Heights[idx];
+            pts[total - 1 - k] = rPt;
+            hs[total - 1 - k] = road.Heights[idx];
+        }
+
+        var open = new bool[total];
+        open[count - 1] = i1 == last;
+        open[total - 1] = i0 == 0;
+        return MakeIsland(pts, hs, open);
+    }
+
+    /// <summary>Builds a 3D raised median nose polygon capped with a smooth 12-segment semicircular curb nose.</summary>
+    private static IslandPoly? BuildMedianNoseIsland(in MedianNose nose)
+    {
+        var span = nose.BaseRight - nose.BaseLeft;
+        float width = span.Length();
+        float radius = width * 0.5f;
+        if (radius < 0.18f) return null;
+        var right = span / width;
+        var mid = (nose.BaseLeft + nose.BaseRight) * 0.5f;
+        float straightLen = MathF.Max(0.15f, nose.Reach - radius);
+
+        const int arcSegs = 12;
+        var pts = new List<Vector2>(arcSegs + 4);
+        var hs = new List<float>(arcSegs + 4);
+
+        pts.Add(nose.BaseLeft - nose.InDir * EndOverlap); hs.Add(nose.Height);
+        pts.Add(nose.BaseLeft + nose.InDir * straightLen); hs.Add(nose.Height);
+
+        var arcCenter = mid + nose.InDir * straightLen;
+        for (int k = 1; k < arcSegs; k++)
+        {
+            float ang = k * MathF.PI / arcSegs;
+            var q = arcCenter - right * (MathF.Cos(ang) * radius) + nose.InDir * (MathF.Sin(ang) * radius);
+            pts.Add(q); hs.Add(nose.Height);
+        }
+
+        pts.Add(nose.BaseRight + nose.InDir * straightLen); hs.Add(nose.Height);
+        pts.Add(nose.BaseRight - nose.InDir * EndOverlap); hs.Add(nose.Height);
+
+        var open = new bool[pts.Count];
+        open[pts.Count - 1] = true;
+        return MakeIsland(pts.ToArray(), hs.ToArray(), open);
     }
 
     private static SurfacePoly? BuildRoadSliceRibbon(
@@ -274,7 +782,6 @@ internal sealed partial class DriveView
             var n = road.Normals[idx];
             var lPt = p + n * latL;
             var rPt = p + n * latR;
-            // Extend slightly beyond road item ends so abutting roads and prefab arms overlap with zero seam.
             if (idx == 0)
             {
                 var fwd = new Vector2(n.Y, -n.X);
@@ -324,10 +831,6 @@ internal sealed partial class DriveView
         return MakePoly(poly, polyH, isDirt);
     }
 
-    /// <summary>
-    /// Builds the smooth rounded junction plate polygon for a compact, well-spaced flat intersection prefab by connecting
-    /// each arm's left edge clockwise to the next arm's right edge with a cubic Bézier corner fillet.
-    /// </summary>
     private static SurfacePoly? BuildJunctionPlate(PrefabVisual vis, float extra)
     {
         var arms = vis.Arms;
@@ -351,11 +854,8 @@ internal sealed partial class DriveView
             var b = arms[(i + 1) % n];
             var (aRight, aLeft) = ArmEdges(a, extra);
 
-            // Walk across arm i's mouth from right edge to left edge.
             pts.Add(aRight); hs.Add(a.Height);
             pts.Add(aLeft); hs.Add(a.Height);
-
-            // Shared smooth cubic Bézier corner fillet (matches painted corner edge lines exactly).
             PrefabVisual.SampleCornerFillet(a, b, extra, EndOverlap, pts, hs, includeEndpoints: false);
         }
 
@@ -363,19 +863,8 @@ internal sealed partial class DriveView
         return MakePoly(pts.ToArray(), hs.ToArray(), vis.IsUnpaved);
     }
 
-    /// <summary>
-    /// Builds a 3-band soft fading apron extending outward from a driveway or dead-end arm so side entrances to
-    /// gas stations, service shops, and parking yards melt smoothly into the background instead of ending in a flat cut.
-    /// </summary>
-    private static void AddDrivewayAprons(PrefabVisual vis, List<(SurfacePoly Poly, float Alpha)> dest)
+    private static void AddDrivewayAprons(PrefabVisual vis, List<DrivewayApron> dest)
     {
-        ReadOnlySpan<(float D0, float D1, float Taper0, float Taper1, float Alpha)> bands =
-        [
-            (-0.15f, 1.8f, 0.00f, 0.12f, 0.65f),
-            (1.75f, 3.6f, 0.12f, 0.35f, 0.34f),
-            (3.55f, 5.4f, 0.35f, 0.70f, 0.13f),
-        ];
-
         foreach (var arm in vis.Arms)
         {
             if (arm.Kind == ArmKind.Road) continue;
@@ -383,33 +872,23 @@ internal sealed partial class DriveView
             var right = new Vector2(-arm.InDir.Y, arm.InDir.X);
             float l = arm.LeftEdge - AsphaltGutter;
             float r = arm.RightEdge + AsphaltGutter;
-            float width = r - l;
-            if (width < 1.5f) continue;
+            if (r - l < 1.5f) continue;
 
-            foreach (var (d0, d1, t0, t1, alpha) in bands)
-            {
-                float maxT = width * 0.35f;
-                float lt0 = l + MathF.Min(t0, maxT), rt0 = r - MathF.Min(t0, maxT);
-                float lt1 = l + MathF.Min(t1, maxT), rt1 = r - MathF.Min(t1, maxT);
-                var pts = new[]
-                {
-                    arm.Position + outDir * d0 + right * lt0,
-                    arm.Position + outDir * d1 + right * lt1,
-                    arm.Position + outDir * d1 + right * rt1,
-                    arm.Position + outDir * d0 + right * rt0,
-                };
-                var hs = new[] { arm.Height, arm.Height, arm.Height, arm.Height };
-                dest.Add((MakePoly(pts, hs, vis.IsUnpaved), alpha));
-            }
+            var nearL = arm.Position - outDir * 0.45f + right * l;
+            var nearR = arm.Position - outDir * 0.45f + right * r;
+            var farL = arm.Position + outDir * 7.5f + right * (l + 0.35f);
+            var farR = arm.Position + outDir * 7.5f + right * (r - 0.35f);
+            dest.Add(new DrivewayApron(nearL, nearR, farL, farR, arm.Height, vis.IsUnpaved));
         }
     }
 
     private PrefabSurfaceCache BuildPrefabSurfaceCache(IReadOnlyList<Lane> prefabLanes, PrefabVisual? vis)
     {
+        var curbGlow = new List<SurfacePoly>();
+        var curbRim = new List<SurfacePoly>();
         var asphalt = new List<SurfacePoly>();
-        var curb = new List<SurfacePoly>();
-        var bevel = new List<SurfacePoly>();
-        var aprons = new List<(SurfacePoly Poly, float Alpha)>();
+        var aprons = new List<DrivewayApron>();
+        var islands = new List<IslandPoly>();
         bool isDepot = vis?.IsDepotOrYard ?? false;
         bool isRoundabout = vis?.IsRoundabout ?? false;
         bool isDirt = vis?.IsUnpaved ?? false;
@@ -417,8 +896,6 @@ internal sealed partial class DriveView
 
         const float laneHalf = LaneLayout.LaneWidth / 2f;
 
-        // For compact flat intersections that have a smooth junction plate, rely on the plate itself (plus driveway aprons)
-        // so curb lips never protrude across driveway mouths. Other prefabs use swept per-curve ribbons.
         bool useCompactPlate = vis is { HasCompactJunctionPlate: true };
         if (!useCompactPlate)
         {
@@ -429,68 +906,53 @@ internal sealed partial class DriveView
                     asphalt.Add(ap);
                 if (curbed)
                 {
-                    if (BuildCurveRibbon(lane.Points, lane.Heights, laneHalf + AsphaltGutter + CurbLipExtra, false) is { } cp)
-                        curb.Add(cp);
-                    if (BuildCurveRibbon(lane.Points, lane.Heights, laneHalf + AsphaltGutter + CurbBevelExtra, false) is { } bp)
-                        bevel.Add(bp);
+                    if (BuildCurveRibbon(lane.Points, lane.Heights, laneHalf + AsphaltGutter + CurbGlowWidth, false) is { } cg)
+                        curbGlow.Add(cg);
+                    if (BuildCurveRibbon(lane.Points, lane.Heights, laneHalf + AsphaltGutter + CurbRimWidth, false) is { } cr)
+                        curbRim.Add(cr);
                 }
             }
         }
 
-        // Smooth rounded junction plate for compact, well-spaced flat intersections (filled in its own pass so a plate
-        // can never cancel overlapping curve ribbons in the winding buffer).
-        SurfacePoly? plateA = null, plateC = null, plateB = null;
+        SurfacePoly? plateA = null, plateCG = null, plateCR = null;
         if (useCompactPlate && vis != null)
         {
             plateA = BuildJunctionPlate(vis, AsphaltGutter);
             if (curbed)
             {
-                plateC = BuildJunctionPlate(vis, AsphaltGutter + CurbLipExtra);
-                plateB = BuildJunctionPlate(vis, AsphaltGutter + CurbBevelExtra);
+                plateCG = BuildJunctionPlate(vis, AsphaltGutter + CurbGlowWidth);
+                plateCR = BuildJunctionPlate(vis, AsphaltGutter + CurbRimWidth);
             }
             AddDrivewayAprons(vis, aprons);
+            if (curbed)
+            {
+                foreach (var nose in vis.MedianNoses)
+                    if (BuildMedianNoseIsland(nose) is { } ni) islands.Add(ni);
+            }
         }
 
-        // Roundabout center island cutout (curb ring + raised terrain fill matching Back).
-        SurfacePoly? islandCurb = null, islandFill = null;
         if (vis != null && isRoundabout && vis.IslandRing.Length >= 6)
         {
-            var ring = vis.IslandRing;
-            var center = vis.Center;
-            var hs = new float[ring.Length];
+            var hs = new float[vis.IslandRing.Length];
             Array.Fill(hs, vis.IslandHeight);
-            var curbRing = new Vector2[ring.Length];
-            for (int i = 0; i < ring.Length; i++)
-            {
-                var radial = ring[i] - center;
-                float r = radial.Length();
-                curbRing[i] = r > 0.1f ? center + radial * ((r + CurbLipExtra) / r) : ring[i];
-            }
-            islandCurb = MakePoly(curbRing, hs, false);
-            islandFill = MakePoly(ring, hs, false);
+            islands.Add(MakeIsland((Vector2[])vis.IslandRing.Clone(), hs));
         }
 
         return new PrefabSurfaceCache
         {
+            CurbGlow = curbGlow,
+            CurbRim = curbRim,
             Asphalt = asphalt,
-            Curb = curb,
-            Bevel = bevel,
+            PlateCurbGlow = plateCG,
+            PlateCurbRim = plateCR,
             PlateAsphalt = plateA,
-            PlateCurb = plateC,
-            PlateBevel = plateB,
             Aprons = aprons,
-            IslandCurb = islandCurb,
-            IslandFill = islandFill,
+            Islands = islands,
         };
     }
 
     // ---- camera-space polygon clipping & projection ---------------------------------------------------------
 
-    /// <summary>
-    /// Transforms a world polygon into camera space, clips against the near and far planes with Sutherland–Hodgman,
-    /// enforces consistent clockwise screen winding (so FillMode.Winding never cancels overlapping ribbons),
-    /// and adds the projected polygon to <paramref name="path"/> without per-frame array allocations.
-    /// </summary>
     private void AddClippedPolygon(GraphicsPath path, ReadOnlySpan<Vector2> pts, ReadOnlySpan<float> hs, float lift)
     {
         int n = pts.Length;
@@ -511,8 +973,11 @@ internal sealed partial class DriveView
         }
         if (maxZ < Near || minZ > Far + 25f || !anyLeft || !anyRight) return;
 
-        // Clip against Z >= Near when crossing the near plane.
-        var src = _clipIn;
+        AddClippedCameraPoly(path, _clipIn, minZ, maxZ);
+    }
+
+    private void AddClippedCameraPoly(GraphicsPath path, List<Vector3> src, float minZ, float maxZ)
+    {
         if (minZ < Near)
         {
             _clipOut.Clear();
@@ -532,7 +997,6 @@ internal sealed partial class DriveView
             src = _clipOut;
         }
 
-        // Clip against Z <= Far + 20 m so long polygons never stretch infinitely behind the horizon.
         float farClip = Far + 20f;
         if (maxZ > farClip)
         {
@@ -564,7 +1028,6 @@ internal sealed partial class DriveView
         int m = _projBuf.Count;
         if (m < 3) return;
 
-        // Enforce consistent positive signed screen area so FillMode.Winding always unions overlapping surfaces.
         float area2 = 0f;
         for (int i = 0, j = m - 1; i < m; j = i++)
             area2 += _projBuf[j].X * _projBuf[i].Y - _projBuf[i].X * _projBuf[j].Y;
@@ -584,40 +1047,23 @@ internal sealed partial class DriveView
 
     // ---- layer rendering ------------------------------------------------------------------------------------
 
-    private void DrawRoadSurfaces(Graphics g)
+    private void DrawRoadSurfaces(Graphics g, int width, int height)
     {
         float blend = SurfaceStrengthFor();
         if (blend < 0.01f) return;
 
         static void ResetWinding(GraphicsPath p) { p.Reset(); p.FillMode = FillMode.Winding; }
-        ResetWinding(_bevelPath);
-        ResetWinding(_curbPath);
-        ResetWinding(_asphaltPath);
-        ResetWinding(_plateBevelPath);
-        ResetWinding(_plateCurbPath);
-        ResetWinding(_plateAsphaltPath);
-        ResetWinding(_dirtPath);
-        ResetWinding(_islandCurbPath);
-        ResetWinding(_islandFillPath);
+
+        // 1. Uniform elevated sidewalk plateau across the ground plane (zero stair-step banding!).
+        //    The smooth radial/horizon vignette drawn in DrawHorizonFog fades the outer/far edges into Back.
+        _surfaceBrush.Color = Mix(Back, Colors.SidewalkTop, blend);
+        g.FillRectangle(_surfaceBrush, 0, 0, width, height);
 
         void Collect(List<SurfacePoly> src, GraphicsPath path, float lift)
         {
             for (int i = 0; i < src.Count; i++)
-            {
-                var sp = src[i];
-                AddClippedPolygon(path, sp.P, sp.H, lift);
-            }
+                AddClippedPolygon(path, src[i].P, src[i].H, lift);
         }
-
-        Collect(_bevelPolys, _bevelPath, 0.0f);
-        Collect(_plateBevelPolys, _plateBevelPath, 0.0f);
-        Collect(_curbPolys, _curbPath, 0.004f);
-        Collect(_plateCurbPolys, _plateCurbPath, 0.004f);
-        Collect(_asphaltPolys, _asphaltPath, 0.008f);
-        Collect(_plateAsphaltPolys, _plateAsphaltPath, 0.008f);
-        Collect(_dirtPolys, _dirtPath, 0.006f);
-        Collect(_islandCurbPolys, _islandCurbPath, 0.012f);
-        Collect(_islandFillPolys, _islandFillPath, 0.015f);
 
         void FillLayer(GraphicsPath path, Color targetColor)
         {
@@ -626,42 +1072,231 @@ internal sealed partial class DriveView
             g.FillPath(_surfaceBrush, path);
         }
 
-        FillLayer(_dirtPath, Colors.DirtAsphalt);
-        FillLayer(_bevelPath, Colors.CurbBevel);
-        FillLayer(_plateBevelPath, Colors.CurbBevel);
-        FillLayer(_curbPath, Colors.Curb);
-        FillLayer(_plateCurbPath, Colors.Curb);
-        // Soft fading driveway/dead-end aprons drawn beneath the main asphalt so stubs melt cleanly into Back.
-        for (int i = 0; i < _apronPolys.Count; i++)
+        void FillSlice(List<SurfacePoly> roads, List<SurfacePoly> plates, float lift, Color color)
         {
-            var (ap, alpha) = _apronPolys[i];
+            ResetWinding(_curbPath);
+            ResetWinding(_plateCurbPath);
+            Collect(roads, _curbPath, lift);
+            Collect(plates, _plateCurbPath, lift);
+            FillLayer(_curbPath, color);
+            FillLayer(_plateCurbPath, color);
+        }
+
+        // 2. Dirt/unpaved roads (flat, no curb).
+        ResetWinding(_dirtPath);
+        Collect(_dirtPolys, _dirtPath, 0.004f);
+        FillLayer(_dirtPath, Colors.DirtAsphalt);
+
+        // 3. True 3D raised curb rim & shaded vertical concrete riser dropping from sidewalk top (+0.22 m) to asphalt (0.00 m).
+        //    Clipping the sunken riser & asphalt to the elevated cutout (_asphaltTopPath at +CurbHeight) ensures near-side
+        //    curbs of cross streets properly occlude the sunken asphalt behind them instead of disappearing at distance.
+        FillSlice(_curbGlowPolys, _plateCurbGlowPolys, CurbHeight, Mix(Colors.SidewalkTop, Colors.CurbTop, 0.28f));
+        FillSlice(_curbRimPolys, _plateCurbRimPolys, CurbHeight, Colors.CurbTop);
+
+        ResetWinding(_asphaltTopPath);
+        Collect(_asphaltPolys, _asphaltTopPath, CurbHeight);
+        Collect(_plateAsphaltPolys, _asphaltTopPath, CurbHeight);
+
+        if (_asphaltTopPath.PointCount >= 3)
+        {
+            var clipState = g.Save();
+            g.SetClip(_asphaltTopPath, CombineMode.Intersect);
+            FillSlice(_asphaltPolys, _plateAsphaltPolys, CurbHeight * 0.50f, Colors.CurbWall);
+            FillSlice(_asphaltPolys, _plateAsphaltPolys, 0.025f, Colors.CurbShadow);
+
+            // 4. Main drivable road asphalt at z = 0.00 m (deep pitch black in Dark mode, crisp white in Light mode).
+            ResetWinding(_asphaltPath);
+            ResetWinding(_plateAsphaltPath);
+            Collect(_asphaltPolys, _asphaltPath, 0.0f);
+            Collect(_plateAsphaltPolys, _plateAsphaltPath, 0.0f);
+            FillLayer(_asphaltPath, Colors.Asphalt);
+            FillLayer(_plateAsphaltPath, Colors.Asphalt);
+            g.Restore(clipState);
+        }
+
+        // 5. Smooth linear-gradient driveway/dead-end aprons melting seamlessly from asphalt into SidewalkTop.
+        DrawDrivewayAprons(g, blend);
+
+        // 6. True 3D extruded raised islands (divided boulevard medians with semicircular noses & roundabout islands).
+        if (_islandPolys.Count > 0) DrawExtrudedIslands(g, blend);
+    }
+
+    private void DrawDrivewayAprons(Graphics g, float blend)
+    {
+        if (_aprons.Count == 0) return;
+        var swCol = Mix(Back, Colors.SidewalkTop, blend);
+        for (int i = 0; i < _aprons.Count; i++)
+        {
+            var ap = _aprons[i];
+            var nearMid = (ap.NearLeft + ap.NearRight) * 0.5f;
+            var farMid = (ap.FarLeft + ap.FarRight) * 0.5f;
+            var cNear = ToCamera(ToTruck(nearMid, ap.Height + 0.004f));
+            var cFar = ToCamera(ToTruck(farMid, ap.Height + 0.004f));
+            if (MathF.Max(cNear.Z, cFar.Z) < Near || MathF.Min(cNear.Z, cFar.Z) > Far) continue;
+
+            _stopQuadPts[0] = ap.NearLeft;
+            _stopQuadPts[1] = ap.FarLeft;
+            _stopQuadPts[2] = ap.FarRight;
+            _stopQuadPts[3] = ap.NearRight;
+            _stopQuadHs[0] = _stopQuadHs[1] = _stopQuadHs[2] = _stopQuadHs[3] = ap.Height;
+
             _markingPath.Reset();
             _markingPath.FillMode = FillMode.Winding;
-            AddClippedPolygon(_markingPath, ap.P, ap.H, 0.005f);
-            if (_markingPath.PointCount >= 3)
+            AddClippedPolygon(_markingPath, _stopQuadPts, _stopQuadHs, 0.004f);
+            if (_markingPath.PointCount < 3) continue;
+
+            if (!ProjectSegment(cNear, cFar, out var pNear, out var pFar)) continue;
+            float dx = pFar.X - pNear.X, dy = pFar.Y - pNear.Y;
+            float len = MathF.Sqrt(dx * dx + dy * dy);
+            if (len < 2f) continue;
+
+            // Project all clipped screen vertices onto the apron axis so perspective corners never extend past the
+            // gradient endpoints and mirror back toward dark asphalt under WrapMode.TileFlipXY.
+            float ux = dx / len, uy = dy / len;
+            float minT = 0f, maxT = len;
+            var polyPts = _markingPath.PathPoints;
+            for (int k = 0; k < polyPts.Length; k++)
             {
-                _surfaceBrush.Color = Mix(Back, ap.IsDirt ? Colors.DirtAsphalt : Colors.Asphalt, blend * alpha);
-                g.FillPath(_surfaceBrush, _markingPath);
+                float t = (polyPts[k].X - pNear.X) * ux + (polyPts[k].Y - pNear.Y) * uy;
+                if (t < minT) minT = t;
+                if (t > maxT) maxT = t;
             }
-        }
-        FillLayer(_asphaltPath, Colors.Asphalt);
-        FillLayer(_plateAsphaltPath, Colors.Asphalt);
-        FillLayer(_islandCurbPath, Colors.Curb);
-        if (_islandFillPath.PointCount >= 3)
-        {
-            _surfaceBrush.Color = Back;
-            g.FillPath(_surfaceBrush, _islandFillPath);
+            var gStart = new PointF(pNear.X + ux * (minT - 1f), pNear.Y + uy * (minT - 1f));
+            var gEnd = new PointF(pNear.X + ux * (maxT + 1f), pNear.Y + uy * (maxT + 1f));
+
+            var rdCol = Mix(Back, ap.IsDirt ? Colors.DirtAsphalt : Colors.Asphalt, blend);
+            using var grad = new LinearGradientBrush(gStart, gEnd, rdCol, swCol)
+            {
+                WrapMode = WrapMode.TileFlipXY,
+                InterpolationColors = new ColorBlend
+                {
+                    Colors = [rdCol, rdCol, swCol, swCol],
+                    Positions = [0f, 0.08f, 0.78f, 1f],
+                },
+            };
+            g.FillPath(grad, _markingPath);
         }
     }
 
-    /// <summary>Draws stop bars and lane-direction arrows on intersection approaches, scaled by the active surface blend.</summary>
+    private void DrawExtrudedIslands(Graphics g, float blend)
+    {
+        static void ResetWinding(GraphicsPath p) { p.Reset(); p.FillMode = FillMode.Winding; }
+        var baseAsphalt = Mix(Back, Colors.Asphalt, blend);
+
+        // Ground AO shadow for standalone road medians & roundabout islands (lot cutouts fuse into the sidewalk plateau).
+        ResetWinding(_islandShadowPath);
+        for (int i = 0; i < _islandPolys.Count; i++)
+            if (!_islandPolys[i].IsCutout)
+                AddClippedPolygon(_islandShadowPath, _islandPolys[i].P, _islandPolys[i].H, 0.01f);
+        if (_islandShadowPath.PointCount >= 3)
+        {
+            _surfaceBrush.Color = Mix(baseAsphalt, Colors.CurbShadow, 0.78f * blend);
+            g.FillPath(_surfaceBrush, _islandShadowPath);
+        }
+
+        var camWorld = _pos - _fwd * _camera.Back;
+        var lightWorld = Vector2.Normalize(-_right * 0.55f + _fwd * 0.83f);
+
+        void DrawWall(Vector2 a, float ha, Vector2 b, float hb, Vector2 outN)
+        {
+            var mid = (a + b) * 0.5f;
+            if (Vector2.Dot(outN, camWorld - mid) <= 0f) return;
+
+            _wallCam[0] = ToCamera(ToTruck(a, ha + 0.005f));
+            _wallCam[1] = ToCamera(ToTruck(b, hb + 0.005f));
+            _wallCam[2] = ToCamera(ToTruck(b, hb + IslandHeight));
+            _wallCam[3] = ToCamera(ToTruck(a, ha + IslandHeight));
+
+            float minZ = MathF.Min(MathF.Min(_wallCam[0].Z, _wallCam[1].Z), MathF.Min(_wallCam[2].Z, _wallCam[3].Z));
+            float maxZ = MathF.Max(MathF.Max(_wallCam[0].Z, _wallCam[1].Z), MathF.Max(_wallCam[2].Z, _wallCam[3].Z));
+            if (maxZ < Near || minZ > Far) return;
+
+            _clipIn.Clear();
+            _clipIn.Add(_wallCam[0]); _clipIn.Add(_wallCam[1]); _clipIn.Add(_wallCam[2]); _clipIn.Add(_wallCam[3]);
+            ResetWinding(_markingPath);
+            AddClippedCameraPoly(_markingPath, _clipIn, minZ, maxZ);
+            if (_markingPath.PointCount < 3) return;
+
+            float lit = 0.5f + 0.5f * Vector2.Dot(outN, lightWorld);
+            var wallCol = Mix(Colors.CurbWall, Colors.CurbTop, 0.12f + 0.34f * lit);
+            _surfaceBrush.Color = Mix(baseAsphalt, wallCol, blend);
+            g.FillPath(_surfaceBrush, _markingPath);
+        }
+
+        for (int i = 0; i < _islandPolys.Count; i++)
+        {
+            var isl = _islandPolys[i];
+            if (isl.CustomWalls is { } spans)
+            {
+                for (int s = 0; s < spans.Length; s++)
+                    DrawWall(spans[s].A, spans[s].Ha, spans[s].B, spans[s].Hb, spans[s].OutN);
+                continue;
+            }
+            var pts = isl.P;
+            var hs = isl.H;
+            int n = pts.Length;
+            if (n < 3) continue;
+            for (int e = 0; e < n; e++)
+            {
+                if (isl.OpenEdges != null && isl.OpenEdges[e]) continue;
+                int next = (e + 1) % n;
+                var edge = pts[next] - pts[e];
+                float len2 = edge.LengthSquared();
+                if (len2 < 1e-4f) continue;
+                DrawWall(pts[e], hs[e], pts[next], hs[next], new Vector2(edge.Y, -edge.X) / MathF.Sqrt(len2));
+            }
+        }
+
+        // Unified elevated SidewalkTop plateau cap across all medians, roundabout islands, and lot cutouts.
+        ResetWinding(_islandTopPath);
+        for (int i = 0; i < _islandPolys.Count; i++)
+            AddClippedPolygon(_islandTopPath, _islandPolys[i].P, _islandPolys[i].H, IslandHeight);
+        if (_islandTopPath.PointCount >= 3)
+        {
+            _surfaceBrush.Color = Mix(baseAsphalt, Colors.SidewalkTop, blend);
+            g.FillPath(_surfaceBrush, _islandTopPath);
+        }
+
+        void DrawRim(Vector2 a, float ha, Vector2 b, float hb)
+        {
+            var ca = ToCamera(ToTruck(a, ha + IslandHeight + 0.005f));
+            var cb = ToCamera(ToTruck(b, hb + IslandHeight + 0.005f));
+            float depth = (ca.Z + cb.Z) * 0.5f;
+            float vis = Visibility(depth) * blend;
+            if (MathF.Max(ca.Z, cb.Z) < Near || vis < 0.05f) return;
+            if (!ProjectSegment(ca, cb, out var pa, out var pb)) return;
+            _islandRimPen.Color = Mix(Colors.SidewalkTop, Colors.CurbTop, vis);
+            _islandRimPen.Width = Math.Clamp(_focal * 0.11f / MathF.Max(depth, Near), 1.0f, 3.0f);
+            g.DrawLine(_islandRimPen, pa, pb);
+        }
+
+        for (int i = 0; i < _islandPolys.Count; i++)
+        {
+            var isl = _islandPolys[i];
+            if (isl.CustomWalls is { } spans)
+            {
+                for (int s = 0; s < spans.Length; s++)
+                    DrawRim(spans[s].A, spans[s].Ha, spans[s].B, spans[s].Hb);
+                continue;
+            }
+            var pts = isl.P;
+            var hs = isl.H;
+            int n = pts.Length;
+            for (int e = 0; e < n; e++)
+            {
+                if (isl.OpenEdges != null && isl.OpenEdges[e]) continue;
+                int next = (e + 1) % n;
+                DrawRim(pts[e], hs[e], pts[next], hs[next]);
+            }
+        }
+    }
+
     private void DrawIntersectionMarkings(Graphics g)
     {
         float blend = SurfaceStrengthFor();
         if (blend < 0.02f) return;
         var baseAsphalt = Mix(Back, Colors.Asphalt, blend);
 
-        // 1. Stop bars (crisp 0.44 m painted transverse bar across signalized approach lanes).
         for (int i = 0; i < _stopBars.Count; i++)
         {
             var bar = _stopBars[i];
@@ -674,7 +1309,7 @@ internal sealed partial class DriveView
             var span = bar.Right - bar.Left;
             float spanLen = span.Length();
             if (spanLen < 0.5f) continue;
-            var along = new Vector2(span.Y, -span.X) / spanLen * 0.22f; // half-thickness along travel direction
+            var along = new Vector2(span.Y, -span.X) / spanLen * 0.22f;
             _stopQuadPts[0] = bar.Left - along;
             _stopQuadPts[1] = bar.Right - along;
             _stopQuadPts[2] = bar.Right + along;
@@ -691,7 +1326,6 @@ internal sealed partial class DriveView
             }
         }
 
-        // 2. Lane turn arrows painted on the approach asphalt.
         for (int i = 0; i < _turnArrows.Count; i++)
         {
             var arrow = _turnArrows[i];
@@ -727,14 +1361,12 @@ internal sealed partial class DriveView
         bool left = (dirs & TurnDirections.Left) != 0;
         bool rightTurn = (dirs & TurnDirections.Right) != 0;
 
-        // Shared vertical stem (slightly offset sideways when combined with a single side branch for classic European road-arrow balance).
         float stemX = straight ? (left && !rightTurn ? 0.14f : rightTurn && !left ? -0.14f : 0f)
             : (left && !rightTurn ? 0.22f : rightTurn && !left ? -0.22f : 0f);
         const float sw = 0.17f;
 
         if (straight)
         {
-            // Straight shaft + crisp arrowhead
             AddLocalPoly([
                 (stemX - sw, -1.65f), (stemX + sw, -1.65f), (stemX + sw, 0.70f),
                 (stemX + 0.56f, 0.58f), (stemX, 1.80f), (stemX - 0.56f, 0.58f), (stemX - sw, 0.70f),
@@ -742,7 +1374,6 @@ internal sealed partial class DriveView
         }
         else
         {
-            // Base trunk for pure turn or L+R fork
             AddLocalPoly([
                 (stemX - sw, -1.65f), (stemX + sw, -1.65f), (stemX + sw, 0.15f), (stemX - sw, 0.15f),
             ]);
@@ -750,7 +1381,6 @@ internal sealed partial class DriveView
 
         void AddSideBranch(float sign)
         {
-            // Beefier angled elbow matching the vertical shaft width for crisp readability at a glance.
             float y0 = straight ? -0.26f : -0.08f;
             float y1 = straight ? 0.44f : 0.64f;
             float xTip = stemX + sign * 1.12f;
@@ -777,8 +1407,9 @@ internal sealed partial class DriveView
     }
 
     /// <summary>
-    /// Soft Tesla-FSD horizon mist blending distant road surfaces and curbs seamlessly into the background color.
-    /// Cached and rebuilt only when viewport size, camera setup, theme, or quantized blend changes.
+    /// Smooth Tesla-FSD elliptical spotlight vignette + horizon mist: keeps the truck, road, and nearby rounded
+    /// sidewalk blocks crisp and illuminated while melting the distant horizon and far outer corners seamlessly
+    /// into <see cref="Back"/> with zero stair-step banding.
     /// </summary>
     private void DrawHorizonFog(Graphics g, int width, int height)
     {
@@ -788,23 +1419,58 @@ internal sealed partial class DriveView
         if (qBlend < 0.01f) return;
 
         float yHorizon = _cy - _focal * (_sin / MathF.Max(_cos, 0.05f));
-        var cNearFade = ToCamera(new Vector3(0, 72f - _camera.Back, 0));
-        float yFadeEnd = cNearFade.Z > Near ? Project(cNearFade).Y : height * 0.35f;
-        float fogBottom = Math.Clamp(yFadeEnd, MathF.Max(height * 0.12f, yHorizon + 30f), height * 0.58f);
-        float horizonPos = Math.Clamp(yHorizon / MathF.Max(fogBottom, 1f), 0.05f, 0.72f);
+        var cNearFade = ToCamera(new Vector3(0, 118f - _camera.Back, 0));
+        float yFadeEnd = cNearFade.Z > Near ? Project(cNearFade).Y : height * 0.24f;
+        float fogBottom = Math.Clamp(yFadeEnd, MathF.Max(height * 0.12f, yHorizon + 32f), height * 0.42f);
+        float horizonPos = Math.Clamp(yHorizon / MathF.Max(fogBottom, 1f), 0.06f, 0.65f);
 
-        bool dirty = _fogBrush == null || _fogW != width || _fogH != height
+        bool dirty = _overlayBmp == null || _fogW != width || _fogH != height
             || MathF.Abs(_fogCy - _cy) > 0.5f || MathF.Abs(_fogFocal - _focal) > 0.5f
             || MathF.Abs(_fogPitch - _camera.PitchDegrees) > 0.05f
             || MathF.Abs(_fogAlpha - qBlend) > 0.001f || _fogBack != Back;
 
         if (dirty)
         {
-            _fogBrush?.Dispose();
+            _overlayBmp?.Dispose();
+            _overlayBmp = new Bitmap(width, height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            using var og = Graphics.FromImage(_overlayBmp);
+            og.Clear(Color.Transparent);
+            og.SmoothingMode = SmoothingMode.AntiAlias;
+
             int aMax = (int)Math.Clamp(qBlend * 255f, 0, 255);
-            int aMid = (int)Math.Clamp(qBlend * 165f, 0, 255);
-            int aSoft = (int)Math.Clamp(qBlend * 48f, 0, 255);
-            _fogBrush = new LinearGradientBrush(new PointF(0, -1f), new PointF(0, fogBottom + 1f), Back, Color.Transparent)
+            int aMid = (int)Math.Clamp(qBlend * 170f, 0, 255);
+            int aSoft = (int)Math.Clamp(qBlend * 52f, 0, 255);
+
+            // Oversized elliptical spotlight enclosing all four viewport corners so FillPath covers the entire screen
+            // seamlessly with zero Region.Exclude aliasing seam, rasterized once into a cached premultiplied Bitmap.
+            float rx = width * 0.90f;
+            float ry = height * 1.15f;
+            float vcX = width * 0.50f;
+            float vcY = height * 0.68f;
+            using var vigPath = new GraphicsPath();
+            vigPath.AddEllipse(vcX - rx, vcY - ry, rx * 2f, ry * 2f);
+            using var vigBrush = new PathGradientBrush(vigPath)
+            {
+                CenterPoint = new PointF(vcX, vcY),
+                CenterColor = Color.FromArgb(0, Back),
+                SurroundColors = [Color.FromArgb(aMax, Back)],
+                InterpolationColors = new ColorBlend
+                {
+                    // PathGradientBrush positions go 0 = outer boundary -> 1 = center.
+                    Colors =
+                    [
+                        Color.FromArgb(aMax, Back),
+                        Color.FromArgb((int)(qBlend * 242f), Back),
+                        Color.FromArgb((int)(qBlend * 115f), Back),
+                        Color.FromArgb(0, Back),
+                        Color.FromArgb(0, Back),
+                    ],
+                    Positions = [0f, 0.28f, 0.44f, 0.58f, 1f],
+                },
+            };
+            og.FillPath(vigBrush, vigPath);
+
+            using var fogBrush = new LinearGradientBrush(new PointF(0, -1f), new PointF(0, fogBottom + 1f), Back, Color.Transparent)
             {
                 WrapMode = WrapMode.TileFlipXY,
                 InterpolationColors = new ColorBlend
@@ -821,16 +1487,18 @@ internal sealed partial class DriveView
                     [
                         0f,
                         horizonPos,
-                        horizonPos + (1f - horizonPos) * 0.38f,
-                        horizonPos + (1f - horizonPos) * 0.74f,
+                        horizonPos + (1f - horizonPos) * 0.34f,
+                        horizonPos + (1f - horizonPos) * 0.70f,
                         1f,
                     ],
                 },
             };
+            og.FillRectangle(fogBrush, 0, 0, width, fogBottom);
+
             _fogW = width; _fogH = height; _fogCy = _cy; _fogFocal = _focal;
             _fogPitch = _camera.PitchDegrees; _fogAlpha = qBlend; _fogBack = Back;
         }
 
-        g.FillRectangle(_fogBrush!, 0, 0, width, fogBottom);
+        g.DrawImageUnscaled(_overlayBmp!, 0, 0);
     }
 }

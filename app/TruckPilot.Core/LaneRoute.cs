@@ -366,6 +366,20 @@ public sealed class LaneRoute
         return -angle / span;
     }
 
+    /// <summary>
+    /// Road slope (rise / run, positive = uphill) around distance <paramref name="s"/>, weighted slightly forward
+    /// so speed control anticipates uphill and downhill transitions before speed drifts.
+    /// </summary>
+    public float GradeAt(float s, float window = 24f)
+    {
+        if (_points.Count < 2) return 0f;
+        float s0 = Math.Clamp(s - window * 0.25f, StartS, Length);
+        float s1 = Math.Clamp(s + window * 0.75f, StartS, Length);
+        float span = s1 - s0;
+        if (span < 2f) return 0f;
+        return Math.Clamp((Sample(s1).Height - Sample(s0).Height) / span, -0.20f, 0.20f);
+    }
+
     /// <summary>Direction of the route at point i: halfway between the pieces before and after it.</summary>
     private Vector2 CornerDirection(int i)
     {

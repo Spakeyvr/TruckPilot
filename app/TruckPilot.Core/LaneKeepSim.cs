@@ -12,6 +12,11 @@ public sealed class LaneKeepSimResult
     public float LearnedGain;
     public float MinSpeed = float.MaxValue, MaxSpeed, EndSpeed, MaxBrake;
     public float BrakeSeconds, LateMinSpeed = float.MaxValue, LateMaxSpeed, MaxThrottleBrakeOverlap, SteeringJitter;
+    public int BrakeOnsets, BrakeChatter;             // BrakeChatter: brake re-engaging within 1.0 s of releasing (pumping)
+    public float MaxCurveTargetJump;
+    public float CurveOutsideMax, CurveInsideMean;    // lateral offset in bends without a curb-side lane (+ = outside / safe-inside)
+    public float OncomingCurveInsideMax;              // max inward offset toward an adjacent oncoming lane in bends
+    public float RightLaneCurveMaxOffset;             // |offset| in bends while a lane exists to the right
     public float MinGap = float.MaxValue, EndGap;     // free road to the vehicle ahead, when there is one
     public float SecondsFollowing;
     public List<string> LaneChanges = new();
@@ -39,7 +44,8 @@ public static class LaneKeepSim
     public static LaneKeepSimResult Run(LaneMap map, Vector2 start, float height, float headingUnit, float speed, float seconds,
         float startOffset = 0f, float truckGain = 0.188f, float delay = 0.045f, float lag = 0.20f, float settle = 12f,
         (float Time, int Direction)[]? laneChanges = null, float setSpeed = 0, (float Gap, Func<float, float> Speed)? lead = null, Action<string>? trace = null, RoutePlan? plan = null, Func<Lane, Lane?>? chooser = null,
-        float gameFps = 0f)
+        float gameFps = 0f, float throttleAccel = 1.4f, float coastDrag = 0.12f, float aeroDrag = 0.00035f, Func<float, float>? gradeOverride = null,
+        float trailerLength = 0f, float physicsGradeBias = 0f)
     {
         const float dt = 0.01f;
         var result = new LaneKeepSimResult();
@@ -57,6 +63,12 @@ public static class LaneKeepSim
         float curvature = 0, lastSteering = 0, lastSteering2 = 0, applied = 0;
         double jitterSum = 0; int jitterN = 0;
         double sumSq = 0; int n = 0;
+        double curveInsideSum = 0; int curveInsideN = 0;
+        bool wasBraking = false;
+        float lastBrakeRelease = -100f;
+        bool prevWasCurve = false;
+        float prevCurveTarget = 0f;
+        float simGrade = 0f;
         float worstInWindow = 0; string worstWhere = ""; float windowStart = 0;
         int pending = 0;
         float changeStart = float.NaN;
@@ -79,7 +91,7 @@ public static class LaneKeepSim
         if (plan != null || chooser != null) keeper.RouteChooser = chooser ?? plan!.BestSuccessor;
         NavAdvice advice = default; float adviceAt = -1; int routeChange = 0; float routeChangeSince = 0; string lastManeuver = "", lastAdviceKey = "";
         frameClock?.Step(pubFrame, pubSimUs);
-        var o = keeper.Update(pos, height, Forward(), speed, asyncFrames ? 0f : dt);
+        var o = keeper.Update(pos, height, Forward(), speed, asyncFrames ? 0f : dt, trailerLength: trailerLength);
         if (!keeper.TryEngage(o)) { result.Ended = "could not engage at the start position"; result.EndPosition = pos; return result; }
 
         int totalTicks = (int)MathF.Ceiling(seconds / dt);
@@ -108,7 +120,8 @@ public static class LaneKeepSim
                     {
                         throttle += (cmdThrottle - throttle) * (1 - MathF.Exp(-fdt / 0.4f));
                         brake += (cmdBrake - brake) * (1 - MathF.Exp(-fdt / 0.4f));
-                        speed = MathF.Max(0, speed + (1.4f * throttle - 14f * brake - 0.12f - 0.00035f * speed * speed) * fdt);
+                        float g = (gradeOverride != null ? gradeOverride((float)gameTime) : simGrade) + physicsGradeBias;
+                        speed = MathF.Max(0, speed + (throttleAccel * throttle - 14f * brake - coastDrag - aeroDrag * speed * speed - 9.81f * g) * fdt);
                         if (lead is var (_, leadSpeedFn) && !float.IsNaN(leadS))
                             leadS += MathF.Max(0, leadSpeedFn((float)gameTime)) * fdt;
                     }
@@ -130,7 +143,8 @@ public static class LaneKeepSim
                 readYawRate = pubYawRate; readApplied = pubApplied; readLeadS = pubLeadS;
             }
 
-            o = keeper.Update(readPos, o.Lane?.Heights[0] ?? height, readForward, readSpeed, ctrlDt, readYawRate, readApplied, learnDt: asyncFrames ? ctrlDt : -1f);
+            float readHeight = keeper.Route != null ? keeper.Route.Sample(o.S).Height : (o.Lane?.Heights[0] ?? height);
+            o = keeper.Update(readPos, readHeight, readForward, readSpeed, ctrlDt, readYawRate, readApplied, learnDt: asyncFrames ? ctrlDt : -1f, trailerLength: trailerLength);
             if (!keeper.Engaged)
             {
                 result.Ended = (keeper.DisengageReason ?? "disengaged") + $" (offset {o.Offset:0.00} m, angle {o.Angle * 180 / MathF.PI:0.0} deg, lane curvature {o.Curvature:0.0000}, speed {readSpeed * 3.6f:0} km/h, on {(o.Lane?.Road is RoadShape rs ? "road " + rs.Look?.Token : o.Lane?.Prefab != null ? "junction " + TruckPilot.Map.Scs.Token.ToString(o.Lane.Prefab.Model) + " path " + o.Lane.CurveIndex : "?")})";
@@ -203,15 +217,37 @@ public static class LaneKeepSim
                     result.MinGap = MathF.Min(result.MinGap, gap); result.EndGap = gap;
                     if (ahead != null) result.SecondsFollowing += dt;
                 }
-                var want = cruise.Update(readSpeed, ctrlDt, keeper.Route, o.S, ahead, speedDt: speedDt);
+                simGrade = gradeOverride != null ? gradeOverride(t) : (keeper.Route != null ? keeper.Route.GradeAt(o.S, 16f) : 0f);
+                var want = cruise.Update(readSpeed, ctrlDt, keeper.Route, o.S, ahead, speedDt: speedDt, grade: gradeOverride != null ? simGrade : null);
                 if (asyncFrames) { cmdThrottle = want.Throttle; cmdBrake = want.Brake; }
                 else
                 {
                     throttle += (want.Throttle - throttle) * (1 - MathF.Exp(-dt / 0.4f));
                     brake += (want.Brake - brake) * (1 - MathF.Exp(-dt / 0.4f));
-                    speed = MathF.Max(0, speed + (1.4f * throttle - 14f * brake - 0.12f - 0.00035f * speed * speed) * dt);
+                    speed = MathF.Max(0, speed + (throttleAccel * throttle - 14f * brake - coastDrag - aeroDrag * speed * speed - 9.81f * (simGrade + physicsGradeBias)) * dt);
                 }
-                if (want.Brake > 0.005f && t > settle) result.BrakeSeconds += dt;
+                bool isBraking = want.Brake > 0.005f;
+                if (isBraking && t > settle)
+                {
+                    result.BrakeSeconds += dt;
+                    if (!wasBraking)
+                    {
+                        result.BrakeOnsets++;
+                        if (t - lastBrakeRelease < 1.0f) result.BrakeChatter++;
+                    }
+                }
+                else if (!isBraking && wasBraking)
+                {
+                    lastBrakeRelease = t;
+                }
+                wasBraking = isBraking;
+                if (want.Limiter == SpeedLimiter.Curve && t > settle)
+                {
+                    if (prevWasCurve) result.MaxCurveTargetJump = MathF.Max(result.MaxCurveTargetJump, MathF.Abs(want.Target - prevCurveTarget));
+                    prevWasCurve = true;
+                    prevCurveTarget = want.Target;
+                }
+                else prevWasCurve = false;
                 if (trace != null && (int)(t / 0.5f) != (int)((t - dt) / 0.5f)) trace(FormattableString.Invariant($"{t,6:0.0} s {o.S,7:0} v {readSpeed * 3.6f,5:0.0} tgt {want.Target * 3.6f,6:0.0} {want.Limiter,-8} want {want.WantedAcceleration,5:0.00} thr {want.Throttle:0.00} brk {want.Brake:0.00} curvT {o.Curvature:0.0000} lat {curvature * readSpeed * readSpeed:0.00} off {o.Offset - o.Reference:0.00} lane {o.Lane?.Slot.Number}"));
                 if (t > 60f) { result.LateMinSpeed = MathF.Min(result.LateMinSpeed, readSpeed); result.LateMaxSpeed = MathF.Max(result.LateMaxSpeed, readSpeed); }
                 result.MaxThrottleBrakeOverlap = MathF.Max(result.MaxThrottleBrakeOverlap, MathF.Min(want.Throttle, want.Brake));
@@ -240,6 +276,26 @@ public static class LaneKeepSim
                 float a = MathF.Abs(o.Offset - o.Reference);
                 result.MaxOffset = MathF.Max(result.MaxOffset, a);
                 sumSq += a * a; n++;
+                if (o.LaneChange == 0 && MathF.Abs(o.Curvature) > 0.0025f && o.Lane != null)
+                {
+                    int curbSide = (o.Lane.Road?.Road.LeftHandTraffic ?? false) ? -1 : 1;
+                    bool hasCurbLane = map.HasAdjacentLane(o.Lane, readPos, readForward, readHeight, curbSide);
+                    if (hasCurbLane)
+                        result.RightLaneCurveMaxOffset = MathF.Max(result.RightLaneCurveMaxOffset, MathF.Abs(o.Offset));
+                    else
+                    {
+                        float outOff = o.Offset * MathF.Sign(o.Curvature); // + = outside of bend
+                        result.CurveOutsideMax = MathF.Max(result.CurveOutsideMax, outOff);
+                        int insideDir = o.Curvature > 0 ? -1 : 1;
+                        if (map.HasOppositeAdjacentLane(o.Lane, readPos, readForward, readHeight, insideDir))
+                            result.OncomingCurveInsideMax = MathF.Max(result.OncomingCurveInsideMax, -outOff);
+                        else
+                        {
+                            curveInsideSum += -outOff;
+                            curveInsideN++;
+                        }
+                    }
+                }
                 if (a > worstInWindow)
                 {
                     worstInWindow = a;
@@ -254,6 +310,7 @@ public static class LaneKeepSim
             if (tick % 20 == 0) result.Trace.Add(pos);
         }
         result.RmsOffset = n > 0 ? (float)Math.Sqrt(sumSq / n) : 0;
+        result.CurveInsideMean = curveInsideN > 0 ? (float)(curveInsideSum / curveInsideN) : 0f;
         result.EndPosition = pos;
         result.LearnedGain = keeper.SteeringGain;
         result.EndSpeed = speed;

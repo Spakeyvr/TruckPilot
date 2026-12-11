@@ -42,13 +42,13 @@ public sealed class LaneKeeper(LaneMap map)
     /// </summary>
     public float SteeringGain = 0.188f;
     public bool LearnSteeringGain = true;
-    /// <summary>How fast the truck returns to the lane center, rad/s (0.85 = settles smoothly without spiking lateral acceleration on exit ramps).</summary>
-    public float Stiffness = 0.85f;
-    public float Damping = 1.0f;
+    /// <summary>How fast the truck returns to the lane center, rad/s (0.90 = crisp curve tracking without wobble or lateral spikes).</summary>
+    public float Stiffness = 0.90f;
+    public float Damping = 1.05f;
     /// <summary>Strength of the term that removes a steady offset, relative to the spring.</summary>
-    public float IntegralRatio = 0.28f;
-    /// <summary>The lane's curvature is read this many seconds ahead, to make up for steering and vehicle lag.</summary>
-    public float PreviewSeconds = 0.30f;
+    public float IntegralRatio = 0.25f;
+    /// <summary>The lane's curvature is read this many seconds ahead, to make up for steering, filter and vehicle lag.</summary>
+    public float PreviewSeconds = 0.34f;
     public float MaxLateralAcceleration = 4.5f;     // m/s^2, comfort and rollover limit for the commanded curve
     public float MaxSteering = 0.85f;
     public float MaxSteeringRate = 0.45f;           // per second at highway speed (smooth, no sudden wheel flicks)
@@ -77,7 +77,10 @@ public sealed class LaneKeeper(LaneMap map)
     public Lane? CurrentLane => _pose.Lane;
     public bool Engaged { get; private set; }
     public string? DisengageReason { get; private set; }
-    private float _steering, _integral, _xFiltered, _yFiltered, _curvFiltered, _engageTime;
+    private float _steering, _integral, _xFiltered, _yFiltered, _curvFiltered, _prevCurv, _curvRate, _engageTime;
+    // Smooth human-like curve apex bias (+ = right): gently hugs the inside of curves when no lane exists on the curb side.
+    private float _curveBias, _curveBiasRate, _curveBiasTarget;
+    private const float CurveBiasOmega = 1.4f;
     // Speed-bucketed gain estimates (low ~10 m/s, high ~22 m/s) so slow city/ramp turns don't corrupt highway gain.
     private double _sxxLow, _sxyLow, _sxxHigh, _sxyHigh;
     private float _gainLow = 0.188f, _gainHigh = 0.188f;
@@ -103,8 +106,11 @@ public sealed class LaneKeeper(LaneMap map)
         DisengageReason = null;
         _steering = Math.Clamp(currentSteering, -MaxSteering, MaxSteering);
         _integral = 0;
+        _curveBias = _curveBiasRate = _curveBiasTarget = 0;
         _xFiltered = _yFiltered = 0;
         _curvFiltered = last.Curvature;
+        _prevCurv = last.Curvature;
+        _curvRate = 0;
         _engageTime = 0;
         return true;
     }
@@ -114,6 +120,9 @@ public sealed class LaneKeeper(LaneMap map)
         if (Engaged) DisengageReason = reason;
         Engaged = false;
         _steering = 0;
+        _integral = 0;
+        _curveBias = _curveBiasRate = _curveBiasTarget = 0;
+        _curvRate = 0;
         _changeDirection = 0;
         _completedChange = 0;
         _abortingChange = false;
@@ -207,7 +216,9 @@ public sealed class LaneKeeper(LaneMap map)
     {
         float w = Stiffness, t = secondsAhead;
         float error = (_error + (_errorRate + w * _error) * t) * MathF.Exp(-w * t);
-        return ChangeReference(_changeTime + t).Offset + error;
+        float bErr = _curveBias - _curveBiasTarget;
+        float predBias = _curveBiasTarget + (bErr + (_curveBiasRate + CurveBiasOmega * bErr) * t) * MathF.Exp(-CurveBiasOmega * t);
+        return ChangeReference(_changeTime + t).Offset + predBias + error;
     }
 
     /// <param name="position">Truck position in the map plane (x = east, y = south).</param>
@@ -217,7 +228,8 @@ public sealed class LaneKeeper(LaneMap map)
     /// <param name="yawRate">Measured turn rate, rad/s, positive = turning left.</param>
     /// <param name="totalSteering">Steering the truck is getting right now (driver's wheel plus ours), positive = left.</param>
     /// <param name="slipAngle">Velocity direction minus chassis heading, rad (+ = moving right of nose). Removes wheelbase/tire slip drift in curves.</param>
-    public LaneKeepOutput Update(Vector2 position, float height, Vector2 forward, float speed, float dt, float yawRate = 0, float totalSteering = 0, float learnDt = -1f, float slipAngle = 0f, bool allowLaneEnd = false)
+    /// <param name="trailerLength">Approximate coupled trailer length behind the tractor (m, 0 if bobtail); reduces inside curve bias to account for trailer off-tracking.</param>
+    public LaneKeepOutput Update(Vector2 position, float height, Vector2 forward, float speed, float dt, float yawRate = 0, float totalSteering = 0, float learnDt = -1f, float slipAngle = 0f, bool allowLaneEnd = false, float trailerLength = 0f)
     {
         // While engaged the truck sticks to its route. While not, the route follows wherever the driver goes.
         RoutePose? pose = Route?.Track(position, forward);
@@ -236,7 +248,7 @@ public sealed class LaneKeeper(LaneMap map)
 
         float v = MathF.Abs(speed);
         _speed = v;
-        Route.Extend(p.S, MathF.Max(320f, v * v + 60f));  // far enough for SpeedKeeper's curve horizon and the driving view
+        Route.Extend(p.S, MathF.Max(360f, v * v * 1.15f + 60f));  // far enough for SpeedKeeper's coasting curve horizon and the driving view
         Route.TrimBefore(p.S);
         float ahead = Route.Length - p.S;
         float curvWindow = Math.Clamp(v * 0.35f, 3.5f, 8f);
@@ -245,10 +257,84 @@ public sealed class LaneKeeper(LaneMap map)
         float vGain = MathF.Max(v, 5f);
         float stepDt = float.IsFinite(dt) && dt > 0 ? Math.Clamp(dt, 0f, 0.1f) : 0f;
         if (_changeDirection != 0) _changeTime += stepDt;
-        var (reference, referenceRate, referenceAcceleration) = ChangeReference(_changeTime);
+        var changeRef = ChangeReference(_changeTime);
         int changing = _changeDirection;
         float progress = changing != 0 ? Math.Clamp(_changeTime / MathF.Max(0.5f, _changeDuration), 0, 1) : 0;
         if (changing != 0 && progress >= 1) { if (!_abortingChange) _completedChange = changing; _changeDirection = 0; _abortingChange = false; _changeOriginLane = null; }
+
+        // Human-like curve positioning: hug the inside of bends slightly unless there is a lane on the curb side
+        // (right in RHT, left in LHT — where a driver sticks to the middle) or a lane change is active.
+        // Looks ~1.4 s ahead to compensate for the 2nd-order filter's settling lag so S-bends release before exit,
+        // never biases into an oncoming lane, and scales down for trailer off-tracking.
+        float targetBias = 0f;
+        if (Engaged && changing == 0 && v > 5f)
+        {
+            int curbSide = (p.Lane.Road?.Road.LeftHandTraffic ?? false) ? -1 : 1;
+            bool hasCurbSideLane = map.HasAdjacentLane(p.Lane, p.Closest, p.Direction, height, curbSide);
+            if (!hasCurbSideLane)
+            {
+                float look = Math.Clamp(v * (2f / CurveBiasOmega), 12f, 42f);
+                float biasCurv = 0.15f * Route.CurvatureAt(p.S, 12f)
+                               + 0.45f * Route.CurvatureAt(p.S + look * 0.5f, 12f)
+                               + 0.40f * Route.CurvatureAt(p.S + look, 12f);
+                float absCurv = MathF.Abs(biasCurv);
+                float kMag = MathF.Max(0f, absCurv - 0.0008f);
+                if (kMag > 0f)
+                {
+                    int insideDir = biasCurv > 0f ? -1 : 1; // left bend -> inside is left (-1); right bend -> inside is right (+1)
+                    float frac = kMag / (kMag + 0.0045f);
+                    float laneMargin = Math.Clamp((p.Lane.Width - 2.9f) * 0.25f, 0.08f, 0.36f);
+                    float maxBias;
+                    if (insideDir == curbSide)
+                    {
+                        // Inside is the shoulder/curb side (no lane there).
+                        maxBias = laneMargin;
+                    }
+                    else if (map.HasOppositeAdjacentLane(p.Lane, p.Closest, p.Direction, height, insideDir))
+                    {
+                        // Never hug toward an oncoming traffic lane on a two-way road.
+                        maxBias = 0f;
+                    }
+                    else
+                    {
+                        // Inside is the non-curb side on a divided/one-way road; leave extra room if a passing lane exists there.
+                        bool hasInnerSameLane = map.HasAdjacentLane(p.Lane, p.Closest, p.Direction, height, insideDir);
+                        maxBias = laneMargin * (hasInnerSameLane ? 0.50f : 0.80f);
+                    }
+                    // Account for trailer inward off-tracking (~0.5 * L_eff^2 * |k|): with a trailer attached, reduce bias
+                    // smoothly and drop to 0 on tight bends (< ~60 m radius) so the trailer rear never clips the inner curb.
+                    float trailerScale = 1f;
+                    if (trailerLength > 1f)
+                    {
+                        float effL = Math.Clamp(trailerLength * 0.60f, 3.5f, 8.5f);
+                        float offtrack = 0.5f * effL * effL * absCurv;
+                        float radiusFade = Math.Clamp((0.017f - absCurv) / 0.007f, 0f, 1f);
+                        trailerScale = Math.Clamp(1f - offtrack / MathF.Max(laneMargin * 1.6f, 0.25f), 0f, 1f) * radiusFade;
+                    }
+                    else
+                    {
+                        trailerScale = 1f / (1f + MathF.Max(0f, absCurv - 0.025f) * 20f);
+                    }
+                    targetBias = insideDir * maxBias * frac * trailerScale;
+                }
+            }
+        }
+        _curveBiasTarget = targetBias;
+        float biasAccel = 0f;
+        if (Engaged && stepDt > 0f)
+        {
+            biasAccel = Math.Clamp(CurveBiasOmega * CurveBiasOmega * (targetBias - _curveBias) - 2f * CurveBiasOmega * _curveBiasRate, -0.45f, 0.45f);
+            _curveBiasRate = Math.Clamp(_curveBiasRate + biasAccel * stepDt, -0.35f, 0.35f);
+            _curveBias = Math.Clamp(_curveBias + _curveBiasRate * stepDt, -0.40f, 0.40f);
+        }
+        else if (!Engaged)
+        {
+            _curveBias = _curveBiasRate = 0f;
+        }
+
+        float reference = changeRef.Offset + _curveBias;
+        float referenceRate = changeRef.Rate + _curveBiasRate;
+        float referenceAcceleration = changeRef.Acceleration + biasAccel;
         float error = p.Offset - reference;                 // distance from where the truck should be right now
         float slip = float.IsFinite(slipAngle) ? Math.Clamp(slipAngle, -0.18f, 0.18f) : 0f;
         float angle = p.Angle + slip - referenceRate / vGain; // actual travel direction away from where it should go
@@ -272,7 +358,13 @@ public sealed class LaneKeeper(LaneMap map)
         _engageTime += stepDt;
         float engageRamp = Math.Clamp(_engageTime / EngageRampSeconds, 0f, 1f);
         float engageEase = engageRamp * engageRamp * (3f - 2f * engageRamp);
-        if (stepDt > 0) _curvFiltered += (curvature - _curvFiltered) * (1f - MathF.Exp(-stepDt / 0.06f));
+        if (stepDt > 0)
+        {
+            _curvFiltered += (curvature - _curvFiltered) * (1f - MathF.Exp(-stepDt / 0.06f));
+            float instCurvRate = (_curvFiltered - _prevCurv) / stepDt;
+            _curvRate += (instCurvRate - _curvRate) * (1f - MathF.Exp(-stepDt / 0.25f));
+            _prevCurv = _curvFiltered;
+        }
 
         float k1 = Stiffness * Stiffness / (vGain * vGain);
         float k2 = 2 * Damping * Stiffness / vGain;
@@ -280,13 +372,25 @@ public sealed class LaneKeeper(LaneMap map)
         // Gently ramp lateral centering gain right after engaging so an off-center engage glides smoothly without drifting wide.
         float centerScale = 0.55f + 0.45f * engageEase;
         float maxCurvature = MaxLateralAcceleration / (vGain * vGain);
-        float rawUnsat = _curvFiltered - referenceAcceleration / (vGain * vGain) + k1 * centerScale * error + k2 * angle + ki * _integral;
+        // _integral is stored directly in curvature units (1/m) so slowing down for a curve never amplifies stale trim.
+        // Stay active in steady bends (removing steady understeer/gain mismatch) while gating buildup on curvature rate
+        // (entry/exit transitions) and bleeding quickly only when error opposes stored trim (S-bend sign reversals).
+        float rawUnsat = _curvFiltered - referenceAcceleration / (vGain * vGain) + k1 * centerScale * error + k2 * angle + _integral;
         bool saturated = MathF.Abs(rawUnsat) >= maxCurvature || MathF.Abs(rawUnsat / SteeringGain) >= MaxSteering;
         bool windingUp = saturated && MathF.Sign(error) == MathF.Sign(rawUnsat);
-        // The sum only builds up while settled, not changing lanes, and not saturated, capped at what 1.5 m of offset would command.
-        if (stepDt > 0 && _changeDirection == 0 && !windingUp && MathF.Abs(error) < 1.5f && v > 5f && engageRamp > 0.5f)
-            _integral = Math.Clamp(_integral + error * stepDt, -1.5f * k1 / ki, 1.5f * k1 / ki);
-        float wanted = _curvFiltered - referenceAcceleration / (vGain * vGain) + k1 * centerScale * error + k2 * angle + ki * _integral;
+        if (stepDt > 0 && _changeDirection == 0 && v > 5f)
+        {
+            bool opposing = _integral != 0f && MathF.Sign(error) != MathF.Sign(_integral);
+            bool reversingBend = MathF.Abs(_curvRate) > 0.004f && _integral != 0f && MathF.Sign(_curvRate) != MathF.Sign(_integral);
+            float leakTau = opposing || reversingBend ? 2.0f : 30f;
+            _integral *= MathF.Exp(-stepDt / leakTau);
+            if (!windingUp && MathF.Abs(error) < 1.5f && engageRamp > 0.5f)
+            {
+                float steadyW = 1f / (1f + MathF.Pow(MathF.Abs(_curvRate) / 0.004f, 2f));
+                _integral = Math.Clamp(_integral + ki * error * steadyW * stepDt, -0.0020f, 0.0020f);
+            }
+        }
+        float wanted = _curvFiltered - referenceAcceleration / (vGain * vGain) + k1 * centerScale * error + k2 * angle + _integral;
         wanted = Math.Clamp(wanted, -maxCurvature, maxCurvature);
         float raw = Math.Clamp(wanted / SteeringGain, -MaxSteering, MaxSteering);
         if (!float.IsFinite(raw)) raw = 0f;

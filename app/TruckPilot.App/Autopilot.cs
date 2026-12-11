@@ -133,7 +133,8 @@ internal sealed class Autopilot : IDisposable
     private readonly FrameClock _frameClock = new();
     private double _lastFrameChange;
     private float _lastHeading, _yawRate, _slipAngle;
-    private bool _hasHeading;
+    private double _lastPosX, _lastPosZ;
+    private bool _hasHeading, _hasPos;
     private float _wheelAtEngage, _wheelAtTakeOver, _wheelFiltered, _wheelBaseline, _command;
     private float _steerAtEngage, _steerBaseline;
     private const float FadeSeconds = 0.25f;
@@ -631,34 +632,59 @@ internal sealed class Autopilot : IDisposable
             _latestTrailers = [];
             _command = _throttleCommand = _brakeCommand = 0;
             _slipAngle = 0;
+            _yawRate = 0;
+            _hasHeading = false;
+            _hasPos = false;
             _wheel?.Release();
             return new TpControl { Enable = false };
         }
 
-        // Turn rate from the heading over the game's own clock: smoother than the raw angular velocity.
-        if (frame.SimDt > 0 && _hasHeading)
+        // Turn rate and true travel-direction slip angle of (PosX, PosZ) over the game's own clock.
+        // Measuring slip from the actual displacement of world_placement (against midpoint heading) instead of
+        // local_linear_velocity avoids the ~1 m CG-to-origin offset in ETS2 that over-compensated slip and
+        // pushed the truck toward the outside of every curve.
+        if (frame.SimDt > 0 && _hasHeading && _hasPos)
         {
             float d = t.Heading - _lastHeading;
             d -= MathF.Round(d);
             _yawRate += (d * 2 * MathF.PI / frame.SimDt - _yawRate) * (1 - MathF.Exp(-frame.SimDt / 0.10f));
+            double dx = t.PosX - _lastPosX, dz = t.PosZ - _lastPosZ;
+            double ds = Math.Sqrt(dx * dx + dz * dz);
+            float speedAbsFrame = MathF.Abs(t.Speed);
+            if (t.Speed > 3f && ds > 0.02 && ds < MathF.Max(speedAbsFrame, 5f) * frame.SimDt * 2.5f + 1.0f)
+            {
+                float midH = (_lastHeading + 0.5f * d) * 2f * MathF.PI;
+                double fx = -Math.Sin(midH), fz = -Math.Cos(midH);
+                double rx = -fz, rz = fx; // right of midpoint heading (x = east, z = south)
+                double vFwd = dx * fx + dz * fz;
+                double vRight = dx * rx + dz * rz;
+                if (vFwd > 0.02)
+                {
+                    float rawSlip = Math.Clamp((float)Math.Atan2(vRight, vFwd), -0.18f, 0.18f) * Math.Clamp((t.Speed - 3f) / 3f, 0f, 1f);
+                    _slipAngle += (rawSlip - _slipAngle) * (1f - MathF.Exp(-frame.SimDt / 0.08f));
+                }
+            }
+            else if (t.Speed <= 3f)
+            {
+                _slipAngle = 0f;
+            }
             _lastHeading = t.Heading;
+            _lastPosX = t.PosX;
+            _lastPosZ = t.PosZ;
         }
-        else if (frame.Hitch || !_hasHeading)
+        else if (frame.Hitch || !_hasHeading || !_hasPos)
         {
             _lastHeading = t.Heading;
+            _lastPosX = t.PosX;
+            _lastPosZ = t.PosZ;
             _hasHeading = true;
+            _hasPos = true;
+            if (t.Speed <= 3f) _slipAngle = 0f;
         }
 
         float h = t.Heading * 2 * MathF.PI;
         var forward = new Vector2(-MathF.Sin(h), -MathF.Cos(h));
         var position = new Vector2((float)t.PosX, (float)t.PosZ);
-        // True travel-direction slip angle (velocity relative to chassis heading, + = moving right of nose).
-        // Compensates for the truck's reference point sitting ahead of the rear axle and tire slip in curves.
-        float rawSlip = t.Speed > 3f && -t.LinVelZ > 2f
-            ? Math.Clamp(MathF.Atan2(t.LinVelX, -t.LinVelZ), -0.18f, 0.18f) * Math.Clamp((t.Speed - 3f) / 3f, 0f, 1f)
-            : 0f;
-        if (frame.ControllerDt > 0) _slipAngle += (rawSlip - _slipAngle) * (1f - MathF.Exp(-frame.ControllerDt / 0.06f));
-        else if (t.Speed <= 3f) _slipAngle = 0f;
 
         float playerWheel = t.InputSteering - t.SentSteering;       // input.steering includes what we sent
         _wheelFiltered += (playerWheel - _wheelFiltered) * (1 - MathF.Exp(-dt / 0.15f));
@@ -812,7 +838,8 @@ internal sealed class Autopilot : IDisposable
         }
 
         // Advance lane keeping by elapsed game time on new frames only, freezing across duplicate frames and hitches.
-        _out = _keeper.Update(position, (float)t.PosY, forward, t.Speed, frame.ControllerDt, _yawRate, t.EffectiveSteering, learnDt: frame.ControllerDt, slipAngle: _slipAngle, allowLaneEnd: _takeOverStopping);
+        float trailerLen = _latestTrailers.Length > 0 ? MathF.Max(0f, _rigRear - 3f) : 0f;
+        _out = _keeper.Update(position, (float)t.PosY, forward, t.Speed, frame.ControllerDt, _yawRate, t.EffectiveSteering, learnDt: frame.ControllerDt, slipAngle: _slipAngle, allowLaneEnd: _takeOverStopping, trailerLength: trailerLen);
 
         // Navigation: the plan to the destination guides forks only on highways (Navigate on Autopilot is highway-only).
         var navPlan = _nav.Plan;

@@ -733,6 +733,70 @@ public sealed class LaneMap
     }
 
     /// <summary>
+    /// True when there is an adjacent drivable same-direction lane on the given side (<paramref name="direction"/>:
+    /// -1 = left, +1 = right as the driver sees it), checking both same-road slots and separate parallel road/prefab lanes.
+    /// </summary>
+    public bool HasAdjacentLane(Lane lane, Vector2 pos, Vector2 dir, float height, int direction)
+    {
+        if (direction == 0) return false;
+        if (lane.Road != null && AdjacentLane(lane, direction) != null) return true;
+        return HasGeometricAdjacentLane(lane, pos, dir, height, direction, sameDirection: true);
+    }
+
+    /// <summary>
+    /// True when an oncoming (opposite-direction) drivable lane runs directly alongside on the given side
+    /// (<paramref name="direction"/>: -1 = left, +1 = right as the driver sees it).
+    /// </summary>
+    public bool HasOppositeAdjacentLane(Lane lane, Vector2 pos, Vector2 dir, float height, int direction)
+    {
+        if (direction == 0) return false;
+        int side = Math.Sign(direction);
+        if (lane.Road is RoadShape road)
+        {
+            foreach (var slot in road.Slots)
+            {
+                if (!slot.Drivable || slot.WithItem == lane.Slot.WithItem) continue;
+                float d = slot.Offset - lane.Slot.Offset;
+                if (!lane.Slot.WithItem) d = -d;
+                if (MathF.Sign(d) == side && MathF.Abs(d) >= MinAdjacentGap && MathF.Abs(d) <= MaxAdjacentGap)
+                    return true;
+            }
+        }
+        return HasGeometricAdjacentLane(lane, pos, dir, height, direction, sameDirection: false);
+    }
+
+    private bool HasGeometricAdjacentLane(Lane lane, Vector2 pos, Vector2 dir, float height, int direction, bool sameDirection)
+    {
+        int side = Math.Sign(direction);
+        foreach (var c in LanesNear(pos.X, pos.Y, MaxAdjacentGap + 2f))
+        {
+            if (ReferenceEquals(c, lane) || !c.Drivable || c.Points.Length < 2) continue;
+            if (pos.X < c.Min.X - MaxAdjacentGap || pos.X > c.Max.X + MaxAdjacentGap || pos.Y < c.Min.Y - MaxAdjacentGap || pos.Y > c.Max.Y + MaxAdjacentGap) continue;
+            var pts = c.Points;
+            for (int i = 0; i < pts.Length - 1; i++)
+            {
+                var ab = pts[i + 1] - pts[i];
+                float len2 = ab.LengthSquared();
+                if (len2 < 1e-6f) continue;
+                float t = Math.Clamp(Vector2.Dot(pos - pts[i], ab) / len2, 0f, 1f);
+                var closest = pts[i] + ab * t;
+                float d2 = Vector2.DistanceSquared(pos, closest);
+                if (d2 < MinAdjacentGap * MinAdjacentGap || d2 > MaxAdjacentGap * MaxAdjacentGap) continue;
+                float ch = c.Heights[i] + (c.Heights[i + 1] - c.Heights[i]) * t;
+                if (MathF.Abs(ch - height) > 3.5f) continue;
+                var segDir = ab / MathF.Sqrt(len2);
+                float dot = Vector2.Dot(segDir, dir);
+                if (sameDirection ? dot < 0.85f : dot > -0.75f) continue;
+                // 2D cross product with y = south: positive means closest is to the right of dir.
+                float lat = dir.X * (closest.Y - pos.Y) - dir.Y * (closest.X - pos.X);
+                if (MathF.Sign(lat) == side && MathF.Abs(lat) >= MinAdjacentGap && MathF.Abs(lat) <= MaxAdjacentGap)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
     /// The lane a vehicle is in: the closest drivable lane center within <paramref name="radius"/>.
     /// If a heading is given (unit vector, same plane as the points), lanes running more than 60 degrees away
     /// from it are only used when nothing else is in reach. If a height is given, lanes more than

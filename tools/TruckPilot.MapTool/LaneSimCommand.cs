@@ -124,6 +124,14 @@ internal static class LaneSimCommand
             foreach (string p in problems.Take(10)) Console.WriteLine($"         {p}");
         }
         {
+            // Wheel servo stability & takeover detection: no oscillation or false disengages on noisy tight turns / fast reversals,
+            // while real hand twists and holds still disengage promptly across wheel types and motor strength settings.
+            var (problems, summary) = WheelServo.SelfCheck();
+            ok &= problems.Count == 0;
+            Console.WriteLine($"{(problems.Count == 0 ? "PASS" : "FAIL")}  wheel servo & takeover: {summary}");
+            foreach (string p in problems.Take(10)) Console.WriteLine($"         {p}");
+        }
+        {
             // Intersections: goes straight on where it can (even if a turn starts in the same direction), and still sees a real turn coming.
             (bool Found, float Distance, int TurnSign) Turn(float x, float z, float headingUnit)
             {

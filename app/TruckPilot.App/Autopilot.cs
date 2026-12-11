@@ -97,13 +97,6 @@ internal sealed class Autopilot : IDisposable
     private const float LargeOverride = 0.07f;       // about 30 deg
     private const float QuickSeconds = 0.3f;
     private const int OverrideTicks = 4;             // ... held for 40 ms
-    // While the wheel's motor holds the wheel at the truck's steering, taking over is twisting against its firm
-    // detent: either ~6 deg against sustained motor resistance (torque breakaway, like Tesla's column torque sensor)
-    // or ~8 deg of angle deflection, held for 50 ms.
-    private const float ServoOverride = 0.018f;
-    private const float ServoTorqueForce = 0.22f;
-    private const float ServoTorqueError = 0.013f;
-    private const int ServoOverrideTicks = 5;
     // Tesla-style hands-on-wheel nag timing and light torque detection (well below takeover breakaway).
     private const float NagIntervalHighway = 26f;
     private const float NagIntervalRoad = 18f;
@@ -111,7 +104,7 @@ internal sealed class Autopilot : IDisposable
     private const float NagStage3After = 16f;
     private const float NagRedAfter = 20f;
     private const float NagStrikeoutAfter = 24f;
-    private const float NagTorqueForce = 0.095f;     // light one-hand pressure against the motor (~1.8 deg+ twist)
+    private const float NagTorqueForce = 0.065f;     // light one-hand pressure against the motor (~2 deg+ twist at Stiffness = 10)
     private const float NagTorqueError = 0.0040f;
     private const int NagTorqueTicks = 6;            // held for 60 ms
     private const float PedalThreshold = 0.05f;
@@ -202,7 +195,7 @@ internal sealed class Autopilot : IDisposable
     private double _engagedAt;
     private double _servoStartedAt = -1;
     private bool _servoSettled;
-    private int _servoOverrideCount;
+    private readonly ServoTakeoverDetector _servoTakeover = new();
     private double _frozenWindowAt;              // check that the game still sees the wheel while our motor holds it
     private float _frozenDirect, _frozenGame;
     private int _frozenCount;
@@ -451,6 +444,7 @@ internal sealed class Autopilot : IDisposable
         _nagStage = 0;
         _nagRed = false;
         _servoStartedAt = -1;
+        _servoTakeover.Reset();
     }
 
     /// <summary>Returns the reason and distance (m) if the truck is approaching a non-highway intersection where it must turn.</summary>
@@ -661,7 +655,9 @@ internal sealed class Autopilot : IDisposable
                 if (vFwd > 0.02)
                 {
                     float rawSlip = Math.Clamp((float)Math.Atan2(vRight, vFwd), -0.18f, 0.18f) * Math.Clamp((t.Speed - 3f) / 3f, 0f, 1f);
-                    _slipAngle += (rawSlip - _slipAngle) * (1f - MathF.Exp(-frame.SimDt / 0.08f));
+                    // 0.22 s filter suppresses ETS2's 8-9 Hz low-speed chassis/axle vibration in tight turns that
+                    // otherwise fed a sawtooth into LaneKeeper and excited wheel-servo ringing.
+                    _slipAngle += (rawSlip - _slipAngle) * (1f - MathF.Exp(-frame.SimDt / 0.22f));
                 }
             }
             else if (t.Speed <= 3f)
@@ -731,7 +727,7 @@ internal sealed class Autopilot : IDisposable
         bool wasEngaged = _keeper.Engaged;
         bool wasActive = wasEngaged || _takeOverStopping;
         bool immediateCut = false;
-        var wheelState = _wheel?.Current ?? new WheelFeedback.WheelState(float.NaN, 0, 0, float.NaN, false, false, false, float.NaN, float.NaN);
+        var wheelState = _wheel?.Current ?? new WheelFeedback.WheelState(float.NaN, 0, 0, float.NaN, 0, false, false, false, float.NaN, float.NaN);
         if (wasActive)
         {
             _wheelBaseline += (_wheelFiltered - _wheelBaseline) * (1 - MathF.Exp(-dt / QuickSeconds));
@@ -740,10 +736,10 @@ internal sealed class Autopilot : IDisposable
                        || MathF.Abs(_wheelFiltered - _wheelAtEngage) > LargeOverride + MathF.Min(0.15f, MathF.Abs(_out.Steering - _steerAtEngage));
             _overrideCount = turned ? _overrideCount + 1 : 0;
             // With our motor moving the wheel the rule above cannot be used (the motor itself moves the wheel quickly).
-            // Compare against the motor's ramped target (not raw _out.Steering) so normal servo slew lag in tight curves
-            // or during initial engage ramp never causes false "you turned the wheel" disengages.
+            // Compare against the motor's smooth trajectory target and target speed so normal servo slewing and tight-turn
+            // reversals never cause false "you turned the wheel" disengages.
             bool motor = wheelState.Servoing || wheelState.Probing;
-            if (wheelState.Probing) { _engagedAt = now; _servoSettled = false; }
+            if (wheelState.Probing) { _engagedAt = now; _servoSettled = false; _servoTakeover.Reset(); }
             float direct = wheelState.Steering;
             float servoTargetSteer = !float.IsNaN(wheelState.TargetSteering) ? wheelState.TargetSteering : _out.Steering;
             if (motor && wheelState.Servoing)
@@ -752,23 +748,15 @@ internal sealed class Autopilot : IDisposable
                 if (!_servoSettled && ((now - _engagedAt > 0.65 && MathF.Abs(wheelState.TrackingError) < 0.008f && MathF.Abs(wheelState.Velocity) < 0.08f) || now - _engagedAt > 1.1))
                     _servoSettled = true;
             }
-            else { _servoSettled = false; _servoStartedAt = -1; }
+            else { _servoSettled = false; _servoStartedAt = -1; _servoTakeover.Reset(); }
 
-            float trackErr = wheelState.TrackingError;
-            float wheelForce = wheelState.Force;
-            float wheelVel = wheelState.Velocity;
-            bool resistingMotor = MathF.Sign(wheelVel) != MathF.Sign(trackErr) || MathF.Abs(wheelVel) < 0.12f;
-            bool torqueHold = _servoSettled && resistingMotor && MathF.Abs(wheelForce) >= ServoTorqueForce && MathF.Abs(trackErr) >= ServoTorqueError && MathF.Sign(wheelForce) == MathF.Sign(trackErr);
-            bool angleHold = _servoSettled && !float.IsNaN(direct)
-                             && MathF.Abs(direct - servoTargetSteer) > ServoOverride + 0.25f * MathF.Abs(_out.Steering - _steerBaseline);
-            // Even during the brief engage settle window, a firm deliberate turn (~20 deg) still takes over immediately.
-            bool earlyOverride = !_servoSettled && now - _engagedAt > 0.15 && !float.IsNaN(direct) && resistingMotor
-                                 && MathF.Abs(direct - servoTargetSteer) > 0.045f;
-            bool held = motor && wheelState.Servoing && (torqueHold || angleHold || earlyOverride);
-            _servoOverrideCount = held ? _servoOverrideCount + 1 : 0;
+            bool servoTakeover = motor && wheelState.Servoing && _servoTakeover.Update(
+                _servoSettled, now - _engagedAt, wheelState.TrackingError,
+                !float.IsNaN(direct) ? direct - servoTargetSteer : float.NaN,
+                wheelState.Force, wheelState.Velocity, wheelState.TargetVelocity, dt);
             if (motor)
             {
-                _overrideCount = _servoOverrideCount >= ServoOverrideTicks ? OverrideTicks : 0;
+                _overrideCount = servoTakeover ? OverrideTicks : 0;
                 _wheelBaseline = _wheelAtEngage = _wheelFiltered; _steerAtEngage = _out.Steering;       // so the first rule starts afresh if the motor lets go
 
                 // Safety net: if the wheel actively moves away from what the game sees while the game's reading stays
@@ -1189,7 +1177,8 @@ internal sealed class Autopilot : IDisposable
                 ClearEngagedAuxState();
                 _wheelAtEngage = _wheelBaseline = _wheelFiltered = playerWheel;
                 _steerAtEngage = _steerBaseline = _out.Steering;
-                _overrideCount = _servoOverrideCount = 0;
+                _overrideCount = 0;
+                _servoTakeover.Reset();
                 _engagedAt = now;
                 _servoStartedAt = -1;
                 _servoSettled = false;

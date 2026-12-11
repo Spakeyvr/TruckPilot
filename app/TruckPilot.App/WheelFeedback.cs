@@ -25,13 +25,8 @@ namespace TruckPilot.App;
 /// </summary>
 internal sealed class WheelFeedback : IDisposable
 {
-    private const float Stiffness = 17f;        // firm Tesla-like holding detent without underdamped ringing
-    private const float Damping = 0.80f;        // critically damped so the wheel never overshoots or oscillates on moves
-    private const float Creep = 2.5f;           // gently removes steady static friction without winding up during turns
-    private const float MaxForce = 0.50f;       // firm, unmistakable breakaway force (still easy to overpower with one hand)
-    private const float ForceRate = 10f;        // smooth torque build-up without harsh kicks on engage or corner entry
     // The driving feel while TruckPilot holds the wheel but is not steering (force per unit of steering value):
-    private const float FeelStandstill = 0.25f, FeelAtSpeed = 0.9f, FeelSpeed = 20f, FeelDamping = 0.12f, FeelMaxForce = 0.3f;
+    private const float FeelStandstill = 0.25f, FeelAtSpeed = 0.9f, FeelSpeed = 20f, FeelDamping = 0.12f, FeelMaxForce = 0.3f, FeelForceRate = 10f;
 
     private static string SettingsPath => Path.Combine(Settings.Folder, "wheel.txt");
 
@@ -60,14 +55,14 @@ internal sealed class WheelFeedback : IDisposable
     private double _savedAt;
 
     internal readonly record struct WheelState(
-        float Position, float Velocity, float Force, float TargetPosition,
+        float Position, float Velocity, float Force, float TargetPosition, float TargetVelocity,
         bool Servoing, bool Holding, bool Probing, float Steering, float TargetSteering)
     {
         public float TrackingError => Servoing && !float.IsNaN(Position) && !float.IsNaN(TargetPosition) ? TargetPosition - Position : 0f;
     }
 
     private readonly object _stateGate = new();
-    private WheelState _state = new(float.NaN, 0, 0, float.NaN, false, false, false, float.NaN, float.NaN);
+    private WheelState _state = new(float.NaN, 0, 0, float.NaN, 0, false, false, false, float.NaN, float.NaN);
     public WheelState Current { get { lock (_stateGate) return _state; } }
 
     /// <summary>Wheel position as the device reports it, -1..1 over its whole travel; NaN while no wheel is read.</summary>
@@ -179,19 +174,18 @@ internal sealed class WheelFeedback : IDisposable
         var state = new JoystickState();
         bool[]? buttonsA = null, buttonsB = null;
         bool useButtonsA = true;
-        double nextSearch = 0, motorRetryAt = 0, last = _clock.Elapsed.TotalSeconds, servoStart = -1;
-        float lastX = float.NaN, velocity = 0, creep = 0, force = 0, servoTarget = float.NaN;
+        double nextSearch = 0, motorRetryAt = 0, last = _clock.Elapsed.TotalSeconds;
+        float lastX = float.NaN, velocity = 0, force = 0;
         float axisMin = 0f, axisSpan = 65535f;
         var directionTest = new MotorDirectionTest();
-        bool servoing = false;
-        float targetPos = float.NaN;
+        var servo = new WheelServo();
         Guid deviceId = default;
 
-        void Publish(float pos, float vel, float f, float tgt, bool srv, bool hld, bool prb, bool cal, float slp, float off)
+        void Publish(float pos, float vel, float f, float tgt, float tgtVel, bool srv, bool hld, bool prb, bool cal, float slp, float off)
         {
             float st = cal && !float.IsNaN(pos) ? slp * pos + off : float.NaN;
             float tst = cal && srv && !float.IsNaN(tgt) ? slp * tgt + off : float.NaN;
-            lock (_stateGate) _state = new WheelState(pos, vel, f, tgt, srv, hld, prb, st, tst);
+            lock (_stateGate) _state = new WheelState(pos, vel, f, tgt, tgtVel, srv, hld, prb, st, tst);
         }
 
         void ReleaseMotor()
@@ -215,11 +209,12 @@ internal sealed class WheelFeedback : IDisposable
             try { if (motor != null) motor.Properties.AutoCenter = false; } catch (Exception) { }
             try { motor?.Dispose(); } catch (Exception) { }
             effect = null; motor = null; parameters = null;
-            force = 0; creep = 0; servoing = false; targetPos = float.NaN; servoStart = -1; servoTarget = float.NaN;
+            force = 0;
+            servo.Reset();
             directionTest.Reset();
             bool cal; float slp, off;
             lock (_gate) { cal = _calibrated; slp = _slope; off = _offset; }
-            Publish(lastX, velocity, 0, float.NaN, false, false, false, cal, slp, off);
+            Publish(lastX, velocity, 0, float.NaN, 0, false, false, false, cal, slp, off);
         }
 
         void SendMagnitude(int magnitude)
@@ -229,10 +224,9 @@ internal sealed class WheelFeedback : IDisposable
             effect!.SetParameters(parameters, EffectParameterFlags.TypeSpecificParameters | EffectParameterFlags.NoRestart);
         }
 
-        void SetForce(float wanted, float dt, float limit = MaxForce)
+        void SendForce(float f)
         {
-            if (!float.IsFinite(wanted)) wanted = 0f;
-            if (!float.IsFinite(limit) || limit < 0f) limit = MaxForce;
+            if (!float.IsFinite(f)) f = 0f;
             int sign;
             lock (_gate) sign = _forceSign;
             if (sign == 0)
@@ -241,11 +235,18 @@ internal sealed class WheelFeedback : IDisposable
                 SendMagnitude(0);
                 return;
             }
-            force += Math.Clamp(Math.Clamp(wanted, -limit, limit) - force, -ForceRate * dt, ForceRate * dt);
-            if (!float.IsFinite(force)) force = 0f;
+            force = Math.Clamp(f, -1f, 1f);
             // Scale only the hardware magnitude; published Force stays unscaled for Autopilot's takeover/nag checks.
             float strength = Math.Clamp(Settings.Current.WheelMotorStrength, 0.1f, 1.0f);
             SendMagnitude((int)(force * sign * strength * 10000));
+        }
+
+        void SetFeelForce(float wanted, float dt, float limit)
+        {
+            if (!float.IsFinite(wanted)) wanted = 0f;
+            if (!float.IsFinite(limit) || limit < 0f) limit = FeelMaxForce;
+            float next = force + Math.Clamp(Math.Clamp(wanted, -limit, limit) - force, -FeelForceRate * dt, FeelForceRate * dt);
+            SendForce(next);
         }
 
         while (!_quit)
@@ -342,7 +343,7 @@ internal sealed class WheelFeedback : IDisposable
                 Array.Copy(srcButtons, dstButtons, srcButtons.Length);
                 _buttons = dstButtons;
                 float x = Math.Clamp((state.X - axisMin) / axisSpan * 2f - 1f, -1f, 1f);
-                if (!float.IsNaN(lastX)) velocity += ((x - lastX) / dt - velocity) * (1 - MathF.Exp(-dt / 0.02f));
+                if (!float.IsNaN(lastX)) velocity += ((x - lastX) / dt - velocity) * (1 - MathF.Exp(-dt / 0.010f));
                 lastX = x;
 
                 bool wanted, calibrated, keep; float targetWheel, slope, offset, speed;
@@ -356,7 +357,7 @@ internal sealed class WheelFeedback : IDisposable
                 if (!calibrated || (!wanted && !(keep && motor != null)))
                 {
                     if (motor != null) ReleaseMotor();
-                    else Publish(x, velocity, 0, float.NaN, false, false, false, calibrated, slope, offset);
+                    else Publish(x, velocity, 0, float.NaN, 0, false, false, false, calibrated, slope, offset);
                     string back = _hadMotor ? " (if the wheel feels stiff now: move the game's force feedback strength slider once, or restart the game)" : "";
                     Status = _fault is string fault ? $"{DeviceName}: motor off, {fault}{back}" : !_enabled ? $"{DeviceName}: motor off{back}" : calibrated ? $"{DeviceName}: ready{back}" : $"{DeviceName}: learning the wheel (steer a little while driving yourself)";
                     continue;
@@ -366,7 +367,7 @@ internal sealed class WheelFeedback : IDisposable
                 {
                     if (now < motorRetryAt)
                     {
-                        Publish(x, velocity, 0, float.NaN, false, false, false, calibrated, slope, offset);
+                        Publish(x, velocity, 0, float.NaN, 0, false, false, false, calibrated, slope, offset);
                         continue;
                     }
                     try
@@ -386,7 +387,8 @@ internal sealed class WheelFeedback : IDisposable
                         effect = motor.CreateEffect(EffectGuid.ConstantForce, parameters);
                         effect.Start(1, EffectPlayFlags.None).CheckError();
                         _hadMotor = true;
-                        force = 0; creep = 0;
+                        force = 0;
+                        servo.Reset();
                     }
                     catch (Exception ex)
                     {
@@ -394,7 +396,7 @@ internal sealed class WheelFeedback : IDisposable
                         ReleaseMotor();
                         motorRetryAt = now + 5;
                         Status = $"{DeviceName}: motor unavailable ({ex.Message})";
-                        Publish(x, velocity, 0, float.NaN, false, false, false, calibrated, slope, offset);
+                        Publish(x, velocity, 0, float.NaN, 0, false, false, false, calibrated, slope, offset);
                         continue;
                     }
                 }
@@ -406,9 +408,9 @@ internal sealed class WheelFeedback : IDisposable
                     // Driving feel: a spring towards the center that firms up with speed, and some damping.
                     float center = Math.Clamp(-offset / slope, -1, 1);
                     float stiffness = (FeelStandstill + (FeelAtSpeed - FeelStandstill) * Math.Clamp(speed / FeelSpeed, 0, 1)) * MathF.Abs(slope) * _feelStrength;
-                    SetForce(stiffness * (center - x) - FeelDamping * _feelStrength * velocity, dt, FeelMaxForce * _feelStrength);
-                    creep = 0; servoing = false; targetPos = float.NaN; servoStart = -1; servoTarget = float.NaN;
-                    Publish(x, velocity, force, float.NaN, false, true, false, calibrated, slope, offset);
+                    SetFeelForce(stiffness * (center - x) - FeelDamping * _feelStrength * velocity, dt, FeelMaxForce * _feelStrength);
+                    servo.Reset();
+                    Publish(x, velocity, force, float.NaN, 0, false, true, false, calibrated, slope, offset);
                     Status = $"{DeviceName}: TruckPilot's wheel feel ({KeyNames.Describe(Settings.Current.KeyFor(BindAction.WheelMotor))} gives the wheel back to the game)";
                     continue;
                 }
@@ -422,6 +424,7 @@ internal sealed class WheelFeedback : IDisposable
                     float push = directionTest.Step(now, x);
                     bool testing = directionTest.State == MotorTestState.Testing;
                     force = push;
+                    servo.Reset();
                     SendMagnitude((int)(push * 10000));
                     if (directionTest.State == MotorTestState.Done)
                     {
@@ -429,7 +432,7 @@ internal sealed class WheelFeedback : IDisposable
                         directionTest.Reset();
                         force = 0;
                     }
-                    Publish(x, velocity, force, float.NaN, false, true, testing, calibrated, slope, offset);
+                    Publish(x, velocity, force, float.NaN, 0, false, true, testing, calibrated, slope, offset);
                     Status = testing ? $"{DeviceName}: finding the motor's direction"
                         : directionTest.State == MotorTestState.Failed ? $"{DeviceName}: could not tell the motor's direction yet, trying again soon"
                         : $"{DeviceName}: waiting for the wheel to be still";
@@ -437,26 +440,9 @@ internal sealed class WheelFeedback : IDisposable
                 }
 
                 float rawTarget = Math.Clamp((targetWheel - offset) / slope, -1, 1);
-                if (!servoing || float.IsNaN(servoTarget))
-                {
-                    // Start smoothly from the wheel's actual physical position so engaging never kicks or rings the wheel.
-                    servoTarget = x;
-                    servoStart = now;
-                    creep = 0;
-                }
-                float ramp = Math.Clamp((float)(now - servoStart) / 0.8f, 0f, 1f);
-                float maxTargetSpeed = (0.14f + 0.46f * ramp) * dt;
-                float blended = servoTarget + (rawTarget - servoTarget) * (1f - MathF.Exp(-dt / 0.025f));
-                servoTarget += Math.Clamp(blended - servoTarget, -maxTargetSpeed, maxTargetSpeed);
-
-                float error = servoTarget - x;
-                creep = Math.Clamp(creep + Creep * error * dt, -0.22f, 0.22f);
-                // Gently cap max force during the first 0.5 s of engage so initial pickup feels calm, then open to full detent.
-                float forceCap = 0.24f + (MaxForce - 0.24f) * Math.Clamp((float)(now - servoStart) / 0.5f, 0f, 1f);
-                SetForce(Stiffness * error + creep - Damping * velocity, dt, forceCap);
-                targetPos = servoTarget;
-                servoing = true;
-                Publish(x, velocity, force, targetPos, true, true, false, calibrated, slope, offset);
+                float servoForce = servo.Step(rawTarget, x, velocity, dt, initialForce: force);
+                SendForce(servoForce);
+                Publish(x, velocity, force, servo.Target, servo.TargetVelocity, true, true, false, calibrated, slope, offset);
                 Status = $"{DeviceName}: turning the wheel";
             }
             catch (Exception e)
@@ -466,7 +452,7 @@ internal sealed class WheelFeedback : IDisposable
                 ReleaseMotor();
                 try { reader?.Unacquire(); reader?.Dispose(); } catch (Exception) { }
                 reader = null; velocity = 0; lastX = float.NaN; _buttons = [];
-                Publish(float.NaN, 0, 0, float.NaN, false, false, false, false, 0, 0);
+                Publish(float.NaN, 0, 0, float.NaN, 0, false, false, false, false, 0, 0);
                 nextSearch = now + 3;
             }
         }

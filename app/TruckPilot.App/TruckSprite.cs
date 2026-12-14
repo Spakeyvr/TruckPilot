@@ -111,6 +111,16 @@ internal sealed class TruckMesh
         byte rim = m.Material(Color.FromArgb(150, 155, 164), 0.6f);
         byte glass = m.Material(Color.FromArgb(22, 26, 34), 1f);
 
+        // Recessed rear panel, roof hatch and the two vertical fairing seams.
+        byte trim = m.Material(Color.FromArgb(156, 166, 181), 0.35f);
+        byte inset = m.Material(Color.FromArgb(208, 215, 225), 0.45f);
+        m.Box(trim, -0.55f, 0.55f, 0.39f, 1.26f, 3.72f, 3.75f);
+        m.Box(inset, -0.51f, 0.51f, 0.43f, 1.22f, 3.75f, 3.77f);
+        m.Box(inset, -0.98f, 0.98f, -0.28f, -0.25f, 1.2f, 3.13f);
+        foreach (float x in new[] { -1.08f, 1.08f })
+            m.Box(trim, x - 0.035f, x + 0.035f, -0.31f, -0.25f, 1.1f, 3.37f);
+        for (int i = 0; i < 5; i++)
+            m.Box(trim, -0.89f, 0.89f, -0.30f, -0.28f, 1.58f + i * 0.26f, 1.62f + i * 0.26f);
         // Cab: side profile from the rear wall up over the roof and down the windshield to the bumper
         m.Extrude(paint, -1.25f, 1.25f, (-0.25f, 0.95f), (-0.25f, 3.45f), (0.15f, 3.72f), (1.55f, 3.72f), (2.0f, 3.25f), (2.22f, 1.95f), (2.25f, 0.55f), (1.0f, 0.55f));
         m.Face(glass, new(-1.12f, 2.03f, 3.2f), new(1.12f, 2.03f, 3.2f), new(1.12f, 2.24f, 2.0f), new(-1.12f, 2.24f, 2.0f));      // windshield
@@ -133,6 +143,16 @@ internal sealed class TruckMesh
         m.Box(frame, -0.5f, 0.5f, -3.5f, -3.38f, 0.72f, 1.0f);                                                                   // rear cross member
         m.Box(dark, -0.62f, 0.62f, -3.05f, -1.85f, 1.0f, 1.14f);                                                                 // fifth wheel plate
         m.Box(frame, -1.05f, 1.05f, -1.2f, -0.35f, 1.0f, 1.06f);                                                                 // catwalk
+        // Cast coupling with an open throat and a ribbed tread plate.
+        for (int i = 0; i < 8; i++)
+            m.Box(rim, -0.86f, 0.86f, -1.18f + i * 0.1f, -1.14f + i * 0.1f, 1.06f, 1.08f);
+        for (int i = 0; i < 26; i++)
+        {
+            Vector3 Ring(int k, float r) => new(r * MathF.Cos((k - 5) * MathF.Tau / 32),
+                -2.44f + r * MathF.Sin((k - 5) * MathF.Tau / 32), 1.16f);
+            m.Face(frame, Ring(i, 0.13f), Ring(i, 0.58f), Ring(i+1, 0.58f), Ring(i+1, 0.13f));
+        }
+        m.Box(inset, -0.23f, 0.23f, -3.55f, -3.5f, 0.77f, 0.94f);
         const float forward = 0.75f;
         for (int i = 0; i < m.Positions.Count; i++) m.Positions[i] += new Vector3(0, forward, 0);
         m.TailLights.Add((new Vector3(-0.8f, -3.63f + forward, 0.87f), 0.2f, 0.11f));

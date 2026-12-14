@@ -61,7 +61,8 @@ internal static class LanesCheckCommand
         // 3. road ends at prefabs
         var byLook = new Dictionary<(ulong Look, bool Lht), Dictionary<string, int>>();
         var mismatches = new Dictionary<(ulong Look, bool Lht), Dictionary<string, int>>();
-        int compared = 0, matched = 0;
+        var shapes = new LaneMap(map, defs).Roads.ToDictionary(r => r.Road.Uid);
+        int compared = 0, matched = 0, aligned = 0;
         foreach (var road in map.Roads)
         {
             for (int end = 0; end < 2; end++)
@@ -96,6 +97,11 @@ internal static class LanesCheckCommand
                     if (!mismatches.TryGetValue(key, out var ms)) mismatches[key] = ms = new Dictionary<string, int>();
                     ms[m] = ms.GetValueOrDefault(m) + 1;
                 }
+                if (!shapes.TryGetValue(road.Uid, out var shape) || shape.Slots.Length != observed.Count) continue;
+                var actual = shape.Slots.Select((slot, i) => (Offset: end == 0 ? shape.StartOffset(i) : slot.Offset,
+                    Way: slot.WithItem ? 'w' : 'a')).OrderBy(l => l.Offset);
+                if (actual.Zip(observed).All(pair => pair.First.Way == pair.Second.Way &&
+                    MathF.Abs(pair.First.Offset - pair.Second.Offset) <= 0.3f)) aligned++;
             }
         }
         Console.WriteLine();
@@ -106,7 +112,8 @@ internal static class LanesCheckCommand
             Console.WriteLine($"    {Token.ToString(key.Look)}{(key.Lht ? " LHT" : "")} \"{defs.RoadLooks.GetValueOrDefault(key.Look)?.Name}\": {ms.Values.Sum()} of {total} ends differ");
             foreach (var (m, n) in ms.OrderByDescending(x => x.Value).Take(2)) Console.WriteLine($"        {n,4}x  {m}");
         }
-        if (args.Length < 2) return matched >= compared * 0.98 ? 0 : 1;
+        Console.WriteLine($"Runtime lane offsets including tapers: {aligned} of {compared} road ends within 0.3 m ({100.0 * aligned / Math.Max(1, compared):0.00}%)");
+        if (args.Length < 2) return compared > 0 && matched >= compared * 0.98 && aligned >= compared * 0.98 ? 0 : 1;
 
         int show = args.Length > 1 ? int.Parse(args[1]) : 45;
         Console.WriteLine($"\n[3] lane positions seen where roads meet prefabs (offset from the road item's centerline, + = right; w = travels with the item, a = against):");

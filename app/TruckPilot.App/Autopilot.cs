@@ -63,6 +63,7 @@ internal sealed class DriveState
     public bool NoaOn;
     /// <summary>True on motorway/expressway; ShowPathPlanner transitions smoothly from blue lane lines to the single blue path ribbon.</summary>
     public bool OnHighway, ShowPathPlanner;
+    public float ManualTurnIn = float.PositiveInfinity, LeadGap = float.PositiveInfinity;
 
     /// <summary>Full-screen Tesla-style "Take Over Immediately" alert (e.g. intersection turn ahead or urgent disengage).</summary>
     public bool TakeOverNow;
@@ -136,7 +137,7 @@ internal sealed class Autopilot : IDisposable
     private LaneRoute? _routeCached;
     private Vector2[] _routePoints = [];
     private float[] _routeHeights = [];
-    private float _routeStartS;
+    private int _routeVersion;
     private int _overrideCount, _throttleTakeoverCount;
     private bool _takeOverThrottleArmed;
     private float _takeOverThrottleHoldSeconds;
@@ -223,7 +224,7 @@ internal sealed class Autopilot : IDisposable
     private double _adviceAt;
     private bool _noaActive;                     // true only after smoothly transitioning into NoA on a highway
     private float _highwayStableSeconds;         // continuous engaged time on a highway (gates the normal -> NoA/path-planner transition)
-    private bool _chooserOnHighway;
+    private RoutePlan? _steeringPlan;
     private int _noaSignal;                      // the blinker TruckPilot set for a route lane change
     private int _noaPress;
     private double _noaPressUntil, _noaHoldUntil, _noaSuppressedUntil;
@@ -266,6 +267,11 @@ internal sealed class Autopilot : IDisposable
     /// <summary>True once when active takeover/nag alarm audio should be silenced immediately.</summary>
     public bool TakeStopAlerts() { lock (_gate) { bool s = _stopTakeOverAudio; _stopTakeOverAudio = false; return s; } }
 
+    public (bool Connected, bool Paused, bool Engaged) Status
+    {
+        get { lock (_gate) return (_valid, _valid && _t.Paused != 0, _keeper.Engaged || _takeOverStopping); }
+    }
+
     public DriveState Snapshot()
     {
         lock (_gate)
@@ -274,9 +280,11 @@ internal sealed class Autopilot : IDisposable
             double now = _clock.Elapsed.TotalSeconds;
             bool hasLaneLines = _out.Lane?.HasLaneLines ?? false;
             bool onHighway = _out.HasLane && _keeper.Route is LaneRoute rHw && rHw.IsHighwayAt(_out.S);
-            bool intersectionAhead = UpcomingIntersectionTurnInfo(22f, onHighway) != null;
+            var manualTurn = UpcomingIntersectionTurnInfo(180f);
+            bool intersectionAhead = manualTurn is { Distance: <= 22f };
             bool active = _keeper.Engaged || _takeOverStopping;
             var feed = _traffic.Latest;
+            bool fresh = feed.Fresh;
             var state = new DriveState
             {
                 Connected = _valid, Paused = _valid && _t.Paused != 0, Engaged = active,
@@ -294,13 +302,16 @@ internal sealed class Autopilot : IDisposable
                 Signal = _signal, SignalWaiting = _signalWaiting,
                 SetSpeed = _cruise.SetSpeed, TargetSpeed = _speedOut.Target, Limiter = _speedOut.Limiter, ThrottleOverride = _throttleOverride,
                 WheelStatus = _wheel?.Status ?? "",
-                Vehicles = feed.Shown, TrafficStatus = feed.Status, TrafficOk = feed.Ok,
+                Vehicles = fresh ? feed.Shown : [], TrafficOk = fresh,
+                TrafficStatus = feed.Ok && !fresh ? "No recent update" : feed.Status,
                 SimTime = _t.PausedSimulationTimeUs / 1e6,
                 TrafficSeq = feed.Seq, TrafficSimTime = feed.SimTimeSeconds,
                 Trailers = _valid ? _latestTrailers : [], TruckHook = _valid ? _truckHook : Vector3.Zero,
                 NavStatus = NavLine(), Maneuver = ManeuverLine(),
                 NoaOn = _keeper.Engaged && !_takeOverStopping && _noaActive,
                 OnHighway = onHighway,
+                ManualTurnIn = manualTurn?.Distance ?? float.PositiveInfinity,
+                LeadGap = fresh && _feed.Fresh && _picture.Lead is LeadVehicle lead ? lead.Gap : float.PositiveInfinity,
                 ShowPathPlanner = _keeper.Engaged && !_takeOverStopping && _noaActive,
                 TakeOverNow = _takeOverStopping || (now < _takeOverUntil && !_keeper.Engaged),
                 TakeOverReason = _takeOverReason,
@@ -309,7 +320,7 @@ internal sealed class Autopilot : IDisposable
                 NagRed = _keeper.Engaged && !_takeOverStopping && _nagRed,
                 NagAgeSeconds = _nagStage > 0 ? now - _nagStartedAt : 0,
             };
-            if (_blockerId != 0)
+            if (fresh && _blockerId != 0)
             {
                 int at = Array.IndexOf(feed.Ids, _blockerId);
                 if (at >= 0) { state.Vehicles = (ShownVehicle[])feed.Shown.Clone(); state.Vehicles[at] = state.Vehicles[at] with { Blocking = true }; }
@@ -328,30 +339,36 @@ internal sealed class Autopilot : IDisposable
         state.RouteIndex = route.IndexAt(s);
         state.RouteGroundHeight = route.Sample(s).Height;
         float v = MathF.Max(MathF.Abs(state.Speed), 5f);
+        // Never paint a promise of steering across an intersection requiring the driver.
+        float guidance = Math.Clamp(state.ManualTurnIn - 5f, 0, MathF.Max(0, route.Length - s));
         if (keeper.Engaged)
         {
             // The planned path: the lane center, shifted by where the truck is expected to be relative to it
             // (its distance from the center now, dying away; during a lane change the S-curve across).
-            int n = (int)(MathF.Min(MathF.Max(90f, v * 6f), MathF.Max(0f, route.Length - s)) / 2f) + 1;
+            float pathEnd = MathF.Min(guidance, MathF.Max(90f, v * 6f));
+            if (state.ShowPathPlanner) pathEnd = MathF.Min(pathEnd, state.LeadGap + TrafficLogic.FrontOverhang);
+            int n = (int)MathF.Ceiling(pathEnd / 2f) + 1;
             state.PathPoints = new Vector2[n]; state.PathHeights = new float[n];
             for (int i = 0; i < n; i++)
             {
-                float y = i * 2f;
+                float y = MathF.Min(i * 2f, pathEnd);
                 var (p, d, height) = route.Sample(s + y);
                 state.PathPoints[i] = p + new Vector2(-d.Y, d.X) * keeper.PredictOffset(y / v);
                 state.PathHeights[i] = height;
             }
         }
-        float laneStart = MathF.Max(route.StartS, s - 15f);
-        float laneEnd = MathF.Min(route.Length, s + MathF.Min(170f, MathF.Max(0f, route.Length - s)));
-        int m = Math.Max(2, (int)((laneEnd - laneStart) / 3f) + 1);
+        // Anchor the 3 m grid at the truck. Rounding a clipped rear span shifts
+        // the lane-change ghost and the path blend by up to half a sample.
+        int behind = Math.Min(5, (int)((s - route.StartS) / 3f));
+        float ahead = MathF.Min(170f, guidance);
+        int m = behind + 1 + (int)MathF.Ceiling(ahead / 3f);
         state.LanePoints = new Vector2[m]; state.LaneHeights = new float[m];
         for (int i = 0; i < m; i++)
         {
-            float sampleS = i == m - 1 ? laneEnd : MathF.Min(laneEnd, laneStart + i * 3f);
+            float sampleS = s + MathF.Min(ahead, (i - behind) * 3f);
             (state.LanePoints[i], _, state.LaneHeights[i]) = route.Sample(sampleS);
         }
-        state.LaneCenterIndex = Math.Clamp((int)MathF.Round((s - laneStart) / 3f), 0, m - 1);
+        state.LaneCenterIndex = behind;
     }
 
     private static string Km(float meters) => meters >= 1000 ? $"{meters / 1000:0.0} km" : $"{MathF.Round(meters / 50) * 50:0} m";
@@ -369,6 +386,11 @@ internal sealed class Autopilot : IDisposable
     private string ManeuverLine()
     {
         if (_planUsed == null || !_advice.OnRoute) return "";
+        if (_advice.Maneuver is "Turn left" or "Turn right" && _advice.ManeuverIn < 500)
+        {
+            string distance = _advice.ManeuverIn < 5 ? "now" : $"in {MathF.Max(5, MathF.Round(_advice.ManeuverIn / 5) * 5):0} m";
+            return $"{_advice.Maneuver} manually {distance}";
+        }
         if (_advice.ToGoMeters < 1500) return $"Destination in {Km(_advice.ToGoMeters)}";
         if (_advice.LaneChange != 0 && _advice.Deadline < 3000) return $"Get in the {(_advice.LaneChange < 0 ? "left" : "right")} lane within {Km(_advice.Deadline)}";
         if (_advice.Maneuver != null && _advice.ManeuverIn < 5000) return $"{_advice.Maneuver} in {Km(_advice.ManeuverIn)}";
@@ -448,11 +470,11 @@ internal sealed class Autopilot : IDisposable
     }
 
     /// <summary>Returns the reason and distance (m) if the truck is approaching a non-highway intersection where it must turn.</summary>
-    private (string Reason, float Distance)? UpcomingIntersectionTurnInfo(float lookahead, bool onHighway)
+    private (string Reason, float Distance)? UpcomingIntersectionTurnInfo(float lookahead)
     {
         if (!_out.HasLane) return null;
         (string Reason, float Distance)? best = null;
-        if (!onHighway && _planUsed != null && _advice.OnRoute && _advice.Maneuver != null
+        if (_planUsed != null && _advice.OnRoute && _advice.Maneuver != null
             && _advice.Maneuver.StartsWith("Turn ", StringComparison.Ordinal) && _advice.ManeuverIn < lookahead)
             best = ($"{_advice.Maneuver} ahead — take over", _advice.ManeuverIn);
         if (_keeper.Route is LaneRoute rt && rt.UpcomingIntersectionTurn(_out.S, lookahead) is { Found: true } turn)
@@ -842,28 +864,23 @@ internal sealed class Autopilot : IDisposable
             ? navPlan
             : null;
         bool onHighway = _out.HasLane && _keeper.Route is LaneRoute hwRoute && hwRoute.IsHighwayAt(_out.S);
-        if (!ReferenceEquals(plan, _planUsed) || onHighway != _chooserOnHighway)
+        if (!ReferenceEquals(plan, _planUsed))
         {
-            bool planChanged = !ReferenceEquals(plan, _planUsed);
             _planUsed = plan;
-            _chooserOnHighway = onHighway;
-            _keeper.RouteChooser = plan != null && onHighway ? plan.BestSuccessor : null;
-            if (planChanged)
-            {
-                _arrivalWarned = false;
-                _advice = default;
-                _noaActive = false;
-            }
+            _arrivalWarned = false;
+            _advice = default;
+            _adviceAt = double.NegativeInfinity;
+            _noaActive = false;
         }
 
-        if (now - _adviceAt > 0.2)
+        if (now - _adviceAt > 0.2 || (_advice.Maneuver is "Turn left" or "Turn right" && _advice.ManeuverIn < 120 && now - _adviceAt > 0.05))
         {
             _adviceAt = now;
             _advice = plan != null && _out.HasLane && _out.Lane is Lane here ? plan.Advise(here, LaneGraph.Along(here, position)) : default;
         }
 
         // Smooth handoff between normal Autopilot and highway-only Navigate on Autopilot.
-        if (_keeper.Engaged)
+        if (_keeper.Engaged && !_takeOverStopping)
         {
             _highwayStableSeconds = onHighway ? _highwayStableSeconds + dt : 0f;
             bool noaEligible = onHighway && _planUsed != null && _advice.OnRoute;
@@ -880,15 +897,22 @@ internal sealed class Autopilot : IDisposable
         }
         else { _noaActive = false; _highwayStableSeconds = 0f; }
 
+        var steeringPlan = _noaActive ? plan : null;
+        if (!ReferenceEquals(steeringPlan, _steeringPlan))
+        {
+            _steeringPlan = steeringPlan;
+            _keeper.RouteChooser = steeringPlan == null ? null : steeringPlan.MotorwaySuccessor;
+        }
+
         void SyncRouteCache()
         {
             var r = _keeper.Route;
-            if (!ReferenceEquals(r, _routeCached) || (r != null && (r.Points.Count != _routePoints.Length || r.StartS != _routeStartS)))
+            if (!ReferenceEquals(r, _routeCached) || (r != null && r.GeometryVersion != _routeVersion))
             {
                 _routeCached = r;
                 _routePoints = r?.Points.ToArray() ?? [];
                 _routeHeights = r?.Heights.ToArray() ?? [];
-                _routeStartS = r?.StartS ?? 0f;
+                _routeVersion = r?.GeometryVersion ?? 0;
             }
         }
         SyncRouteCache();
@@ -896,7 +920,7 @@ internal sealed class Autopilot : IDisposable
         // Other traffic: which vehicle is ahead in our way, and are the lanes next to us free? Only from a list
         // read within the last half second; without one the truck drives as if alone and the driver has to look.
         _feed = _traffic.Latest;
-        bool trafficKnown = _feed.Ok && Environment.TickCount64 - _feed.AtMs < 500;
+        bool trafficKnown = _feed.Fresh;
         if (_clock.Elapsed.TotalSeconds - _rigReadAt > 0.5)
         {
             _rigReadAt = _clock.Elapsed.TotalSeconds;
@@ -923,12 +947,10 @@ internal sealed class Autopilot : IDisposable
             bool targetBlocked = false;
             for (int i = 0; i < _feed.Users.Length; i++)
             {
-                var u = _feed.Users[i];
-                if (activeRoute.Project(u.Position, _out.S - abortRear - 8f, _out.S + 14f, 3.0f) is not var (us, lat, _, uh)) continue;
-                if (MathF.Abs(u.Height - uh) > 4f) continue;
-                float hw = MathF.Max(u.Width, 1f) / 2, hl = MathF.Max(u.Length, 2f) / 2;
-                if (MathF.Abs(lat) - hw >= TrafficLogic.Corridor) continue;
-                if (us + hl > _out.S - abortRear - 2f && us - hl < _out.S + TrafficLogic.FrontOverhang + 6f) { targetBlocked = true; _blockerId = _feed.Ids[i]; break; }
+                if (!TrafficLogic.OverlapsLaneChange(activeRoute, _out.S, abortRear, _feed.Users[i])) continue;
+                targetBlocked = true;
+                _blockerId = _feed.Ids[i];
+                break;
             }
             if (targetBlocked && _keeper.TryAbortLaneChange(position, forward))
             {
@@ -952,7 +974,14 @@ internal sealed class Autopilot : IDisposable
         _signalWaiting = false;
         if (_signal == 0) _log.Note("");
         bool waitingForTraffic = false;
-        if (_keeper.Engaged && _signal != 0 && _signal != _signalHandled && _picture.Blocker(_signal) is int blocker and >= 0 && _keeper.AdjacentLane(_signal) != null)
+        if (_keeper.Engaged && _signal != 0 && _signal != _signalHandled && !trafficKnown)
+        {
+            // An empty picture during an outage isn't clearance. Require a new
+            // request so a forgotten blinker can't cause a delayed lane change.
+            _signalHandled = _signal;
+            Say("Traffic offline. Change lanes manually.", true, Chime.None);
+        }
+        else if (_keeper.Engaged && _signal != 0 && _signal != _signalHandled && _picture.Blocker(_signal) is int blocker and >= 0 && _keeper.AdjacentLane(_signal) != null)
         {
             // Someone is there, or coming up fast: wait with the blinker on, and show that vehicle in red.
             _signalWaiting = waitingForTraffic = true;
@@ -991,7 +1020,7 @@ internal sealed class Autopilot : IDisposable
         // Navigate on Autopilot (highway-only): a lane change the route needs is done like the driver's own, by switching
         // the blinker on (so the same traffic checks apply and the game shows it). Active only once transitioned to NoA on a highway.
         {
-            int want = _keeper.Engaged && _noaActive && _planUsed != null && _advice.OnRoute ? Math.Sign(_advice.LaneChange) : 0;
+            int want = trafficKnown && _keeper.Engaged && _noaActive && _planUsed != null && _advice.OnRoute ? Math.Sign(_advice.LaneChange) : 0;
             float lead = Math.Clamp(t.Speed * 45f, 250f, 1500f) * Math.Max(1, Math.Abs(_advice.LaneChange));
             bool due = want != 0 && _advice.ChangeHere && _advice.Deadline < lead;
             if (due && _out.Lane is Lane cur && (!RoutePlan.IsHighway(cur) || !Settings.Current.RouteLaneChanges))
@@ -1028,6 +1057,7 @@ internal sealed class Autopilot : IDisposable
                 {
                     _reachedDestination = DestinationKey.Of(_planUsed.Destination);
                     _planUsed = null;
+                    _steeringPlan = null;
                     _keeper.RouteChooser = null;
                     _advice = default;
                     _noaActive = false;
@@ -1057,7 +1087,7 @@ internal sealed class Autopilot : IDisposable
         if (_keeper.Engaged || _takeOverStopping)
         {
             float approachHorizon = Math.Clamp(speedAbs * speedAbs / 2.6f + 22f, 40f, 115f);
-            var upcomingTurn = UpcomingIntersectionTurnInfo(approachHorizon, onHighway);
+            var upcomingTurn = UpcomingIntersectionTurnInfo(approachHorizon);
             if (!_takeOverStopping && _keeper.Engaged && upcomingTurn is var (turnReason, turnDist))
             {
                 stopDistance = MathF.Max(0f, turnDist - 5f);
@@ -1167,7 +1197,7 @@ internal sealed class Autopilot : IDisposable
             else if (t.EngineEnabled == 0) Say("Not available: start the engine first", false, Chime.None);
             else if (t.Gear < 0 || t.Speed < 3f) Say("Not available: drive forward first", false, Chime.None);
             else if (braking) Say("Not available: release the brake", false, Chime.None);
-            else if (UpcomingIntersectionTurnInfo(22f, onHighway) != null) Say("Not available: intersection turn ahead", false, Chime.None);
+            else if (UpcomingIntersectionTurnInfo(22f) != null) Say("Not available: intersection turn ahead", false, Chime.None);
             else if (_out.HasLane && _out.Lane is { HasLaneLines: false }) Say("Not available: no lane lines detected", false, Chime.None);
             else if (_keeper.TryEngage(_out, t.EffectiveSteering))
             {
@@ -1366,7 +1396,7 @@ internal sealed class DriveLog : IDisposable
         try
         {
             _writer.WriteLine(string.Create(CultureInfo.InvariantCulture,
-                $"{_row},{setSpeed * 3.6f:0.0},{speed.Target * 3.6f:0.0},{speed.Limiter},{speed.WantedAcceleration:0.00},{throttle:0.000},{brake:0.000},{playerThrottle:0.000},{playerBrake:0.000},{wheel?.Position ?? float.NaN:0.0000},{wheel?.TargetPosition ?? float.NaN:0.0000},{wheel?.Force ?? 0:0.000},{wheel?.Status},{vehicles},{(traffic.Lead is LeadVehicle l ? l.Gap : -1):0.0},{(traffic.Lead is LeadVehicle m ? m.Speed * 3.6f : -1):0.0},{(traffic.BlockerLeft >= 0 ? 1 : 0)},{(traffic.BlockerRight >= 0 ? 1 : 0)},{gameNavMeters:0},{(nav is NavAdvice a ? a.ToGoMeters : -1):0},{(nav is NavAdvice b ? b.LaneChange : 0)},{(nav is NavAdvice c ? c.Deadline : -1):0},{nav?.Maneuver}"));
+                $"{_row},{setSpeed * 3.6f:0.0},{speed.Target * 3.6f:0.0},{speed.Limiter},{speed.WantedAcceleration:0.00},{throttle:0.000},{brake:0.000},{playerThrottle:0.000},{playerBrake:0.000},{wheel?.Position ?? float.NaN:0.0000},{wheel?.TargetPosition ?? float.NaN:0.0000},{wheel?.Force ?? 0:0.000},{DriveCsv.Field(wheel?.Status)},{vehicles},{(traffic.Lead is LeadVehicle l ? l.Gap : -1):0.0},{(traffic.Lead is LeadVehicle m ? m.Speed * 3.6f : -1):0.0},{(traffic.BlockerLeft >= 0 ? 1 : 0)},{(traffic.BlockerRight >= 0 ? 1 : 0)},{gameNavMeters:0},{(nav is NavAdvice a ? a.ToGoMeters : -1):0},{(nav is NavAdvice b ? b.LaneChange : 0)},{(nav is NavAdvice c ? c.Deadline : -1):0},{DriveCsv.Field(nav?.Maneuver)}"));
             if (++_rows % 40 == 0) _writer.Flush();
         }
         catch { Disable(); }
@@ -1397,7 +1427,7 @@ internal sealed class DriveLog : IDisposable
         }
         string lane = o.Lane == null ? "" : o.Lane.Road is RoadShape r ? $"road {r.Look?.Token} {o.Lane.Slot.Number}/{o.Lane.Slot.Count}" : $"prefab {Token.ToString(o.Lane.Prefab!.Model)} {o.Lane.CurveIndex}";
         _row = string.Create(CultureInfo.InvariantCulture,
-            $"{now:0.00},{t.PosX:0.00},{t.PosY:0.00},{t.PosZ:0.00},{t.Heading:0.00000},{t.Speed:0.00},{(keeper.Engaged ? 1 : 0)},{(o.HasLane ? 1 : 0)},{o.Offset:0.000},{o.Angle * 180 / MathF.PI:0.00},{o.Curvature:0.00000},{o.Steering:0.0000},{command:0.0000},{t.SentSteering:0.0000},{t.InputSteering:0.0000},{t.EffectiveSteering:0.0000},{playerWheel:0.0000},{yawRate:0.0000},{keeper.SteeringGain:0.0000},{t.InputBrake:0.00},{o.RouteAhead:0},{lane},{(keeper.Engaged ? "" : keeper.DisengageReason)},{o.Reference:0.000},{o.LaneChange},{_note}");
+            $"{now:0.00},{t.PosX:0.00},{t.PosY:0.00},{t.PosZ:0.00},{t.Heading:0.00000},{t.Speed:0.00},{(keeper.Engaged ? 1 : 0)},{(o.HasLane ? 1 : 0)},{o.Offset:0.000},{o.Angle * 180 / MathF.PI:0.00},{o.Curvature:0.00000},{o.Steering:0.0000},{command:0.0000},{t.SentSteering:0.0000},{t.InputSteering:0.0000},{t.EffectiveSteering:0.0000},{playerWheel:0.0000},{yawRate:0.0000},{keeper.SteeringGain:0.0000},{t.InputBrake:0.00},{o.RouteAhead:0},{DriveCsv.Field(lane)},{DriveCsv.Field((keeper.Engaged ? "" : keeper.DisengageReason))},{o.Reference:0.000},{o.LaneChange},{DriveCsv.Field(_note)}");
         _note = "";
         _pendingRow = true;
     }

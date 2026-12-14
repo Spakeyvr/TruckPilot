@@ -56,6 +56,7 @@ public sealed class SpeedKeeper
     private float _throttle, _brake, _coastTime, _powerTime, _brakeTime;
     private float _curveTarget = float.MaxValue, _curveSlope;
     private bool _started, _braking, _standstillHold, _gradeInit;
+    private SpeedOutput _lastOutput;
 
     public void Reset()
     {
@@ -64,12 +65,25 @@ public sealed class SpeedKeeper
         _coastTime = _powerTime = _brakeTime = _curveSlope = 0;
         _curveTarget = float.MaxValue;
         _started = _braking = _standstillHold = _gradeInit = false;
+        _lastOutput = default;
     }
 
-    /// <summary>Curvature of the route for speed purposes: the middle of three readings 4 m apart, so a kink at a single joint between lane pieces does not count.</summary>
-    private static float Bend(LaneRoute route, float s)
+    // Consecutive scans share nearly the entire 4 m grid. Cache only geometry,
+    // never the speed envelope (which depends on load, speed and distance).
+    private readonly (float S, float Bend)[] _bends = new (float, float)[512];
+    private LaneRoute? _bendRoute;
+    private int _bendVersion;
+
+    private float GridCurvature(LaneRoute route, float s)
     {
-        float a = MathF.Abs(route.CurvatureAt(s - 4f, 8f)), b = MathF.Abs(route.CurvatureAt(s, 8f)), c = MathF.Abs(route.CurvatureAt(s + 4f, 8f));
+        ref var entry = ref _bends[(int)(s / 4f) & (_bends.Length - 1)];
+        if (entry.S != s) entry = (s, MathF.Abs(route.CurvatureAt(s, 8f)));
+        return entry.Bend;
+    }
+
+    private float Bend(LaneRoute route, float s)
+    {
+        float a = GridCurvature(route, s - 4f), b = GridCurvature(route, s), c = GridCurvature(route, s + 4f);
         return MathF.Max(MathF.Min(a, b), MathF.Min(MathF.Max(a, b), c));       // the middle one of the three
     }
 
@@ -95,6 +109,12 @@ public sealed class SpeedKeeper
 
     private (float Envelope, float Ahead, float Needed, float EnvelopeSlope) ScanCurves(LaneRoute route, float s, float speed)
     {
+        if (_bendRoute != route || _bendVersion != route.GeometryVersion)
+        {
+            _bendRoute = route;
+            _bendVersion = route.GeometryVersion;
+            Array.Fill(_bends, (float.NaN, 0f));
+        }
         float envelope = float.MaxValue, ahead = float.MaxValue, needed = 0f, slope = 0f;
         float vLook = MathF.Max(speed, SetSpeed);
         // Match light-curve deceleration to this truck's actual coasting deceleration on flat road so light bends glide
@@ -145,7 +165,24 @@ public sealed class SpeedKeeper
         // speedDt < 0 means caller didn't supply a separate game-frame delta (e.g. offline sim), so use dt;
         // 0 means duplicate frame and NaN means hitch, both of which freeze pedal integration.
         float pedalDt = speedDt < 0f ? stepDt : (speedDt > 0.0005f ? Math.Clamp(speedDt, 0f, 0.1f) : 0f);
-        if (!_started || float.IsNaN(speedDt)) { _lastSpeed = speed; _started = true; }
+        // A repeated frame must not reset learning timers, change brake hysteresis
+        // or skip the curve filter. Driver input still takes priority between frames.
+        if (pedalDt == 0)
+        {
+            if (float.IsNaN(speedDt)) _lastSpeed = speed;
+            if (gameCruiseControl || throttleOverride || forceStop)
+            {
+                _throttle = 0;
+                _lastOutput = _lastOutput with { Throttle = 0 };
+            }
+            if (throttleOverride && !forceStop)
+            {
+                _brake = 0;
+                _lastOutput = _lastOutput with { Brake = 0 };
+            }
+            return _lastOutput;
+        }
+        if (!_started) { _lastSpeed = speed; _started = true; }
         else
         {
             float accDt = speedDt < 0f ? stepDt : speedDt;
@@ -161,7 +198,7 @@ public sealed class SpeedKeeper
         if (!float.IsFinite(rawGrade)) rawGrade = 0f;
         rawGrade = Math.Clamp(rawGrade, -0.20f, 0.20f);
         if (!_gradeInit) { _grade = rawGrade; _gradeInit = true; }
-        else if (pedalDt > 0f) _grade += (rawGrade - _grade) * (1f - MathF.Exp(-pedalDt / 0.25f));
+        else _grade += (rawGrade - _grade) * (1f - MathF.Exp(-pedalDt / 0.25f));
 
         // 1. The speed to hold, and the smooth continuous curve speed envelope ahead.
         float target = SetSpeed;
@@ -177,15 +214,15 @@ public sealed class SpeedKeeper
             if (_curveTarget > SetSpeed) _curveTarget = SetSpeed;
             if (rawCurve < _curveTarget)
             {
-                float alpha = pedalDt > 0f && _curveTarget < float.MaxValue ? 1f - MathF.Exp(-pedalDt / 0.12f) : 1f;
-                _curveTarget = _curveTarget < float.MaxValue ? _curveTarget + (rawCurve - _curveTarget) * alpha : rawCurve;
+                float alpha = 1f - MathF.Exp(-pedalDt / 0.12f);
+                _curveTarget += (rawCurve - _curveTarget) * alpha;
             }
-            else if (pedalDt > 0f)
+            else
             {
                 _curveTarget = MathF.Min(rawCurve, _curveTarget + 2.8f * pedalDt);
             }
             if (_curveTarget < target - 0.05f) { target = _curveTarget; limiter = SpeedLimiter.Curve; }
-            if (pedalDt > 0f) _curveSlope += (curveSlope - _curveSlope) * (1f - MathF.Exp(-pedalDt / 0.15f));
+            _curveSlope += (curveSlope - _curveSlope) * (1f - MathF.Exp(-pedalDt / 0.15f));
         }
         else
         {
@@ -285,18 +322,18 @@ public sealed class SpeedKeeper
         bool shifting = _throttle > 0.40f && _brake < 0.005f && speed > 4f && _acceleration + gradeDrag < 0.02f;
         if (_braking)
         {
-            if (pedalDt > 0) _brakeTime += pedalDt;
+            _brakeTime += pedalDt;
             // Learn what this truck's brake really does (heavy load / trailer) only after brake + acceleration filter lag has settled.
-            if (pedalDt > 0 && _brakeTime > 0.55f && _brake > 0.02f && speed > 2.0f && !throttleOverride)
+            if (_brakeTime > 0.55f && _brake > 0.02f && speed > 2.0f && !throttleOverride)
                 _brakeTrim = Math.Clamp(_brakeTrim + 0.05f * (_acceleration - wanted) * pedalDt, -0.08f, 0.35f);
-            if (pedalDt > 0) _accelTrim *= MathF.Exp(-pedalDt / 0.45f);
+            _accelTrim *= MathF.Exp(-pedalDt / 0.45f);
             // Cap at 0.85 so the driver's own brake press always has headroom below InputBrake = 1.0 to trigger takeover.
             brake = Math.Clamp(MathF.Max(0f, brakeNeed) / AccelerationPerBrake + _brakeTrim, 0.01f, 0.85f);
         }
         else
         {
             _brakeTime = 0f;
-            if (pedalDt > 0) _brakeTrim *= MathF.Exp(-pedalDt / 120f);
+            _brakeTrim *= MathF.Exp(-pedalDt / 120f);
             if (!gameCruiseControl)
             {
                 float shape = HoldShape(speed);
@@ -312,7 +349,7 @@ public sealed class SpeedKeeper
                 if (wanted < -0.15f && speed > target + 0.30f && _grade < -0.008f) throttle = 0f;
 
                 float error = target - speed;
-                if (pedalDt > 0 && !throttleOverride)
+                if (!throttleOverride)
                 {
                     // Flat-road holding throttle owns steady cruising on near-flat roads so hills never corrupt it.
                     bool nearFlat = limiter == SpeedLimiter.SetSpeed && MathF.Abs(_grade) < 0.015f && MathF.Abs(error) < 2.0f;
@@ -341,7 +378,7 @@ public sealed class SpeedKeeper
         }
 
         // Learn actual flat-road coasting deceleration (normalized to 80 km/h) and throttle acceleration gain for this load.
-        if (pedalDt > 0 && !throttleOverride && !gameCruiseControl && !shifting && speed > 6f)
+        if (!throttleOverride && !gameCruiseControl && !shifting && speed > 6f)
         {
             if (_throttle < 0.01f && _brake < 0.005f)
             {
@@ -377,16 +414,14 @@ public sealed class SpeedKeeper
             _standstillHold = true;
         if (_standstillHold) { brake = MathF.Max(brake, forceStop ? 0.48f : 0.35f); throttle = 0; }
         if (gameCruiseControl) { throttle = 0; _throttle = 0; }
-        if (throttleOverride && !forceStop) { brake = 0; throttle = 0; _brake = 0; }
+        if (throttleOverride && !forceStop) { brake = throttle = _brake = _throttle = 0; }
 
-        // no jerks, and never both pedals
-        if (pedalDt > 0)
-        {
-            _throttle += Math.Clamp(throttle - _throttle, -2.5f * pedalDt, 1.0f * pedalDt);
-            float brakeUpRate = wanted < -3f ? 4.5f : wanted < -2f ? 2.5f : 0.8f;
-            _brake += Math.Clamp(brake - _brake, -1.5f * pedalDt, brakeUpRate * pedalDt);
-            if (brake > 0) _throttle = MathF.Min(_throttle, MathF.Max(0, _throttle - 6f * pedalDt));
-        }
-        return new SpeedOutput(_brake > 0.005f ? 0 : _throttle, _throttle > 0.02f && brake <= 0 ? 0 : _brake, target, limiter, wanted);
+        float brakeUpRate = wanted < -3f ? 4.5f : wanted < -2f ? 2.5f : 0.8f;
+        _brake += Math.Clamp(brake - _brake, -1.5f * pedalDt, brakeUpRate * pedalDt);
+        // Start the throttle ramp at zero after brake release. Building throttle
+        // behind the brake would cut the release ramp short and cause a lurch.
+        if (_brake > 0) _throttle = 0;
+        else _throttle += Math.Clamp(throttle - _throttle, -2.5f * pedalDt, 1.0f * pedalDt);
+        return _lastOutput = new SpeedOutput(_throttle, _brake, target, limiter, wanted);
     }
 }

@@ -174,6 +174,49 @@ internal sealed class DriveSurface : Control
     private Autopilot? _autopilot;
     private string _message = "Loading the map", _detail = "";
     private bool _showSpinner;
+    private volatile bool _animate, _closed;
+    private Thread? _clock;
+    private int _pending;
+    private long _lastPaint;
+
+    // WM_TIMER can round a 16 ms interval up to two Windows timer ticks.
+    // Keep an absolute 60 Hz deadline and never queue stale frames behind a slow paint.
+    private void FrameLoop()
+    {
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        const double period = 1000.0 / 60;
+        double next = 0;
+        while (!_closed)
+        {
+            if (!_animate) { Thread.Sleep(25); next = 0; continue; }
+            double now = clock.Elapsed.TotalMilliseconds;
+            if (next > now) { Thread.Sleep((int)Math.Ceiling(next - now)); continue; }
+            next = next == 0 || now - next >= period ? now + period : next + period;
+            if (Interlocked.Exchange(ref _pending, 1) != 0) continue;
+            try { BeginInvoke(PaintLatest); }
+            catch (InvalidOperationException) { Volatile.Write(ref _pending, 0); }
+        }
+    }
+
+    private void PaintLatest()
+    {
+        try
+        {
+            if (!_closed && _animate && Visible && FindForm()?.WindowState != FormWindowState.Minimized)
+            {
+                Invalidate();
+                Update();
+            }
+        }
+        finally { Volatile.Write(ref _pending, 0); }
+    }
+
+    public void RefreshFrame(bool visible)
+    {
+        _animate = visible && _autopilot?.Status is { Connected: true, Paused: false };
+        if (visible && !_animate && Environment.TickCount64 - _lastPaint >= 250) Invalidate();
+    }
+
     private bool _hoverButton;
     public bool Fullscreen;
     public event Action? FullscreenClicked;
@@ -187,10 +230,15 @@ internal sealed class DriveSurface : Control
     public void Attach(DriveView view, Autopilot autopilot)
     {
         _view = view; _autopilot = autopilot; _showSpinner = false;
+        if (_clock == null)
+        {
+            _clock = new Thread(FrameLoop) { IsBackground = true, Name = "display clock" };
+            _clock.Start();
+        }
         ThemeChanged();
     }
 
-    public void Detach() { _view = null; _autopilot = null; _showSpinner = false; Invalidate(); }
+    public void Detach() { _animate = false; _view = null; _autopilot = null; _showSpinner = false; Invalidate(); }
 
     public void Waiting(string message, string detail = "", bool spinner = false) { _message = message; _detail = detail; _showSpinner = spinner; Invalidate(); }
 
@@ -228,7 +276,9 @@ internal sealed class DriveSurface : Control
             return;
         }
         _view.ShowKeyHint = true;
-        _view.Draw(g, Width, Height, _autopilot.Snapshot());
+        var state = _autopilot.Snapshot();
+        _lastPaint = Environment.TickCount64;
+        _view.Draw(g, Width, Height, state);
 
         // full screen button, bottom right: quiet until the mouse is near
         var b = ButtonRect;
@@ -255,7 +305,7 @@ internal sealed class DriveSurface : Control
 
     protected override void OnMouseDoubleClick(MouseEventArgs e) { if (e.Button == MouseButtons.Left && !ButtonRect.Contains(e.Location)) FullscreenClicked?.Invoke(); base.OnMouseDoubleClick(e); }
 
-    protected override void Dispose(bool disposing) { if (disposing) Theme.Changed -= ThemeChanged; base.Dispose(disposing); }
+    protected override void Dispose(bool disposing) { if (disposing) { _closed = true; Theme.Changed -= ThemeChanged; } base.Dispose(disposing); }
 }
 
 /// <summary>
@@ -326,7 +376,7 @@ internal sealed class MainForm : Form
             _autopilot.HotkeysPaused = KeyChip.IsCapturingOrCoolingDown;
             if (_autopilot.TakeStopAlerts()) Sounds.StopTakeOverAlerts();
             Sounds.Play(_autopilot.TakeChime());
-            if (_drive.Visible && WindowState != FormWindowState.Minimized) _drive.Invalidate();
+            _drive.RefreshFrame(_drive.Visible && WindowState != FormWindowState.Minimized);
         };
         _slow.Tick += (_, _) => SlowTick();
         _frame.Start(); _slow.Start();
@@ -481,7 +531,7 @@ internal sealed class MainForm : Form
         else
         {
             var plugin = Installer.PluginStatus(game);
-            var s = _autopilot.Snapshot();
+            var s = _autopilot.Status;
             if (plugin == PluginState.Missing) _sidebar.SetStatus("Game plugin not installed", c.Bad);
             else if (plugin == PluginState.Outdated && !s.Connected) _sidebar.SetStatus("Game plugin needs an update", c.Warn);
             else if (s.Engaged) _sidebar.SetStatus("TruckPilot is driving", c.Accent);

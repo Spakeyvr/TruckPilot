@@ -27,6 +27,7 @@ public sealed class LaneRoute
     private const float MaxPassage = 600f;          // meters; longer ways through a junction are not looked at
 
     public IReadOnlyList<Vector2> Points => _points;
+    public int GeometryVersion { get; private set; }
     /// <summary>World height at each point.</summary>
     public IReadOnlyList<float> Heights => _heights;
     public Lane LastLane => _laneOfPoint[^1];
@@ -53,6 +54,7 @@ public sealed class LaneRoute
         if (i < 0) i = ~i - 1;
         i = Math.Clamp(i, 0, maxDrop);
         if (i <= 0) return false;
+        GeometryVersion++;
         _points.RemoveRange(0, i);
         _s.RemoveRange(0, i);
         _heights.RemoveRange(0, i);
@@ -76,20 +78,7 @@ public sealed class LaneRoute
     /// </summary>
     public bool IsHighwayAt(float s)
     {
-        if (_laneOfPoint.Count == 0) return false;
-        int idx = IndexAt(s);
-        var cur = _laneOfPoint[idx];
-        if (cur.Road != null) return RoutePlan.IsHighway(cur);
-        // Inside a prefab: look to the nearest road lane behind and ahead along the route.
-        // Staying true when prevHw is true keeps NoA guiding cleanly through motorway exit ramps until reaching the local road.
-        bool prevHw = false, hasPrev = false;
-        for (int i = idx - 1; i >= 0 && _s[idx] - _s[i] <= 500f; i--)
-            if (_laneOfPoint[i].Road != null) { prevHw = RoutePlan.IsHighway(_laneOfPoint[i]); hasPrev = true; break; }
-        bool nextHw = false, hasNext = false;
-        for (int i = idx + 1; i < _laneOfPoint.Count && _s[i] - _s[idx] <= 500f; i++)
-            if (_laneOfPoint[i].Road != null) { nextHw = RoutePlan.IsHighway(_laneOfPoint[i]); hasNext = true; break; }
-        if (hasPrev) return prevHw;
-        return hasNext && nextHw;
+        return _laneOfPoint.Count > 0 && RoutePlan.AllowsNavigation(_map, _laneOfPoint[IndexAt(s)]);
     }
 
     private static Vector2 SafeNormalize(Vector2 v, Vector2 fallback)
@@ -108,19 +97,18 @@ public sealed class LaneRoute
         if (_points.Count < 3) return default;
         int start = IndexAt(s);
         float maxS = s + lookahead;
-        bool onHighway = IsHighwayAt(s);
         int i = start;
         while (i + 1 < _points.Count && _s[i] <= maxS)
         {
             var lane = _laneOfPoint[i];
-            if (lane.Road != null)
+            if (lane.Prefab == null)
             {
-                onHighway = RoutePlan.IsHighway(lane);
                 i++;
                 continue;
             }
             // Entering a prefab (junction) chain: measure the cumulative turn across contiguous prefab lanes.
             int chainStart = i;
+            bool interchange = true;
             float distToTurn = MathF.Max(0f, _s[chainStart] - s);
             float signedTurn = 0f;
             Vector2 prevDir = default;
@@ -132,6 +120,8 @@ public sealed class LaneRoute
             }
             while (i + 1 < _points.Count && _laneOfPoint[i].Prefab != null)
             {
+                if (i == chainStart || _laneOfPoint[i].Prefab != _laneOfPoint[i - 1].Prefab)
+                    interchange &= RoutePlan.AllowsNavigation(_map, _laneOfPoint[i]);
                 var seg = _points[i + 1] - _points[i];
                 float len = seg.Length();
                 if (len > 1e-3f)
@@ -147,9 +137,8 @@ public sealed class LaneRoute
                 }
                 i++;
             }
-            // Check whether the exit road is also a highway; sharp turns off non-highways (>= 48 deg) are intersection turns.
-            bool exitHighway = i < _laneOfPoint.Count && _laneOfPoint[i].Road != null && RoutePlan.IsHighway(_laneOfPoint[i]);
-            if (!onHighway && !exitHighway && MathF.Abs(signedTurn) >= 0.84f)
+            // A local turn remains a takeover even if it joins or leaves a motorway.
+            if (!interchange && MathF.Abs(signedTurn) >= 0.84f)
                 return (true, distToTurn, signedTurn > 0 ? 1 : -1);
         }
         return default;
@@ -157,6 +146,7 @@ public sealed class LaneRoute
 
     private void Append(Lane lane)
     {
+        GeometryVersion++;
         for (int i = 0; i < lane.Points.Length; i++)
         {
             var p = lane.Points[i];
@@ -300,6 +290,7 @@ public sealed class LaneRoute
         if (keep + 1 < _points.Count) { var next = _laneOfPoint[keep + 1]; keep++; while (keep + 1 < _points.Count && ReferenceEquals(_laneOfPoint[keep + 1], next)) keep++; }
         int remove = _points.Count - keep - 1;
         if (remove <= 0) return;
+        GeometryVersion++;
         _points.RemoveRange(keep + 1, remove); _s.RemoveRange(keep + 1, remove); _heights.RemoveRange(keep + 1, remove); _laneOfPoint.RemoveRange(keep + 1, remove);
         _passage.Clear();
         DeadEnd = false;
@@ -394,7 +385,8 @@ public sealed class LaneRoute
     /// distance along the route, distance to the side (+ = right), and the route's direction and height there.
     /// Null if it is farther than <paramref name="maxDistance"/> from that stretch or beyond its ends.
     /// </summary>
-    public (float S, float Offset, Vector2 Direction, float Height)? Project(Vector2 p, float sFrom, float sTo, float maxDistance)
+    public (float S, float Offset, Vector2 Direction, float Height)? Project(Vector2 p, float sFrom, float sTo, float maxDistance,
+        float? height = null, float maxHeightDiff = 4f)
     {
         if (_points.Count < 2) return null;
         int lo = _s.BinarySearch(MathF.Max(sFrom, StartS));
@@ -408,15 +400,21 @@ public sealed class LaneRoute
             float len2 = ab.LengthSquared();
             if (len2 < 1e-10f) continue;
             float t = Math.Clamp(Vector2.Dot(p - _points[i], ab) / len2, 0, 1);
+            last = i;
+            // At a flyover the nearest segment in plan view can be on the other deck.
+            // Reject it before choosing the closest point, so the correct deck stays eligible.
+            float h = _heights[i] + (_heights[i + 1] - _heights[i]) * t;
+            if (height is float y && MathF.Abs(h - y) > maxHeightDiff) continue;
             float d = Vector2.DistanceSquared(p, _points[i] + ab * t);
             if (d < best) { best = d; bestI = i; bestT = t; }
-            last = i;
         }
         if (bestI < 0 || (bestI == lo && bestT <= 0) || (bestI == last && bestT >= 1)) return null;
         var seg = _points[bestI + 1] - _points[bestI];
         var dir = SafeNormalize(seg, new Vector2(0, -1));
         var closest = _points[bestI] + seg * bestT;
-        return (_s[bestI] + seg.Length() * bestT, dir.X * (p.Y - closest.Y) - dir.Y * (p.X - closest.X), dir, _heights[bestI] + (_heights[bestI + 1] - _heights[bestI]) * bestT);
+        float s = _s[bestI] + seg.Length() * bestT;
+        if (s < sFrom || s > sTo) return null;
+        return (s, dir.X * (p.Y - closest.Y) - dir.Y * (p.X - closest.X), dir, _heights[bestI] + (_heights[bestI + 1] - _heights[bestI]) * bestT);
     }
 
     /// <summary>

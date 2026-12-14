@@ -33,6 +33,22 @@ public static class TrafficLogic
     /// <summary>Half the width of the strip the truck needs: half a truck plus some air.</summary>
     public const float Corridor = 1.6f;
 
+    // The target route starts on the current road piece. Its first point can
+    // be ahead of our trailer, so include the approach along its initial tangent.
+    public static bool OverlapsLaneChange(LaneRoute route, float s, float rear, RoadUser u)
+    {
+        float hw = MathF.Max(u.Width, 1f) / 2, hl = MathF.Max(u.Length, 2f) / 2;
+        float from = s - rear - 2f - hl, to = s + FrontOverhang + 6f + hl;
+        if (route.Project(u.Position, from, to, Corridor + hw, u.Height) is var (us, lat, _, _))
+            return us > from && us < to && MathF.Abs(lat) < Corridor + hw;
+        if (from >= route.StartS || route.Points.Count < 2) return false;
+        var (start, dir, height) = route.Sample(route.StartS);
+        var delta = u.Position - start;
+        float back = Vector2.Dot(delta, dir);
+        return back <= 0f && route.StartS + back > from && MathF.Abs(u.Height - height) <= 4f &&
+            MathF.Abs(dir.X * delta.Y - dir.Y * delta.X) < Corridor + hw;
+    }
+
     /// <param name="s">Where the truck is along the route.</param>
     /// <param name="offset">How far the truck is from the route's lane center right now (+ = right).</param>
     /// <param name="speed">The truck's speed, m/s.</param>
@@ -59,7 +75,7 @@ public static class TrafficLogic
             var u = users[i];
             float us, lateral, height;
             Vector2 direction;
-            if (route.Project(u.Position, s - 130f, s + 280f, maxLat) is var (ps, plat, pdir, ph))
+            if (route.Project(u.Position, s - 130f, s + 280f, maxLat, u.Height) is var (ps, plat, pdir, ph))
             {
                 us = ps; lateral = plat; direction = pdir; height = ph;
             }

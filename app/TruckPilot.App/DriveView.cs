@@ -20,7 +20,7 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
     // large (focal length per window height) and where (share of the height) the truck is. With a trailer the camera
     // goes further back and higher, so the whole rig is in the picture and the cab shows over the trailer.
     private readonly record struct CameraSetup(float Back, float Up, float PitchDegrees, float Focal, float Center);
-    private static readonly CameraSetup Solo = new(23f, 15f, 25f, 1.42f, 0.52f), Towing = TowingCamera();
+    private static readonly CameraSetup Solo = new(24f, 16f, 23f, 1.32f, 0.49f), Towing = TowingCamera();
 
     /// <summary>The camera with a trailer; TRUCKPILOT_TOWCAM="back,up,pitch,focal,center" tries another (for tuning).</summary>
     private static CameraSetup TowingCamera()
@@ -43,28 +43,28 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
         Color Back, Color Line, Color Text, Color Dim, Color Inactive, Color MessageBack, Color MessageText,
         Color LaneBand, Color Ghost, Color Trailer, float Shadow, float TrailerOpacity,
         Color Asphalt, Color DirtAsphalt, Color SidewalkTop, Color CurbTop, Color CurbWall, Color CurbShadow,
-        Color SurfaceLine, Color CenterLine, Color StopBar, Color Arrow);
+        Color SurfaceLine, Color StopBar, Color Arrow);
     // Dark palette mimics Tesla FSD night mode: deep pitch-black midnight asphalt, warm lit matte-gray sidewalk
     // blocks dissolving smoothly into midnight Back, sleek luminous curb rims over shaded 3D risers, and crisp white lines.
     internal static readonly Palette Dark = new(
-        Color.FromArgb(18, 20, 26), Color.FromArgb(106, 109, 116), Color.FromArgb(240, 242, 246), Color.FromArgb(128, 132, 142),
+        Color.FromArgb(9, 9, 15), Color.FromArgb(139, 144, 154), Color.FromArgb(240, 242, 246), Color.FromArgb(128, 132, 142),
         Color.FromArgb(70, 73, 80), Color.FromArgb(225, 44, 46, 51), Color.FromArgb(240, 242, 246),
-        Color.FromArgb(34, 60, 122), Color.FromArgb(184, 202, 236), Color.FromArgb(222, 226, 233), 1f, 0.6f,
-        Asphalt: Color.FromArgb(10, 12, 17), DirtAsphalt: Color.FromArgb(24, 25, 29),
-        SidewalkTop: Color.FromArgb(86, 89, 96), CurbTop: Color.FromArgb(212, 218, 228),
+        Color.FromArgb(34, 60, 122), Color.FromArgb(184, 202, 236), Color.FromArgb(222, 226, 233), 1f, 0.84f,
+        Asphalt: Color.FromArgb(6, 7, 13), DirtAsphalt: Color.FromArgb(24, 25, 29),
+        SidewalkTop: Color.FromArgb(74, 69, 66), CurbTop: Color.FromArgb(163, 156, 148),
         CurbWall: Color.FromArgb(38, 42, 50), CurbShadow: Color.FromArgb(7, 9, 13),
-        SurfaceLine: Color.FromArgb(236, 240, 246), CenterLine: Color.FromArgb(244, 246, 250),
+        SurfaceLine: Color.FromArgb(248, 245, 239),
         StopBar: Color.FromArgb(238, 242, 248), Arrow: Color.FromArgb(182, 188, 200));
     // Light palette mimics Tesla FSD day mode: crisp pure-white road, elevated soft cool-gray sidewalk blocks fading
     // outward into airy mist, sunlit curb bevel rim over shaded 3D drop wall, and crisp slate markings.
     internal static readonly Palette Light = new(
         Color.FromArgb(238, 241, 246), Color.FromArgb(160, 165, 174), Color.FromArgb(28, 30, 34), Color.FromArgb(108, 113, 122),
         Color.FromArgb(190, 194, 201), Color.FromArgb(240, 255, 255, 255), Color.FromArgb(28, 30, 34),
-        Color.FromArgb(178, 202, 244), Color.FromArgb(60, 104, 196), Color.FromArgb(196, 202, 212), 0.3f, 0.72f,
+        Color.FromArgb(178, 202, 244), Color.FromArgb(60, 104, 196), Color.FromArgb(196, 202, 212), 0.3f, 0.88f,
         Asphalt: Color.FromArgb(252, 253, 255), DirtAsphalt: Color.FromArgb(242, 240, 236),
         SidewalkTop: Color.FromArgb(204, 209, 218), CurbTop: Color.FromArgb(224, 229, 237),
         CurbWall: Color.FromArgb(160, 167, 180), CurbShadow: Color.FromArgb(136, 144, 158),
-        SurfaceLine: Color.FromArgb(132, 140, 154), CenterLine: Color.FromArgb(112, 120, 134),
+        SurfaceLine: Color.FromArgb(132, 140, 154),
         StopBar: Color.FromArgb(110, 118, 132), Arrow: Color.FromArgb(154, 162, 176));
 
     /// <summary>Colours in use; set by the window when the theme changes.</summary>
@@ -92,6 +92,8 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
     private List<Strip> _marks = new();
     private Vector2 _cachedAt = new(float.MaxValue);
     private Vector2[]? _cachedRoute;
+    private Vector2[] _corridor = [];
+    private float[] _corridorHeights = [];
     private int _cachedRouteLength;
     private readonly Dictionary<Sectors.PrefabItem, List<Strip>> _prefabMarks = new();
 
@@ -109,7 +111,9 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
 
     // cached static footprints & reusable GDI+ objects (zero per-frame Pen / Font / StringFormat leaks)
     private Vector2[]? _shadowFootprint, _ghostFootprint;
-    private readonly Pen _roadPen = new(Color.Gray, 1f);
+    private Bitmap? _topFade, _bottomFade;
+    private Color _fadeColor;
+    private readonly Pen _roadPen = new(Color.Gray, 1f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
     private readonly StringFormat _centerFmt = new() { Alignment = StringAlignment.Center };
     private readonly StringFormat _hintFmt = new() { Alignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
     private float _hudFontScale = -1f;
@@ -154,7 +158,7 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
     private float _followedLeftGrayScale = 1f, _followedRightGrayScale = 1f;
     // per-frame camera
     private Vector2 _pos, _fwd, _right;
-    private float _height, _focal, _cx, _cy, _sin, _cos;
+    private float _height, _focal, _cx, _cy, _sin, _cos, _screenBottom;
     private CameraSetup _camera = Solo, _spriteCamera;
 
     private Vector3 ToTruck(Vector2 world, float height)
@@ -201,10 +205,12 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
         float ground = s.Lane.HasLane && float.IsFinite(s.RouteGroundHeight) ? s.RouteGroundHeight
             : s.Lane.HasLane && s.RouteHeights.Length == s.RoutePoints.Length && s.RoutePoints.Length > 0 ? s.RouteHeights[RouteIndexFor(s)]
             : s.Height;
-        _height = Instant || MathF.Abs(ground - _height) > 2.5f ? ground : _height + (ground - _height) * 0.35f;
 
         double wallNow = Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
         float wallDt = _lastDrawWall > 0 ? Math.Clamp((float)(wallNow - _lastDrawWall), 0.001f, 0.05f) : 0.016f;
+        // Match the old 60 Hz response at any display refresh rate.
+        _height = Instant || _lastDrawWall == 0 || MathF.Abs(ground - _height) > 2.5f
+            ? ground : _height + (ground - _height) * (1f - MathF.Pow(0.65f, wallDt * 60f));
         _lastDrawWall = wallNow;
 
         float targetCam = s.Connected && s.Trailers.Length > 0 ? 1f : 0f;
@@ -222,7 +228,7 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
         float pitch = _camera.PitchDegrees * MathF.PI / 180f;
         _sin = MathF.Sin(pitch); _cos = MathF.Cos(pitch);
         _focal = height * _camera.Focal;             // set by the height, so the truck sits at the same place in any window shape
-        _cx = width / 2f; _cy = height * _camera.Center;
+        _cx = width / 2f; _cy = height * _camera.Center; _screenBottom = height;
         g.Clear(Back);
 
         if (s.Connected)
@@ -249,13 +255,13 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
             }
 
             DrawRoadSurfaces(g, width, height);
-            if (_changeShown > 0.02f) DrawLaneBand(g, s);
+            if (_changeShown > 0.02f && !s.TakeOverNow) DrawLaneBand(g, s);
             PrepareFollowedBoundaries(s);
             foreach (var m in _marks) DrawMark(g, m, !s.Engaged && m.LowConfidence);
             DrawIntersectionMarkings(g);
             DrawHorizonFog(g, width, height);
-            if (s.Engaged) DrawAutopilotGuidance(g, s);
-            if (_changeShown > 0.02f) DrawGhost(g, s);
+            if (s.Engaged && !s.TakeOverNow) DrawAutopilotGuidance(g, s);
+            if (_changeShown > 0.02f && !s.TakeOverNow) DrawGhost(g, s);
         }
         // The truck, its trailers and the vehicles around it, farthest from the viewer first so nearer ones cover them.
         var camera = new Vector3(0, -_camera.Back, _camera.Up);
@@ -263,7 +269,7 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
         _vehicleOrder.Add((-1, camera.LengthSquared()));
         if (s.Connected)
         {
-            UpdateTrailerPoses(s);
+            UpdateTrailerPoses(s, wallDt);
             for (int i = 0; i < _trailerPoses.Count; i++)
             {
                 var tp = _trailerPoses[i];
@@ -320,6 +326,8 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
     public void Dispose()
     {
         _sprite?.Dispose();
+        _topFade?.Dispose();
+        _bottomFade?.Dispose();
         _roadPen.Dispose();
         _centerFmt.Dispose();
         _hintFmt.Dispose();
@@ -328,6 +336,26 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
     }
 
     // ---- what to show ---------------------------------------------------------------------------------------
+
+    // Both road markings and traffic belong to the deck at their own position.
+    // A fixed height cut relative to the cab makes traffic disappear on hills.
+    private float RoadLevel(Vector2 pt, float h, out float distanceSquared)
+    {
+        distanceSquared = float.MaxValue;
+        float bestH = _height, nearest = float.MaxValue;
+        for (int k = 0; k < _corridor.Length; k++)
+        {
+            float d = Vector2.DistanceSquared(pt, _corridor[k]);
+            nearest = MathF.Min(nearest, d);
+            if (d >= distanceSquared || MathF.Abs(h - _corridorHeights[k]) >= 5f) continue;
+            distanceSquared = d;
+            bestH = _corridorHeights[k];
+        }
+        // Allow a second deck within one sample, never a distant point up the slope.
+        if (distanceSquared == float.MaxValue) return 0f;
+        if (distanceSquared > nearest && MathF.Sqrt(distanceSquared) > MathF.Sqrt(nearest) + 6f) return 0f;
+        return Math.Clamp((5f - MathF.Abs(h - bestH)) / 1.5f, 0, 1);
+    }
 
     /// <summary>
     /// Rebuilds the list of lane lines to draw. Only what belongs to the road being driven is shown: pieces
@@ -358,6 +386,8 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
             full = wideCity ? 46f : 30f; zero = wideCity ? 66f : 45f;
         }
         else { corridor = [_pos]; corridorHeights = [_height]; full = 90f; zero = 130f; }
+        _corridor = corridor;
+        _corridorHeights = corridorHeights;
 
         var min = new Vector2(float.MaxValue); var max = new Vector2(float.MinValue);
         foreach (var c in corridor) { min = Vector2.Min(min, c); max = Vector2.Max(max, c); }
@@ -366,14 +396,8 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
 
         float PointWeight(Vector2 pt, float h)
         {
-            float bestD = float.MaxValue, bestH = 0;
-            for (int k = 0; k < corridor.Length; k++)
-            {
-                float d = Vector2.DistanceSquared(pt, corridor[k]);
-                if (d < bestD) { bestD = d; bestH = corridorHeights[k]; }
-            }
+            float level = RoadLevel(pt, h, out float bestD);
             float lateral = Math.Clamp((zero - MathF.Sqrt(bestD)) / (zero - full), 0, 1);
-            float level = Math.Clamp((5f - MathF.Abs(h - bestH)) / 1.5f, 0, 1);
             return lateral * level;
         }
 
@@ -430,10 +454,15 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
                     IsCenterDivider = centerDivider, IsMedianEdge = curbSideEdge,
                 });
             int first = ordered[0], last = ordered[^1];
-            // Road outer edges are framed by the luminous sculpted 3D curb when FSD surfaces are active (matching Tesla FSD),
-            // while remaining full-strength gray lines when surfaces are off (e.g. motorways).
-            Line(road.StartOffset(first) - road.Slots[first].Width / 2, road.Slots[first].Offset - road.Slots[first].Width / 2, false, !road.SlotMarked(first), false, curbSideEdge: !road.IsUnpaved);
-            Line(road.StartOffset(last) + road.Slots[last].Width / 2, road.Slots[last].Offset + road.Slots[last].Width / 2, false, !road.SlotMarked(last), false, curbSideEdge: !road.IsUnpaved);
+            // Split motorway carriageways may be separate map items. Use traffic handedness
+            // to pick the inside shoulder, keeping both stripes just inside the pavement.
+            bool split = road.IsHighway && ordered.Count > 1 && !road.IsUnpaved &&
+                ordered.All(k => road.Slots[k].WithItem == road.Slots[first].WithItem && road.SlotMarked(k));
+            bool insideLeft = road.Slots[first].WithItem != road.Road.LeftHandTraffic;
+            float left = road.Slots[first].Width / 2 - (split ? 0.18f : 0);
+            float right = road.Slots[last].Width / 2 - (split ? 0.18f : 0);
+            Line(road.StartOffset(first) - left, road.Slots[first].Offset - left, false, !road.SlotMarked(first), split && insideLeft, !split && !road.IsUnpaved);
+            Line(road.StartOffset(last) + right, road.Slots[last].Offset + right, false, !road.SlotMarked(last), split && !insideLeft, !split && !road.IsUnpaved);
             for (int i = 0; i + 1 < ordered.Count; i++)
             {
                 int a = ordered[i], b = ordered[i + 1];
@@ -444,9 +473,10 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
                 float gapStart = startB - startA - halfA - halfB;
                 if (gapEnd > 0.3f || gapStart > 0.3f)
                 {
-                    bool curbedEdge = !road.IsUnpaved && (gapEnd > MaxCompactMedianGap || gapStart > MaxCompactMedianGap || HasCompactMedianIsland(road, a, b));
-                    Line(startA + halfA, endA + halfA, false, !road.SlotMarked(a), false, curbSideEdge: curbedEdge);
-                    Line(startB - halfB, endB - halfB, false, !road.SlotMarked(b), false, curbSideEdge: curbedEdge);
+                    bool divider = road.Slots[a].WithItem != road.Slots[b].WithItem;
+                    bool curb = !divider && !road.IsUnpaved && (gapEnd > MaxCompactMedianGap || gapStart > MaxCompactMedianGap || HasCompactMedianIsland(road, a, b));
+                    Line(startA + halfA, endA + halfA, false, !road.SlotMarked(a), divider, curb);
+                    Line(startB - halfB, endB - halfB, false, !road.SlotMarked(b), divider, curb);
                 }
                 else
                 {
@@ -598,13 +628,16 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
                 if (PointWeight(area.Points[k], area.Heights[k]) > 0.04f) return true;
             return false;
         }
+        _yardPolys.Clear();
         foreach (var area in map.AreasNear(center.X, center.Y, radius))
         {
             if (!AreaInCorridor(area)) continue;
             if (!_lotSurfaces.TryGetValue(area, out var ls)) _lotSurfaces[area] = ls = BuildLotSurfaceCache(area);
             if (ls.Asphalt != null)
             {
-                if (ls.Asphalt.IsDirt) dirtPolys.Add(ls.Asphalt); else plateAsphaltPolys.Add(ls.Asphalt);
+                if (ls.Asphalt.IsDirt) dirtPolys.Add(ls.Asphalt);
+                else if (area.Prefab != null && map.VisualOf(area.Prefab) == null) _yardPolys.Add(ls.Asphalt);
+                else plateAsphaltPolys.Add(ls.Asphalt);
                 if (ls.CurbRim != null) plateCurbRimPolys.Add(ls.CurbRim);
                 if (ls.CurbGlow != null) plateCurbGlowPolys.Add(ls.CurbGlow);
             }
@@ -767,8 +800,9 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
         if (fadeScale < 0.03f) return;
 
         var baseColor = surf > 0.01f ? Mix(Back, Colors.Asphalt, surf) : Back;
-        var inkColor = surf > 0.01f ? Mix(Line, m.IsCenterDivider ? Colors.CenterLine : Colors.SurfaceLine, surf) : Line;
-        float widthMeters = m.IsCenterDivider && surf > 0.01f ? 0.20f + 0.03f * surf : 0.20f;
+        // Divider geometry alone tells us nothing about the paint color.
+        var inkColor = surf > 0.01f ? Mix(Line, Colors.SurfaceLine, surf) : Line;
+        float widthMeters = m.IsCenterDivider && surf > 0.01f ? 0.16f + 0.02f * surf : 0.16f;
 
         bool checkFollowed = _followedLeft.Length >= 2 && (_followedLeftGrayScale < 0.99f || _followedRightGrayScale < 0.99f) && StripTouchesFollowed(m);
         float along = 0;
@@ -807,6 +841,8 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
         float strength = weight * Visibility(depth);
         if (MathF.Max(ca.Z, cb.Z) < Near || strength < 0.03f || MathF.Abs(ca.X) > MathF.Max(depth, 0) * 1.6f + 40) return;
         if (!ProjectSegment(ca, cb, out var pa, out var pb)) return;
+        if (MathF.Max(pa.X, pb.X) < -5 || MathF.Min(pa.X, pb.X) > 2 * _cx + 5 ||
+            MathF.Max(pa.Y, pb.Y) < -5 || MathF.Min(pa.Y, pb.Y) > _screenBottom + 5) return;
         _roadPen.Color = Mix(baseColor, inkColor, strength);
         _roadPen.Width = Math.Clamp(_focal * widthMeters / MathF.Max(depth, Near), 1f, 7f);
         g.DrawLine(_roadPen, pa, pb);
@@ -816,15 +852,15 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
     /// The outline on screen of a band lying on the ground along a line of points, <paramref name="halfWidth"/>
     /// to either side of it. Null if nothing of it is in view.
     /// </summary>
-    private PointF[]? Ribbon(Vector2[] pts, float[] hs, float halfWidth, float lift)
+    private PointF[]? Ribbon(ReadOnlySpan<Vector2> pts, ReadOnlySpan<float> hs, float halfWidth, float lift)
     {
         if (pts.Length < 2 || hs.Length != pts.Length) return null;
-        var left = new List<PointF>(pts.Length * 2);
-        var right = new List<PointF>(pts.Length);
+        Span<PointF> edges = pts.Length <= 256 ? stackalloc PointF[pts.Length * 2] : new PointF[pts.Length * 2];
+        int count = 0;
         Vector2 lastDir = _fwd;
         for (int i = 0; i < pts.Length; i++)
         {
-            var delta = i + 1 < pts.Length ? pts[i + 1] - pts[i] : pts[i] - pts[i - 1];
+            var delta = pts[Math.Min(i + 1, pts.Length - 1)] - pts[Math.Max(0, i - 1)];
             if (delta.LengthSquared() < 1e-6f)
             {
                 if (i > 0 && (pts[i] - pts[i - 1]).LengthSquared() >= 1e-6f) delta = pts[i] - pts[i - 1];
@@ -838,11 +874,15 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
             var r = ToCamera(ToTruck(pts[i] + n, hs[i] + lift));
             if (!float.IsFinite(l.Z) || !float.IsFinite(r.Z) || l.Z < Near || r.Z < Near) continue;
             if ((l.Z + r.Z) / 2 > Far) break;
-            left.Add(Project(l)); right.Add(Project(r));
+            edges[count] = Project(l);
+            edges[^(count + 1)] = Project(r);
+            count++;
         }
-        if (left.Count < 2) return null;
-        for (int i = right.Count - 1; i >= 0; i--) left.Add(right[i]);
-        return left.ToArray();
+        if (count < 2) return null;
+        var outline = new PointF[count * 2];
+        edges[..count].CopyTo(outline);
+        edges[^count..].CopyTo(outline.AsSpan(count));
+        return outline;
     }
 
     /// <summary>Fills a band outline with a color that is strongest at the bottom of the screen and fades out towards its far end.</summary>
@@ -868,7 +908,7 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
     /// </summary>
     private void PrepareFollowedBoundaries(DriveState s)
     {
-        if (!s.Engaged || s.LanePoints.Length < 2)
+        if (!s.Engaged || s.TakeOverNow || s.LanePoints.Length < 2)
         {
             _followedLeft = _followedRight = [];
             _followedLeftGrayScale = _followedRightGrayScale = 1f;
@@ -968,8 +1008,12 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
         // Fully merged NoA path planner (u >= 0.995)
         if (u >= 0.995f)
         {
-            if (s.PathPoints.Length > 3 && Ribbon(s.PathPoints[1..], s.PathHeights[1..], 0.36f, 0.03f) is PointF[] outline)
+            if (s.PathPoints.Length > 3 && Ribbon(s.PathPoints.AsSpan(1), s.PathHeights.AsSpan(1), 0.65f, 0.03f) is PointF[] outline)
+            {
+                if (Ribbon(s.PathPoints.AsSpan(1), s.PathHeights.AsSpan(1), 0.76f, 0.025f) is PointF[] halo)
+                    FillFading(g, halo, Blue, 0.20f, 0.42f);
                 FillFading(g, outline, Blue, 1f, 0.55f);
+            }
             if (changing) DrawCrossedDashedLine(g, s, crossedSide, _changeShown);
             return;
         }
@@ -978,7 +1022,7 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
         var laneHs = s.LaneHeights;
         if (lanePts.Length < 2 || laneHs.Length != lanePts.Length)
         {
-            if (s.PathPoints.Length > 3 && Ribbon(s.PathPoints[1..], s.PathHeights[1..], 0.36f, 0.03f) is PointF[] fallback)
+            if (s.PathPoints.Length > 3 && Ribbon(s.PathPoints.AsSpan(1), s.PathHeights.AsSpan(1), 0.65f, 0.03f) is PointF[] fallback)
                 FillFading(g, fallback, Blue, 1f, 0.55f);
             return;
         }
@@ -986,8 +1030,8 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
         int centerIdx = Math.Clamp(s.LaneCenterIndex >= 0 ? s.LaneCenterIndex : 0, 0, lanePts.Length - 1);
         float laneHalf = (s.Lane.Lane?.Width ?? LaneLayout.LaneWidth) / 2f;
         float sep = laneHalf * (1f - u);                              // smoothly glides from ±laneHalf -> 0 (or 0 -> ±laneHalf)
-        float coreHalf = 0.11f + (0.36f - 0.11f) * u * u;             // thickens into the 0.36 m path planner as the two lines fuse
-        float glowAlpha = 0.32f * (1f - u);
+        float coreHalf = 0.105f + (0.65f - 0.105f) * u * u;             // thickens into the 0.65 m path planner as the two lines fuse
+        float glowAlpha = 0.18f * (1f - u);
         bool hasPath = s.PathPoints.Length > 3 && s.PathHeights.Length == s.PathPoints.Length;
 
         // Smoothly pull the rear start of the two lines forward from behind the truck (-15 m) to the truck's nose as u -> 1.
@@ -1034,7 +1078,7 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
                 baseH = hLane + (hPath - hLane) * u;
             }
 
-            var delta = idx + 1 < lanePts.Length ? lanePts[idx + 1] - lanePts[idx] : lanePts[idx] - lanePts[idx - 1];
+            var delta = lanePts[Math.Min(idx + 1, lanePts.Length - 1)] - lanePts[Math.Max(0, idx - 1)];
             if (delta.LengthSquared() < 1e-6f && idx > 0) delta = lanePts[idx] - lanePts[idx - 1];
             var dir = delta.LengthSquared() >= 1e-6f ? Vector2.Normalize(delta) : lastDir;
             lastDir = dir;
@@ -1078,7 +1122,7 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
         Vector2 lastDir = _fwd;
         for (int i = 0; i < pts.Length; i++)
         {
-            var delta = i + 1 < pts.Length ? pts[i + 1] - pts[i] : pts[i] - pts[i - 1];
+            var delta = pts[Math.Min(i + 1, pts.Length - 1)] - pts[Math.Max(0, i - 1)];
             if (delta.LengthSquared() < 1e-6f && i > 0) delta = pts[i] - pts[i - 1];
             var dir = delta.LengthSquared() >= 1e-6f ? Vector2.Normalize(delta) : lastDir;
             lastDir = dir;
@@ -1122,7 +1166,9 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
             runH.Clear();
         }
 
-        float along = 0f;
+        // Reduce the route distance once. Adding tiny steps to a large float S
+        // can round back onto the same dash boundary and drop a whole segment.
+        double along = startS % period;
         for (int i = 0; i + 1 < pts.Length; i++)
         {
             var a = pts[i]; var b = pts[i + 1];
@@ -1132,10 +1178,9 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
             float t = 0f;
             while (t < len - 0.001f)
             {
-                float phase = ((startS + along + t) % period + period) % period;
+                double phase = ((along + t) % period + period) % period;
                 bool painted = phase < dashLen;
-                float step = MathF.Min(len - t, painted ? dashLen - phase : period - phase);
-                if (step < 0.001f) break;
+                float step = MathF.Min(len - t, MathF.Max(0.001f, (float)((painted ? dashLen : period) - phase)));
                 if (painted)
                 {
                     float u0 = t / len, u1 = MathF.Min(1f, (t + step) / len);
@@ -1157,7 +1202,8 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
     /// <summary>During a lane change: the lane the truck is moving into, tinted blue over its whole width.</summary>
     private void DrawLaneBand(Graphics g, DriveState s)
     {
-        if (Ribbon(s.LanePoints, s.LaneHeights, LaneLayout.LaneWidth / 2 - 0.14f, 0.01f) is PointF[] outline) FillFading(g, outline, Colors.LaneBand, 0.85f * _changeShown, 0.6f);
+        float halfWidth = (s.Lane.Lane?.Width ?? LaneLayout.LaneWidth) / 2f;
+        if (Ribbon(s.LanePoints, s.LaneHeights, halfWidth - 0.14f, 0.01f) is PointF[] outline) FillFading(g, outline, Colors.LaneBand, 0.85f * _changeShown, 0.6f);
     }
 
     /// <summary>The truck's footprint on the ground (a rectangle with rounded corners), grown by <paramref name="grow"/> meters.</summary>
@@ -1365,13 +1411,19 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
     private void DrawVehicle(Graphics g, in ShownVehicle v, in (Vector2 Pos, Vector2 Fwd, float Height) pose, Vector3 camera)
     {
         var origin = ToTruck(pose.Pos, pose.Height);
-        if (MathF.Abs(origin.Z) > 6f) return;                                   // on a road above or below
         var c = ToCamera(origin);
         if (c.Z < Near + 8f || c.Z > Far || MathF.Abs(c.X) > c.Z * 1.3f + 12f) return;
-        float strength = Visibility(c.Z);
-        if (strength < 0.04f) return;
+        // Reject entire vehicles before sorting their faces. Include the roof,
+        // trailer overhang and shadow so nearby vehicles enter the view smoothly.
         var model = VehicleModel.Get(v.Kind);
         var scale = model.ScaleFor(v.Length, v.Width, v.Tall);
+        float radius = (model.Length * scale.Y + model.Width * scale.X) * 0.5f + 1;
+        float farDepth = c.Z + radius * _cos;
+        if ((MathF.Abs(c.X) - radius) * _focal > _cx * farDepth ||
+            -(c.Y + radius * _sin + model.Tall * scale.Z * _cos) * _focal > (_screenBottom - _cy) * farDepth ||
+            (c.Y - radius * _sin) * _focal > _cy * farDepth) return;
+        float strength = Visibility(c.Z) * RoadLevel(pose.Pos, pose.Height, out _);
+        if (strength < 0.04f) return;
         var forward = new Vector2(Vector2.Dot(pose.Fwd, _right), Vector2.Dot(pose.Fwd, _fwd));
         var right = new Vector2(forward.Y, -forward.X);
 
@@ -1388,7 +1440,7 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
         if (shadowOk) { using var dark = new SolidBrush(Color.FromArgb((int)(110 * strength * Colors.Shadow), 0, 0, 0)); g.FillPolygon(dark, shadow); }
 
         VehiclePainter.Draw(g, model, origin, forward, scale, camera,
-            p => { var q = ToCamera(p); return q.Z < Near ? null : Project(q); }, v.Blocking, strength, Back, _focal / c.Z > 9f);
+            p => { var q = ToCamera(p); return q.Z < Near ? null : Project(q); }, v.Blocking, strength, Back, v.Blocking || _focal / c.Z > 17f);
     }
 
     /// <summary>
@@ -1396,15 +1448,15 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
     /// directly to the truck's fifth wheel when coupled (eliminating longitudinal speed-frame jitter) and
     /// smoothly filters articulation angle and suspension height bounce.
     /// </summary>
-    private void UpdateTrailerPoses(DriveState s)
+    private void UpdateTrailerPoses(DriveState s, float wallDt)
     {
         if (s.Trailers.Length == 0) { _trailerPoses.Clear(); return; }
         if (_trailerPoses.Count != s.Trailers.Length) _trailerPoses.Clear();
         // Truck's fifth-wheel hook in truck-local (x right, y ahead) coordinates.
         var hook = MathF.Abs(s.TruckHook.Z) > 0.1f ? new Vector2(s.TruckHook.X, -s.TruckHook.Z) : new Vector2(0f, -1.56f);
-        float alphaFwd = Instant ? 1f : 0.25f;
-        float alphaPos = Instant ? 1f : 0.22f;
-        float alphaH = Instant ? 1f : 0.14f;
+        float alphaFwd = Instant ? 1f : 1f - MathF.Pow(1f - 0.25f, wallDt * 60f);
+        float alphaPos = Instant ? 1f : 1f - MathF.Pow(1f - 0.22f, wallDt * 60f);
+        float alphaH = Instant ? 1f : 1f - MathF.Pow(1f - 0.14f, wallDt * 60f);
 
         for (int i = 0; i < s.Trailers.Length; i++)
         {
@@ -1568,13 +1620,45 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
         EnsureHudFonts(sc);
         var huge = _fHuge!; var mid = _fMid!; var small = _fSmall!;
         using var white = new SolidBrush(Colors.Text);
-        using var dim = new SolidBrush(Colors.Dim);
+        using var dim = new SolidBrush(Mix(Colors.Dim, Colors.Text, 0.24f));
 
         if (!s.Connected)
         {
             g.DrawString("Waiting for Euro Truck Simulator 2", mid, white, width / 2f, height * 0.18f, _centerFmt);
             g.DrawString("Start the game with the TruckPilot plugin and load into the truck.", small, dim, width / 2f, height * 0.18f + 30f * sc, _centerFmt);
             return;
+        }
+
+        // Fade the moving scene behind the instruments, including traffic and markings.
+        if (_fadeColor != Back)
+        {
+            _topFade?.Dispose(); _bottomFade?.Dispose();
+            _topFade = _bottomFade = null;
+            _fadeColor = Back;
+        }
+        void FadeEdge(ref Bitmap? strip, int extent, bool top)
+        {
+            if (strip == null || strip.Width != width || strip.Height != extent)
+            {
+                strip?.Dispose();
+                strip = new Bitmap(width, extent, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+                using var buffer = Graphics.FromImage(strip);
+                using var fade = new LinearGradientBrush(new PointF(0, top ? 0 : extent), new PointF(0, top ? extent : 0),
+                    Color.FromArgb(244, Back), Color.FromArgb(0, Back))
+                {
+                    Blend = new Blend { Positions = [0f, 0.5f, 1f], Factors = [0f, 0.11f, 1f] },
+                    WrapMode = WrapMode.TileFlipXY
+                };
+                buffer.FillRectangle(fade, 0, 0, width, extent);
+            }
+            g.DrawImageUnscaled(strip, 0, top ? 0 : height - extent);
+        }
+        bool showHints = ShowKeyHint && !s.Engaged && !s.TakeOverNow;
+        bool showTrafficWarn = !s.Paused && !s.TrafficOk && s.TrafficStatus.Length > 0 && !s.TrafficStatus.Equals("starting", StringComparison.OrdinalIgnoreCase);
+        if (s.NagStage < 2)
+        {
+            FadeEdge(ref _topFade, (int)(184 * sc), true);
+            if (showHints || showTrafficWarn) FadeEdge(ref _bottomFade, (int)((showHints && showTrafficWarn ? 84 : 52) * sc), false);
         }
 
         // Speed, top center; under it what is holding the speed down, if anything
@@ -1649,7 +1733,7 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
         bool nagActive = s.Engaged && s.NagStage > 0;
         bool timedMsg = !s.TakeOverNow && !nagActive && s.MessageAgeSeconds < 6 && s.Message.Length > 0;
         string message = s.TakeOverNow || nagActive ? "" : timedMsg ? s.Message
-            : s.Engaged ? "" : s.CanEngage ? $"TruckPilot available: press {KeyNames.Describe(Settings.Current.KeyFor(BindAction.Engage))}" : s.Paused ? "Paused" : "";
+            : s.Paused ? "Game paused" : !s.Engaged && s.CanEngage ? $"Press {KeyNames.Describe(Settings.Current.KeyFor(BindAction.Engage))} to engage" : "";
         if (message.Length > 0)
         {
             float alpha = 1f;
@@ -1659,8 +1743,10 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
                 else if (s.MessageAgeSeconds > 5.4) alpha = Math.Clamp((float)((6.0 - s.MessageAgeSeconds) / 0.6), 0f, 1f);
             }
             bool warn = s.MessageIsWarning && timedMsg;
-            var size = g.MeasureString(message, mid);
-            float padX = 18f * sc, pillH = 40f * sc, arc = 20f * sc;
+            float padX = 18f * sc, arc = 20f * sc;
+            int maxText = Math.Max(1, width - (int)(4 * padX));
+            var size = g.MeasureString(message, mid, maxText, _centerFmt);
+            float pillH = MathF.Max(40f * sc, size.Height + 12f * sc);
             var box = new RectangleF(width / 2f - size.Width / 2 - padX, 116f * sc, size.Width + 2 * padX, pillH);
             var baseBack = warn ? Color.FromArgb(235, 196, 40, 40) : Colors.MessageBack;
             using var back = new SolidBrush(Color.FromArgb((int)(baseBack.A * alpha), baseBack));
@@ -1671,7 +1757,8 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
             g.FillPath(back, path);
             var baseInk = warn ? Color.White : Colors.MessageText;
             using var messageInk = new SolidBrush(Color.FromArgb((int)(baseInk.A * alpha), baseInk));
-            g.DrawString(message, mid, messageInk, width / 2f, box.Y + (pillH - size.Height) / 2f, _centerFmt);
+            g.DrawString(message, mid, messageInk, new RectangleF((width - maxText) / 2f,
+                box.Y + (pillH - size.Height) / 2f, maxText, pillH), _centerFmt);
         }
 
         // Navigation, top left: the next thing the route does, and the route itself
@@ -1688,21 +1775,20 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
         }
 
         // Only surface traffic problems (e.g. unsupported game version), never normal vehicle counts.
-        bool showTrafficWarn = !s.TrafficOk && s.TrafficStatus.Length > 0 && !s.TrafficStatus.Equals("starting", StringComparison.OrdinalIgnoreCase);
         float bottomY = height - 26f * sc;
-        if (ShowKeyHint)
+        if (showHints)
         {
             var keys = Settings.Current;
             string K(BindAction a) => KeyNames.Describe(keys.KeyFor(a));
-            string hint = width < 820
-                ? $"{K(BindAction.Engage)} on/off  ·  {K(BindAction.SpeedDown)}/{K(BindAction.SpeedUp)} speed  ·  blinker = lane"
-                : $"{K(BindAction.Engage)} on / off    {K(BindAction.SpeedDown)} / {K(BindAction.SpeedUp)} set speed    blinker changes lane    brake or steer to take over";
+            string hint = width < 860 * sc
+                ? $"{K(BindAction.Engage)} on/off  ·  {K(BindAction.SpeedDown)}/{K(BindAction.SpeedUp)} speed  ·  Signal to change lanes"
+                : $"{K(BindAction.Engage)} on/off   ·   {K(BindAction.SpeedDown)} / {K(BindAction.SpeedUp)} set speed   ·   Signal to change lanes   ·   Brake or steer to take over";
             float margin = 64f * sc;
             g.DrawString(hint, small, dim, new RectangleF(margin, bottomY, MathF.Max(100f, width - 2 * margin), 22f * sc), _hintFmt);
         }
         if (showTrafficWarn)
         {
-            float warnY = ShowKeyHint ? bottomY - 22f * sc : bottomY;
+            float warnY = showHints ? bottomY - 22f * sc : bottomY;
             g.DrawString($"Traffic offline: {s.TrafficStatus}", small, dim, 14f * sc, warnY);
         }
     }

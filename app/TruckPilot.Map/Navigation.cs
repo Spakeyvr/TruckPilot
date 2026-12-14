@@ -210,7 +210,25 @@ public sealed class RoutePlan
     public bool Reachable(Lane lane) => float.IsFinite(ToGo[lane.Index]);
 
     /// <summary>Motorway or expressway lane: where Navigate on Autopilot changes lanes by itself (in towns it asks the driver).</summary>
-    public static bool IsHighway(Lane lane) => lane.Road != null && (lane.Slot.Type.Contains("motorway") || lane.Slot.Type.Contains("expressway"));
+    public static bool IsHighway(Lane lane) => lane.Road is { IsHighway: true } &&
+        (lane.Slot.Type.Contains("motorway", StringComparison.OrdinalIgnoreCase) ||
+         lane.Slot.Type.Contains("expressway", StringComparison.OrdinalIgnoreCase));
+
+    // A city road can use an expressway lane template. A junction touching a
+    // local street is not a motorway interchange, even when entered from a ramp.
+    public static bool AllowsNavigation(LaneMap map, Lane lane) => lane.Road != null ? IsHighway(lane)
+        : lane.Prefab is { Semaphores: 0 } p && map.VisualOf(p) is
+            { IsHighway: true, IsDepotOrYard: false, IsRoundabout: false };
+
+    // The keeper extends hundreds of metres ahead. Check each link, including
+    // the outgoing lane, before letting GPS override the straight-on passage.
+    public Lane? MotorwaySuccessor(Lane lane)
+    {
+        if (!AllowsNavigation(Graph.Map, lane)) return null;
+        var next = BestSuccessor(lane);
+        return next != null && AllowsNavigation(Graph.Map, next) ? next : null;
+    }
+
     public bool IsTarget(Lane lane) => _target[lane.Index];
 
     /// <summary>The successor of a lane that is best for the route (no lane change), or null if none leads there.</summary>
@@ -314,13 +332,26 @@ public sealed class RoutePlan
         }
         var dir = SafeDir(a);
         float Heading(Lane l) { var d = SafeDir(l); return MathF.Atan2(dir.X * d.Y - dir.Y * d.X, Vector2.Dot(dir, d)); }
-        int straight = Graph.Next[from].OrderBy(s => MathF.Abs(Heading(lanes[s]))).First();
-        if (straight == chosen) return null;
-        float turn = Heading(lanes[chosen]);                 // positive = to the right (y is south)
+        // A right turn can start with several nearly parallel splines. Measure
+        // the chosen passage to its exit, not just the first few metres.
+        var branch = lanes[chosen];
+        int end = chosen;
+        if (branch.Prefab != null)
+        {
+            for (int i = 0; i < 32; i++)
+            {
+                int next = BestNext(end);
+                if (next < 0 || lanes[next].Prefab != branch.Prefab) break;
+                end = next;
+            }
+        }
+        float turn = Heading(lanes[end]);                 // positive = right (y south)
         string side = turn > 0 ? "right" : "left";
-        bool fromHighway = IsHighway(a) || IsHighway(lanes[straight]) || (a.Road == null && Graph.Prev[from].Any(p => IsHighway(lanes[p])));
-        if (fromHighway) return $"Exit {side}";
-        if (MathF.Abs(turn) > 1.0f) return $"Turn {side}";
+        bool highway = AllowsNavigation(Graph.Map, a) && AllowsNavigation(Graph.Map, branch);
+        if (!highway && MathF.Abs(turn) >= 0.84f) return $"Turn {side}";
+        int straight = Graph.Next[from].MinBy(s => MathF.Abs(Heading(lanes[s])));
+        if (straight == chosen) return null;
+        if (highway) return $"Exit {side}";
         return $"Keep {side}";
     }
 

@@ -255,6 +255,7 @@ internal sealed class WheelFeedback : IDisposable
             double now = _clock.Elapsed.TotalSeconds;
             float dt = (float)Math.Clamp(now - last, 0.001, 0.05);
             last = now;
+            bool readOk = false;
             try
             {
                 if (reader == null)
@@ -345,6 +346,7 @@ internal sealed class WheelFeedback : IDisposable
                 float x = Math.Clamp((state.X - axisMin) / axisSpan * 2f - 1f, -1f, 1f);
                 if (!float.IsNaN(lastX)) velocity += ((x - lastX) / dt - velocity) * (1 - MathF.Exp(-dt / 0.010f));
                 lastX = x;
+                readOk = true;
 
                 bool wanted, calibrated, keep; float targetWheel, slope, offset, speed;
                 lock (_gate)
@@ -395,7 +397,7 @@ internal sealed class WheelFeedback : IDisposable
                         // Keep the non-exclusive reader alive so wheel position and button bindings continue working.
                         ReleaseMotor();
                         motorRetryAt = now + 5;
-                        Status = $"{DeviceName}: motor unavailable ({ex.Message})";
+                        Status = $"{DeviceName}: motor unavailable (0x{ex.HResult:X8}). Retrying in 5 seconds.";
                         Publish(x, velocity, 0, float.NaN, 0, false, false, false, calibrated, slope, offset);
                         continue;
                     }
@@ -445,10 +447,18 @@ internal sealed class WheelFeedback : IDisposable
                 Publish(x, velocity, force, servo.Target, servo.TargetVelocity, true, true, false, calibrated, slope, offset);
                 Status = $"{DeviceName}: turning the wheel";
             }
+            catch (Exception e) when (readOk && motor != null && e.HResult == unchecked((int)0x80040205))
+            {
+                // DIERR_NOTEXCLUSIVEACQUIRED: the effect lost exclusive access.
+                // The separate reader still has steering and takeover buttons.
+                ReleaseMotor();
+                motorRetryAt = now + 5;
+                Status = $"{DeviceName}: lost motor access. Retrying in 5 seconds.";
+            }
             catch (Exception e)
             {
                 // unplugged, taken by another program, or refused: drop everything and look again in a few seconds
-                Status = $"wheel: {e.Message}";
+                Status = $"Wheel disconnected or busy (0x{e.HResult:X8}). Retrying in 3 seconds.";
                 ReleaseMotor();
                 try { reader?.Unacquire(); reader?.Dispose(); } catch (Exception) { }
                 reader = null; velocity = 0; lastX = float.NaN; _buttons = [];

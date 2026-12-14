@@ -24,7 +24,7 @@ internal enum RoadSurfaceMode { OffHighway, Always, Off }
 internal sealed class Settings
 {
     public ThemeChoice Theme { get; set; } = ThemeChoice.System;
-    public RoadSurfaceMode RoadSurfaces { get; set; } = RoadSurfaceMode.OffHighway;
+    public RoadSurfaceMode RoadSurfaces { get; set; } = RoadSurfaceMode.Always;
     public Dictionary<BindAction, Binding> Keys { get; set; } = DefaultKeys();
     public bool NavigationOnStart { get; set; } = true;
     public bool RouteLaneChanges { get; set; } = true;

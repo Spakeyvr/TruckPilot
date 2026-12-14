@@ -27,6 +27,37 @@ internal static class Program
             return args.Contains("--quiet") ? Installer.Uninstall(args.Contains("--remove-settings"), allowElevate: false) : Uninstall();
         // --ui-snapshot <folder> [dark|light]: pictures of every page and setup step (with settings in a scratch folder)
         if (args.Length >= 2 && args[0] == "--ui-snapshot") return UiSnapshot.Run(args[1], args.Length > 2 ? args[2] : "dark");
+        // Inspect every traffic mesh through the driving view's painter, without loading ETS2.
+        if (args.Length >= 2 && args[0] == "--models")
+        {
+            using var sheet = new Bitmap(1200, 900);
+            using var g = Graphics.FromImage(sheet);
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            var palette = args.Contains("light") ? DriveView.Light : DriveView.Dark;
+            g.Clear(palette.Back);
+            using var label = new Font("Segoe UI", 13, GraphicsUnit.Pixel);
+            using var ink = new SolidBrush(palette.Dim);
+            using var shade = new SolidBrush(Color.FromArgb(38, Color.Black));
+            var eye = Vector3.Normalize(new Vector3(1, args.Contains("front") ? 0.78f : -0.78f, 0.54f));
+            var right = Vector3.Normalize(Vector3.Cross(Vector3.UnitZ, eye));
+            var up = Vector3.Cross(eye, right);
+            foreach (var kind in Enum.GetValues<VehicleKind>())
+            {
+                var model = VehicleModel.Get(kind);
+                int x = (int)kind % 3 * 400, y = (int)kind / 3 * 300;
+                float scale = MathF.Min(340 / (model.Length * MathF.Abs(right.Y) + model.Width * MathF.Abs(right.X)),
+                    222 / (model.Length * MathF.Abs(up.Y) + model.Width * MathF.Abs(up.X) + model.Tall * up.Z));
+                PointF Project(Vector3 p) => new(x + 200 + scale * Vector3.Dot(p, right),
+                    y + 145 - scale * Vector3.Dot(p - Vector3.UnitZ * model.Tall / 2, up));
+                float w = model.Width / 2, l = model.Length / 2;
+                g.FillPolygon(shade, [Project(new(-w,-l,0)), Project(new(w,-l,0)), Project(new(w,l,0)), Project(new(-w,l,0))]);
+                VehiclePainter.Draw(g, model, Vector3.Zero, Vector2.UnitY, Vector3.One, eye * 1000,
+                    p => Project(p), args.Contains("red"), 1, palette.Back, true);
+                g.DrawString(kind.ToString(), label, ink, x + 24, y + 264);
+            }
+            sheet.Save(args[1], ImageFormat.Png);
+            return 0;
+        }
         bool tool = args.Length >= 1 && args[0] is "--snapshot" or "--scan" or "--junction-debug" or "--snapshot-live";
         if (!tool) return RunApp(args);
 
@@ -50,6 +81,11 @@ internal static class Program
             };
             var keeper = new LaneKeeper(lanes);
             state.Lane = keeper.Update(state.Position, state.Height, state.Forward, state.Speed, 0.01f);
+            if (!state.Lane.HasLane) state.CanEngage = false;
+            if (args.Contains("PARKED")) { state.Speed = 0; state.SpeedLimit = 0; state.SetSpeed = 0; state.CanEngage = false; }
+            // Mock traffic stays relative to the original lane when the keeper switches to the target.
+            var trafficRoute = keeper.Route;
+            float trafficS = state.Lane.S;
             string mode = args.Length >= 7 ? args[6] : "0";
             if (mode != "0") { keeper.TryEngage(state.Lane); state.Engaged = keeper.Engaged; }
             if (mode is "L" or "R")
@@ -65,6 +101,13 @@ internal static class Program
             state.RouteHeights = keeper.Route?.Heights.ToArray() ?? [];
             state.OnHighway = state.Lane.HasLane && keeper.Route is LaneRoute rHw && rHw.IsHighwayAt(state.Lane.S);
             state.ShowPathPlanner = state.Engaged && state.OnHighway && args.Contains("N") && !args.Contains("LANELINES");
+            if (args.FirstOrDefault(x => x.StartsWith("MANUAL=", StringComparison.Ordinal)) is string turn)
+            {
+                float distance = float.Parse(turn[7..], CultureInfo.InvariantCulture);
+                state.ManualTurnIn = MathF.Abs(distance);
+                state.Maneuver = $"Turn {(distance < 0 ? "left" : "right")} manually in {state.ManualTurnIn:0} m";
+                state.Speed = 0;
+            }
             Autopilot.FillPath(state, keeper);
             if (args.Any(a => a == "N")) { state.NoaOn = state.ShowPathPlanner; state.Maneuver = "Exit right in 1.2 km"; state.NavStatus = "Route to Dfh, Berlin  ·  47.8 km"; }
             if (args.Any(a => a == "TAKEOVER")) { state.Engaged = false; state.TakeOverNow = true; state.TakeOverReason = "Turn left ahead — steer manually"; }
@@ -72,12 +115,12 @@ internal static class Program
             if (args.Any(a => a == "NAG2")) state.NagStage = 2;
             if (args.Any(a => a == "NAG3")) state.NagStage = 3;
             if (args.Any(a => a == "NAG3RED")) { state.NagStage = 3; state.NagRed = true; }
-            if (args.Length >= 8 && args[7] == "T" && keeper.Route is LaneRoute route)
+            if (args.Length >= 8 && args[7] == "T" && trafficRoute is LaneRoute route)
             {
                 var list = new List<ShownVehicle>();
                 void Put(VehicleKind kind, float ahead, float lanes, bool blocking = false, bool oncoming = false)
                 {
-                    var (p, d, height) = route.Sample(state.Lane.S + ahead);
+                    var (p, d, height) = route.Sample(trafficS + ahead);
                     list.Add(new ShownVehicle(p + new Vector2(-d.Y, d.X) * (lanes * LaneLayout.LaneWidth), height, oncoming ? -d : d, kind, Blocking: blocking));
                 }
                 int side = state.Signal;
@@ -111,12 +154,31 @@ internal static class Program
                 && float.TryParse(sbArg["SBLEND=".Length..], CultureInfo.InvariantCulture, out float sbv) ? sbv : null;
             RoadSurfaceMode? surfOverride = args.FirstOrDefault(a => a.StartsWith("SURFACES=", StringComparison.OrdinalIgnoreCase)) is string sArg
                 && Enum.TryParse<RoadSurfaceMode>(sArg["SURFACES=".Length..], ignoreCase: true, out var sm) && Enum.IsDefined(sm) ? sm : null;
-            using var bmp = new Bitmap(1280, 720, PixelFormat.Format24bppRgb);
+            bool bench = args.Contains("BENCH");
+            using var bmp = new Bitmap(1280, 720, PixelFormat.Format32bppPArgb);
             using (var g = Graphics.FromImage(bmp))
             using (var view = new DriveView(lanes) { Instant = true, OverridePathBlend = blendOverride, OverrideSurfaceBlend = surfBlendOverride, OverrideRoadSurfaceMode = surfOverride, Colors = args.Contains("light") ? DriveView.Light : DriveView.Dark })
             {
                 view.Draw(g, bmp.Width, bmp.Height, state);
                 if (args.Contains("DEBUG")) Console.WriteLine(view.Debug);
+                if (bench)
+                {
+                    view.Instant = false;
+                    var start = state.Position;
+                    var samples = new double[180];
+                    for (int i = -20; i < samples.Length; i++)
+                    {
+                        state.Position = start + state.Forward * (i * 0.25f);
+                        long t = System.Diagnostics.Stopwatch.GetTimestamp();
+                        view.Draw(g, bmp.Width, bmp.Height, state);
+                        if (i >= 0) samples[i] = System.Diagnostics.Stopwatch.GetElapsedTime(t).TotalMilliseconds;
+                    }
+                    Array.Sort(samples);
+                    Console.WriteLine(FormattableString.Invariant($"Render ms median {samples[90]:F2}, p95 {samples[171]:F2}, max {samples[^1]:F2}"));
+                    state.Position = start;
+                    view.Instant = true;
+                    view.Draw(g, bmp.Width, bmp.Height, state);
+                }
             }
             bmp.Save(args[1], ImageFormat.Png);
             return 0;
@@ -126,8 +188,8 @@ internal static class Program
         // for each picture, how much of the road is drawn (pictures with little road are saved for a look).
         if (args.Length >= 3 && args[0] == "--scan")
         {
-            var lines = File.ReadAllLines(args[1]);
-            var head = lines[0].Split(',');
+            using var log = new TruckPilot.Core.DriveCsv(args[1]);
+            var head = log.Header;
             int Col(string n) => Array.IndexOf(head, n);
             int ct = Col("t"), cx = Col("x"), cy = Col("y"), cz = Col("z"), ch = Col("heading_unit"), cv = Col("speed_ms");
             double every = args.Length > 3 ? double.Parse(args[3], CultureInfo.InvariantCulture) : 1.0, next = 0;
@@ -135,9 +197,8 @@ internal static class Program
             using var view = new DriveView(lanes);
             using var bmp = new Bitmap(640, 360, PixelFormat.Format24bppRgb);
             Directory.CreateDirectory(args[2]);
-            foreach (var line in lines.Skip(1))
+            foreach (var f in log.Rows())
             {
-                var f = line.Split(',');
                 float G(int i) => float.Parse(f[i], CultureInfo.InvariantCulture);
                 if (G(ct) < next) continue;
                 next = G(ct) + every;
@@ -191,7 +252,8 @@ internal static class Program
             var state = watcher.Snapshot();
             Console.WriteLine($"connected {state.Connected}, lane {state.Lane.HasLane}, {state.TrafficStatus}, position {state.Position.X:0.0} {state.Position.Y:0.0}, {state.Trailers.Length} trailer(s)");
             foreach (var t in state.Trailers) Console.WriteLine($"  trailer {t.Shape}");
-            using var bmp = new Bitmap(1280, 720, PixelFormat.Format24bppRgb);
+            bool bench = args.Contains("BENCH");
+            using var bmp = new Bitmap(1280, 720, PixelFormat.Format32bppPArgb);
             using (var g = Graphics.FromImage(bmp))
             using (var view = new DriveView(lanes) { Instant = true }) view.Draw(g, bmp.Width, bmp.Height, state);
             bmp.Save(args[1], ImageFormat.Png);

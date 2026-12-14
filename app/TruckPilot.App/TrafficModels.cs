@@ -29,7 +29,7 @@ internal sealed class ModelPart
 {
     public readonly List<ModelFace> Faces = new();
     public readonly List<ModelFace> Decals = new();     // windows and lamps painted onto the faces
-    public int Layer;                                   // 0 = wheel, 1 = lower body or chassis, 2 = what stands on it
+    public int Layer;                                   // 0 = wheel, 1 = lower body or chassis, 2 = cabin or cargo, 3 = roof fittings
     public int Side;                                    // wheels: -1 = left, +1 = right
     public Vector3 Center;
 }
@@ -99,17 +99,41 @@ internal sealed class VehicleModel
 
     /// <summary>A side profile (y ahead, z up; must bulge outward everywhere) pushed out sideways between x0 and x1.</summary>
     private ModelPart Prism(int layer, Tone tone, float x0, float x1, params (float Y, float Z)[] profile)
+        => Profile(layer, tone, x0, x1, 0, profile);
+
+    // Narrow the horizontal faces and inset the side profile to form a continuous shoulder.
+    private ModelPart Shell(int layer, float width, float bevel, params (float Y, float Z)[] profile)
+        => Profile(layer, Tone.Body, -width, width, bevel, profile);
+
+    private ModelPart Profile(int layer, Tone tone, float x0, float x1, float bevel, (float Y, float Z)[] profile)
     {
-        var faces = new List<(Tone, Vector3[])>
+        var faces = new List<(Tone, Vector3[])>();
+        float y0 = profile.Min(p => p.Y), y1 = profile.Max(p => p.Y);
+        float z0 = profile.Min(p => p.Z), z1 = profile.Max(p => p.Z);
+        Vector3[] Ring(float x, float inset) => profile.Select(p => inset == 0 ? new Vector3(x, p.Y, p.Z) : new Vector3(x,
+            p.Y + inset * (y0 + y1 - 2 * p.Y) / (y1 - y0),
+            p.Z + inset * (z0 + z1 - 2 * p.Z) / (z1 - z0))).ToArray();
+        void Join(Vector3[] a, Vector3[] b)
         {
-            (tone, profile.Select(p => new Vector3(x0, p.Y, p.Z)).ToArray()),
-            (tone, profile.Select(p => new Vector3(x1, p.Y, p.Z)).ToArray()),
-        };
-        for (int i = 0; i < profile.Length; i++)
-        {
-            var a = profile[i]; var b = profile[(i + 1) % profile.Length];
-            faces.Add((tone, [new Vector3(x0, a.Y, a.Z), new Vector3(x1, a.Y, a.Z), new Vector3(x1, b.Y, b.Z), new Vector3(x0, b.Y, b.Z)]));
+            for (int i = 0; i < profile.Length; i++)
+            {
+                int j = (i + 1) % profile.Length;
+                faces.Add((tone, [a[i], b[i], b[j], a[j]]));
+            }
         }
+        var left = Ring(x0, bevel);
+        var right = Ring(x1, bevel);
+        faces.Add((tone, left));
+        faces.Add((tone, right));
+        if (bevel > 0)
+        {
+            var innerL = Ring(x0 + bevel, 0);
+            var innerR = Ring(x1 - bevel, 0);
+            Join(left, innerL);
+            Join(innerL, innerR);
+            Join(innerR, right);
+        }
+        else Join(left, right);
         return Solid(layer, faces.ToArray());
     }
 
@@ -121,13 +145,31 @@ internal sealed class VehicleModel
     {
         Vector3 B(float sx, float y) => new(sx * bottomHalfWidth, y, z0);
         Vector3 T(float sx, float y) => new(sx * topHalfWidth, y, z1);
-        return Solid(2,
+        var cabin = Solid(2,
             (Tone.Body, [T(-1, topRear), T(1, topRear), T(1, topFront), T(-1, topFront)]),
             (Tone.Body, [B(-1, bottomRear), B(1, bottomRear), B(1, bottomFront), B(-1, bottomFront)]),
-            (Tone.Glass, [B(-1, bottomRear), B(1, bottomRear), T(1, topRear), T(-1, topRear)]),
-            (Tone.Glass, [B(-1, bottomFront), B(1, bottomFront), T(1, topFront), T(-1, topFront)]),
-            (Tone.Glass, [B(-1, bottomRear), B(-1, bottomFront), T(-1, topFront), T(-1, topRear)]),
-            (Tone.Glass, [B(1, bottomRear), B(1, bottomFront), T(1, topFront), T(1, topRear)]));
+            (Tone.Body, [B(-1, bottomRear), B(1, bottomRear), T(1, topRear), T(-1, topRear)]),
+            (Tone.Body, [B(-1, bottomFront), B(1, bottomFront), T(1, topFront), T(-1, topFront)]),
+            (Tone.Body, [B(-1, bottomRear), B(-1, bottomFront), T(-1, topFront), T(-1, topRear)]),
+            (Tone.Body, [B(1, bottomRear), B(1, bottomFront), T(1, topFront), T(1, topRear)]));
+        foreach (int side in new[] { -1, 1 })
+        {
+            Vector3 Window(float t, float h) => Vector3.Lerp(
+                B(side, bottomRear + t * (bottomFront - bottomRear)),
+                T(side, topRear + t * (topFront - topRear)), h);
+            Decal(cabin, Tone.Glass, Window(0.055f, 0.06f), Window(0.49f, 0.06f),
+                Window(0.47f, 0.89f), Window(0.10f, 0.89f));
+            Decal(cabin, Tone.Glass, Window(0.53f, 0.06f), Window(0.965f, 0.06f),
+                Window(0.94f, 0.89f), Window(0.53f, 0.89f));
+        }
+        void Windscreen(float bottom, float top)
+        {
+            Vector3 P(float x, float h) => Vector3.Lerp(B(x, bottom), T(x, top), h);
+            Decal(cabin, Tone.Glass, P(-0.91f, 0.06f), P(0.91f, 0.06f), P(0.89f, 0.91f), P(-0.89f, 0.91f));
+        }
+        Windscreen(bottomRear, topRear);
+        Windscreen(bottomFront, topFront);
+        return cabin;
     }
 
     /// <summary>Something painted onto a part: a window, a lamp. Lifted off the surface a little so it stays on top.</summary>
@@ -161,14 +203,18 @@ internal sealed class VehicleModel
 
     private void Wheels(float y, float radius, float xInner, float xOuter)
     {
-        const int n = 10;
+        const int n = 16;
         foreach (int side in (ReadOnlySpan<int>)[-1, 1])
         {
             var profile = new (float, float)[n];
             for (int i = 0; i < n; i++) profile[i] = (y + radius * MathF.Cos(i * MathF.Tau / n), radius + radius * MathF.Sin(i * MathF.Tau / n));
             var part = Prism(0, Tone.Tire, side * xInner, side * xOuter, profile);
             part.Side = side;
-            Decal(part, Tone.Rim, profile.Select(p => new Vector3(side * xOuter, y + (p.Item1 - y) * 0.56f, radius + (p.Item2 - radius) * 0.56f)).ToArray());
+            void Disc(Tone tone, float size) => Decal(part, tone, profile.Select(p =>
+                new Vector3(side * xOuter, y + (p.Item1 - y) * size, radius + (p.Item2 - radius) * size)).ToArray());
+            Disc(Tone.Rim, 0.66f);
+            Disc(Tone.Trim, 0.44f);
+            Disc(Tone.Rim, 0.21f);
         }
     }
 
@@ -201,6 +247,7 @@ internal sealed class VehicleModel
                 {
                     float floor = MathF.Max(t.Deck, top);
                     var body = m.Box(2, Tone.Body, t.HalfWidth, t.Rear, t.Front, floor, t.Tall);
+                    if (t.Tall > floor + 0.6f) Doors(body, t.Rear, t.HalfWidth, floor, t.Tall);
                     AcrossPair(body, Tone.TailLight, t.Rear, 0.65f, 1.1f, floor + 0.05f, floor + 0.3f);
                     break;
                 }
@@ -255,6 +302,23 @@ internal sealed class VehicleModel
         }
     }
 
+    private static void Bumpers(ModelPart body, float end, float bottom, float width)
+    {
+        AcrossPair(body, Tone.Trim, -end, 0, width, bottom, bottom + 0.11f);
+        AcrossPair(body, Tone.Trim, -end, 0, 0.24f, bottom + 0.15f, bottom + 0.26f);
+        AcrossPair(body, Tone.Trim, end, 0, width * 0.74f, bottom + 0.02f, bottom + 0.14f);
+    }
+
+    private static void Doors(ModelPart body, float rear, float width, float bottom, float top)
+    {
+        AcrossPair(body, Tone.Trim, rear, 0, 0.022f, bottom, top);
+        AcrossPair(body, Tone.Trim, rear, 0, width, bottom, bottom + 0.08f);
+        AcrossPair(body, Tone.Trim, rear, 0, width, top - 0.06f, top);
+        AcrossPair(body, Tone.Trim, rear, 0.06f, 0.25f, bottom + 0.41f, bottom + 0.49f);
+        if (width > 1)
+            AcrossPair(body, Tone.Trim, rear, 0.43f, 0.47f, bottom + 0.08f, top - 0.06f);
+    }
+
     private static VehicleModel Build(VehicleKind kind)
     {
         var m = new VehicleModel();
@@ -262,89 +326,118 @@ internal sealed class VehicleModel
         {
             case VehicleKind.Sedan:
             {
-                var body = m.Prism(1, Tone.Body, -0.92f, 0.92f, (-2.35f, 0.28f), (-2.35f, 0.74f), (-2.18f, 0.94f), (0.80f, 0.97f), (2.15f, 0.76f), (2.35f, 0.58f), (2.35f, 0.28f));
-                m.Cabin(0.86f, -1.72f, 0.92f, 0.95f, 0.70f, -0.95f, 0.10f, 1.44f);
-                AcrossPair(body, Tone.TailLight, -2.35f, 0.42f, 0.88f, 0.60f, 0.72f);
-                AcrossPair(body, Tone.HeadLight, 2.35f, 0.50f, 0.88f, 0.45f, 0.56f);
+                var body = m.Shell(1, 0.92f, 0.095f, (-2.35f, 0.28f), (-2.35f, 0.74f), (-2.18f, 0.94f), (0.80f, 0.97f), (2.15f, 0.76f), (2.35f, 0.58f), (2.35f, 0.28f));
+                var cabin = m.Cabin(0.86f, -1.82f, 0.92f, 0.95f, 0.70f, -0.90f, 0.15f, 1.44f);
+                Decal(cabin, Tone.Glass, new(-0.57f,-0.79f,1.44f), new(0.57f,-0.79f,1.44f),
+                    new(0.57f,0.06f,1.44f), new(-0.57f,0.06f,1.44f));
+                Bumpers(body, 2.35f, 0.28f, 0.8f);
+                AcrossPair(body, Tone.TailLight, -2.35f, 0.42f, 0.81f, 0.60f, 0.72f);
+                AcrossPair(body, Tone.HeadLight, 2.35f, 0.50f, 0.81f, 0.45f, 0.56f);
                 m.Wheels(1.42f, 0.33f, 0.66f, 0.94f); m.Wheels(-1.42f, 0.33f, 0.66f, 0.94f);
                 break;
             }
             case VehicleKind.Hatchback:
             {
-                var body = m.Prism(1, Tone.Body, -0.90f, 0.90f, (-2.08f, 0.28f), (-2.08f, 0.80f), (-1.98f, 0.95f), (0.72f, 0.97f), (1.92f, 0.76f), (2.08f, 0.58f), (2.08f, 0.28f));
-                m.Cabin(0.85f, -1.98f, 0.84f, 0.95f, 0.70f, -1.52f, 0.05f, 1.47f);
-                AcrossPair(body, Tone.TailLight, -2.08f, 0.45f, 0.86f, 0.64f, 0.78f);
-                AcrossPair(body, Tone.HeadLight, 2.08f, 0.48f, 0.86f, 0.45f, 0.56f);
+                var body = m.Shell(1, 0.90f, 0.095f, (-2.08f, 0.28f), (-2.08f, 0.80f), (-1.98f, 0.95f), (0.72f, 0.97f), (1.92f, 0.76f), (2.08f, 0.58f), (2.08f, 0.28f));
+                m.Cabin(0.85f, -1.98f, 0.84f, 0.95f, 0.70f, -1.66f, 0.05f, 1.47f);
+                m.Box(3, Tone.Body, 0.69f, -1.84f, -1.55f, 1.44f, 1.49f);
+                Bumpers(body, 2.08f, 0.28f, 0.8f);
+                AcrossPair(body, Tone.TailLight, -2.08f, 0.45f, 0.79f, 0.64f, 0.78f);
+                AcrossPair(body, Tone.HeadLight, 2.08f, 0.48f, 0.79f, 0.45f, 0.56f);
                 m.Wheels(1.28f, 0.32f, 0.64f, 0.92f); m.Wheels(-1.28f, 0.32f, 0.64f, 0.92f);
                 break;
             }
             case VehicleKind.Suv:
             {
-                var body = m.Prism(1, Tone.Body, -0.97f, 0.97f, (-2.40f, 0.32f), (-2.40f, 0.95f), (-2.30f, 1.10f), (0.95f, 1.12f), (2.20f, 0.92f), (2.40f, 0.70f), (2.40f, 0.32f));
+                var body = m.Shell(1, 0.97f, 0.095f, (-2.40f, 0.32f), (-2.40f, 0.95f), (-2.30f, 1.10f), (0.95f, 1.12f), (2.20f, 0.92f), (2.40f, 0.70f), (2.40f, 0.32f));
                 m.Cabin(0.92f, -2.30f, 1.02f, 1.10f, 0.78f, -1.95f, 0.15f, 1.74f);
-                AcrossPair(body, Tone.TailLight, -2.40f, 0.50f, 0.93f, 0.76f, 0.92f);
-                AcrossPair(body, Tone.HeadLight, 2.40f, 0.52f, 0.93f, 0.52f, 0.66f);
+                foreach (float x in new[] { -0.65f, 0.65f })
+                    m.Prism(3, Tone.Trim, x - 0.035f, x + 0.035f, (-1.88f, 1.74f), (-1.74f, 1.81f), (-0.10f, 1.81f), (0.03f, 1.74f));
+                Bumpers(body, 2.4f, 0.32f, 0.8f);
+                AcrossPair(body, Tone.TailLight, -2.40f, 0.50f, 0.86f, 0.76f, 0.92f);
+                AcrossPair(body, Tone.HeadLight, 2.40f, 0.52f, 0.86f, 0.52f, 0.66f);
                 m.Wheels(1.45f, 0.38f, 0.68f, 0.99f); m.Wheels(-1.45f, 0.38f, 0.68f, 0.99f);
                 break;
             }
             case VehicleKind.Pickup:
             {
-                var body = m.Prism(1, Tone.Body, -1.0f, 1.0f, (-2.80f, 0.36f), (-2.80f, 1.08f), (-2.75f, 1.12f), (1.30f, 1.14f), (2.55f, 0.98f), (2.80f, 0.74f), (2.80f, 0.36f));
+                var body = m.Shell(1, 1.0f, 0.095f, (-2.80f, 0.36f), (-2.80f, 1.08f), (-2.75f, 1.12f), (1.30f, 1.14f), (2.55f, 0.98f), (2.80f, 0.74f), (2.80f, 0.36f));
                 m.Cabin(0.95f, -0.55f, 1.38f, 1.12f, 0.80f, -0.35f, 0.55f, 1.84f);
+                foreach (float x in new[] { -0.91f, 0.91f })
+                    m.Prism(2, Tone.Body, x - 0.07f, x + 0.07f, (-2.72f, 1.09f), (-2.72f, 1.23f), (-0.62f, 1.23f), (-0.62f, 1.09f));
                 Decal(body, Tone.Trim, new Vector3(-0.84f, -2.66f, 1.121f), new Vector3(0.84f, -2.66f, 1.121f), new Vector3(0.84f, -0.68f, 1.131f), new Vector3(-0.84f, -0.68f, 1.131f));     // the load bed
-                AcrossPair(body, Tone.TailLight, -2.80f, 0.74f, 0.97f, 0.66f, 1.04f);
-                AcrossPair(body, Tone.HeadLight, 2.80f, 0.55f, 0.96f, 0.56f, 0.70f);
+                Bumpers(body, 2.8f, 0.36f, 0.8f);
+                AcrossPair(body, Tone.TailLight, -2.80f, 0.74f, 0.89f, 0.66f, 1.04f);
+                AcrossPair(body, Tone.HeadLight, 2.80f, 0.55f, 0.89f, 0.56f, 0.70f);
                 m.Wheels(1.78f, 0.40f, 0.70f, 1.02f); m.Wheels(-1.72f, 0.40f, 0.70f, 1.02f);
                 break;
             }
             case VehicleKind.Van:
             {
-                var body = m.Prism(1, Tone.Body, -1.02f, 1.02f, (-2.95f, 0.34f), (-2.95f, 2.42f), (-2.85f, 2.50f), (1.85f, 2.50f), (2.55f, 1.45f), (2.95f, 0.80f), (2.95f, 0.34f));
+                var body = m.Shell(1, 1.02f, 0.095f, (-2.95f, 0.34f), (-2.95f, 2.42f), (-2.85f, 2.50f), (1.85f, 2.50f), (2.55f, 1.45f), (2.95f, 0.80f), (2.95f, 0.34f));
+                Doors(body, -2.95f, 0.93f, 0.43f, 2.30f);
+                AcrossPair(body, Tone.Glass, -2.95f, 0.06f, 0.77f, 1.52f, 2.13f);
                 Screen(body, 0.90f, 2.55f, 1.45f, 1.85f, 2.50f);
                 SideWindows(body, 1.02f, (1.20f, 1.48f), (2.42f, 1.48f), (1.98f, 2.18f), (1.20f, 2.18f));
-                AcrossPair(body, Tone.TailLight, -2.95f, 0.78f, 0.99f, 0.90f, 1.45f);
-                AcrossPair(body, Tone.HeadLight, 2.95f, 0.55f, 0.97f, 0.55f, 0.74f);
+                Bumpers(body, 2.95f, 0.34f, 0.8f);
+                AcrossPair(body, Tone.TailLight, -2.95f, 0.78f, 0.91f, 0.90f, 1.45f);
+                AcrossPair(body, Tone.HeadLight, 2.95f, 0.55f, 0.91f, 0.55f, 0.74f);
                 m.Wheels(1.95f, 0.36f, 0.72f, 1.04f); m.Wheels(-1.85f, 0.36f, 0.72f, 1.04f);
                 break;
             }
             case VehicleKind.Bus:
             {
-                var body = m.Prism(1, Tone.Body, -1.27f, 1.27f, (-6.0f, 0.35f), (-6.0f, 3.15f), (-5.85f, 3.30f), (5.30f, 3.30f), (5.85f, 2.90f), (6.0f, 1.90f), (6.0f, 0.35f));
+                var body = m.Shell(1, 1.27f, 0.095f, (-6.0f, 0.35f), (-6.0f, 3.15f), (-5.85f, 3.30f), (5.30f, 3.30f), (5.85f, 2.90f), (6.0f, 1.90f), (6.0f, 0.35f));
                 Screen(body, 1.12f, 6.0f, 1.90f, 5.85f, 2.90f, 0.0f, 1.0f);
-                SideWindows(body, 1.27f, (-5.60f, 1.55f), (5.75f, 1.55f), (5.55f, 2.75f), (-5.60f, 2.75f));
+                for (int i = 0; i < 7; i++)
+                {
+                    float y = -5.60f + 1.62f * i;
+                    SideWindows(body, 1.27f, (y, 1.55f), (y + 1.52f, 1.55f), (y + 1.52f, 2.75f), (y, 2.75f));
+                }
+                m.Box(2, Tone.Trim, 0.82f, -3.1f, -0.4f, 3.30f, 3.44f);
                 AcrossPair(body, Tone.Glass, -6.0f, 0f, 1.05f, 1.90f, 2.80f);
-                AcrossPair(body, Tone.TailLight, -6.0f, 0.90f, 1.22f, 0.80f, 1.30f);
-                AcrossPair(body, Tone.HeadLight, 6.0f, 0.70f, 1.20f, 0.60f, 0.82f);
+                Bumpers(body, 6f, 0.35f, 1.12f);
+                AcrossPair(body, Tone.TailLight, -6.0f, 0.90f, 1.16f, 0.80f, 1.30f);
+                AcrossPair(body, Tone.HeadLight, 6.0f, 0.70f, 1.16f, 0.60f, 0.82f);
                 m.Wheels(3.70f, 0.50f, 0.92f, 1.29f); m.Wheels(-3.30f, 0.50f, 0.92f, 1.29f);
                 break;
             }
             case VehicleKind.Truck:
             {
                 var frame = m.Box(1, Tone.Trim, 1.15f, -2.90f, 1.20f, 0.55f, 1.02f);
-                var cab = m.Prism(2, Tone.Body, -1.25f, 1.25f, (0.50f, 0.95f), (0.50f, 3.45f), (0.90f, 3.72f), (2.30f, 3.72f), (2.75f, 3.25f), (2.97f, 1.95f), (3.0f, 0.55f), (1.75f, 0.55f));
+                foreach (float x in new[] { -1.01f, 1.01f })
+                    m.Prism(1, Tone.Body, x - 0.19f, x + 0.19f, (-1.02f, 0.45f), (-1.02f, 1.16f), (0.42f, 1.16f), (0.42f, 0.45f));
+                var cab = m.Shell(2, 1.25f, 0.095f, (0.50f, 0.95f), (0.50f, 3.45f), (0.90f, 3.72f), (2.30f, 3.72f), (2.75f, 3.25f), (2.97f, 1.95f), (3.0f, 0.55f), (1.75f, 0.55f));
+                m.Box(2, Tone.Trim, 0.55f, -2.15f, -1.15f, 1.02f, 1.16f);
+                AcrossPair(cab, Tone.Trim, 2.99f, 0, 0.78f, 1.06f, 1.77f);
+                AcrossPair(cab, Tone.Trim, 0.50f, 0.72f, 0.81f, 1.40f, 3.15f);
                 Screen(cab, 1.12f, 2.97f, 1.95f, 2.75f, 3.25f, 0.04f, 0.94f);
                 SideWindows(cab, 1.25f, (1.70f, 2.15f), (2.70f, 2.15f), (2.60f, 3.0f), (1.70f, 3.0f));
                 AcrossPair(frame, Tone.TailLight, -2.90f, 0.60f, 1.05f, 0.72f, 0.96f);
-                AcrossPair(cab, Tone.HeadLight, 3.0f, 0.70f, 1.18f, 0.75f, 0.98f);
+                AcrossPair(cab, Tone.HeadLight, 3.0f, 0.70f, 1.14f, 0.75f, 0.98f);
                 m.Wheels(2.0f, 0.52f, 0.80f, 1.27f); m.Wheels(-1.70f, 0.52f, 0.66f, 1.27f);
                 break;
             }
             case VehicleKind.BoxTruck:
             {
                 var frame = m.Box(1, Tone.Trim, 1.10f, -4.50f, 2.60f, 0.55f, 1.05f);
-                var cab = m.Prism(2, Tone.Body, -1.22f, 1.22f, (2.40f, 0.90f), (2.40f, 2.85f), (2.70f, 3.0f), (3.90f, 3.0f), (4.30f, 2.60f), (4.47f, 1.80f), (4.50f, 0.55f), (3.40f, 0.55f));
-                m.Box(2, Tone.Body, 1.25f, -4.50f, 2.25f, 1.05f, 3.70f);
+                var cab = m.Shell(2, 1.22f, 0.095f, (2.40f, 0.90f), (2.40f, 2.85f), (2.70f, 3.0f), (3.90f, 3.0f), (4.30f, 2.60f), (4.47f, 1.80f), (4.50f, 0.55f), (3.40f, 0.55f));
+                var cargo = m.Shell(2, 1.25f, 0.07f, (-4.50f, 1.05f), (-4.50f, 3.70f), (2.25f, 3.70f), (2.25f, 1.05f));
+                Doors(cargo, -4.50f, 1.18f, 1.05f, 3.70f);
+                AcrossPair(cab, Tone.Trim, 4.49f, 0, 0.75f, 1.05f, 1.60f);
                 Screen(cab, 1.08f, 4.47f, 1.80f, 4.30f, 2.60f, 0.04f, 0.96f);
                 SideWindows(cab, 1.22f, (3.20f, 1.85f), (4.22f, 1.85f), (4.12f, 2.55f), (3.20f, 2.55f));
                 AcrossPair(frame, Tone.TailLight, -4.50f, 0.62f, 1.05f, 0.74f, 0.98f);
-                AcrossPair(cab, Tone.HeadLight, 4.50f, 0.68f, 1.15f, 0.72f, 0.94f);
+                AcrossPair(cab, Tone.HeadLight, 4.50f, 0.68f, 1.11f, 0.72f, 0.94f);
                 m.Wheels(3.45f, 0.50f, 0.78f, 1.26f); m.Wheels(-2.60f, 0.50f, 0.66f, 1.26f);
                 break;
             }
             case VehicleKind.Trailer:
             {
                 var frame = m.Box(1, Tone.Trim, 1.15f, -6.80f, -2.30f, 0.60f, 1.15f);
-                m.Box(2, Tone.Body, 1.275f, -6.80f, 6.80f, 1.15f, 4.0f);
+                var cargo = m.Shell(2, 1.275f, 0.07f, (-6.80f, 1.15f), (-6.80f, 4.0f), (6.80f, 4.0f), (6.80f, 1.15f));
+                Doors(cargo, -6.80f, 1.2f, 1.15f, 4.0f);
+                m.Box(1, Tone.Trim, 1.14f, -2.35f, 3.82f, 0.50f, 1.15f);
                 AcrossPair(frame, Tone.TailLight, -6.80f, 0.62f, 1.08f, 0.78f, 1.02f);
                 m.Wheels(-3.20f, 0.50f, 0.70f, 1.29f); m.Wheels(-4.50f, 0.50f, 0.70f, 1.29f); m.Wheels(-5.80f, 0.50f, 0.70f, 1.29f);
                 break;
@@ -361,9 +454,12 @@ internal sealed class VehicleModel
 internal static class VehiclePainter
 {
     private static readonly Vector3 Light = Vector3.Normalize(new Vector3(-0.3f, -0.55f, 0.8f));
-    private static readonly Color Grey = Color.FromArgb(160, 164, 172), Red = Color.FromArgb(236, 62, 56);
+    private static readonly Color Grey = Color.FromArgb(209, 206, 201), Red = Color.FromArgb(236, 62, 56);
     private static readonly List<(ModelPart Part, float Key)> Order = new();       // drawing happens on one thread
     private static Vector3[] Buffer = new Vector3[16];
+    // Faces repeat the same few vertex counts. Reuse the projection arrays on
+    // the drawing thread instead of allocating one per visible face per frame.
+    private static readonly Dictionary<int, PointF[]> Projected = new();
 
     /// <param name="origin">Where the model's origin is, in the viewer's ground coordinates (x right, y ahead, z up).</param>
     /// <param name="forward">The way the vehicle points in those coordinates (unit, x and y).</param>
@@ -381,14 +477,14 @@ internal static class VehiclePainter
             origin.Y + right.Y * p.X * scale.X + forward.Y * p.Y * scale.Y,
             origin.Z + p.Z * scale.Z);
 
-        // Painting order: wheels on the far side, the lower body, wheels on the near side, then what stands on
-        // top; within each of these, farther pieces first.
+        // Draw tire barrels below the chassis. Only the exposed outer sidewall
+        // and hub sit in front of the body, even on a cab-over truck.
         float nearSide = Vector2.Dot(new Vector2(camera.X - origin.X, camera.Y - origin.Y), right);
         Order.Clear();
         foreach (var part in model.Parts)
         {
             if (part.Layer == 0 && !detail) continue;
-            int group = part.Layer == 0 ? (part.Side * nearSide > 0 ? 2 : 0) : part.Layer == 1 ? 1 : 3;
+            int group = part.Layer;
             Order.Add((part, group * 1e7f - Vector3.DistanceSquared(Place(part.Center), camera)));
         }
         Order.Sort(static (a, b) => a.Key.CompareTo(b.Key));
@@ -397,8 +493,23 @@ internal static class VehiclePainter
         using var pen = new Pen(Color.Black, 1f) { LineJoin = System.Drawing.Drawing2D.LineJoin.Round };
         foreach (var (part, _) in Order)
         {
-            foreach (var face in part.Faces) Fill(face, true);
-            if (detail) foreach (var face in part.Decals) Fill(face, false);
+            for (int i = 0; i < part.Faces.Count; i++)
+            {
+                if (part.Layer == 0 && i == 1) continue; // outer caps painted last
+                Fill(part.Faces[i], true);
+            }
+            if (part.Layer != 0)
+                foreach (var face in part.Decals)
+                    if (detail || face.Tone is Tone.Glass or Tone.TailLight) Fill(face, false);
+        }
+        if (detail)
+        {
+            foreach (var part in model.Parts)
+            {
+                if (part.Layer != 0 || part.Side * nearSide <= 0) continue;
+                Fill(part.Faces[1], true); // outer cap of the tire
+                foreach (var face in part.Decals) Fill(face, false);
+            }
         }
 
         void Fill(ModelFace face, bool seal)
@@ -408,7 +519,8 @@ internal static class VehiclePainter
             for (int i = 0; i < c.Length; i++) Buffer[i] = Place(c[i]);
             var n = Vector3.Cross(Buffer[1] - Buffer[0], Buffer[2] - Buffer[0]);
             if (Vector3.Dot(n, camera - Buffer[0]) <= 0) return;                 // facing away
-            var pts = new PointF[c.Length];
+            if (!Projected.TryGetValue(c.Length, out var pts))
+                Projected[c.Length] = pts = new PointF[c.Length];
             for (int i = 0; i < c.Length; i++)
             {
                 if (toScreen(Buffer[i]) is not PointF p) return;
@@ -421,9 +533,9 @@ internal static class VehiclePainter
                 Tone.Body => Scale(paint, shade),
                 Tone.Glass => Scale(red ? Color.FromArgb(120, 34, 32) : Color.FromArgb(78, 82, 92), 0.6f + 0.4f * shade),
                 Tone.Tire => Scale(Color.FromArgb(40, 41, 45), 0.7f + 0.3f * shade),
-                Tone.Rim => Color.FromArgb(104, 108, 116),
+                Tone.Rim => Color.FromArgb(132, 138, 150),
                 Tone.Trim => Scale(red ? Color.FromArgb(150, 44, 40) : Color.FromArgb(96, 100, 108), shade),
-                Tone.TailLight => Color.FromArgb(214, 44, 44),
+                Tone.TailLight => red ? Color.FromArgb(255, 108, 88) : Color.FromArgb(214, 44, 44),
                 _ => Color.FromArgb(226, 230, 236),
             };
             if (strength < 0.995f)

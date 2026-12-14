@@ -69,16 +69,15 @@ internal static class Program
             {
                 // angle-replay <autopilot csv>: the truck's angle to its lane along a recorded drive, as recorded and as worked out now
                 var lanes = LiveCommand.LoadLanes(gameDir);
-                var lines = File.ReadAllLines(args[1]);
-                var head = lines[0].Split(',');
+                using var log = new TruckPilot.Core.DriveCsv(args[1]);
+                var head = log.Header;
                 int Col(string n) => Array.IndexOf(head, n);
                 int cx = Col("x"), cy = Col("y"), cz = Col("z"), ch = Col("heading_unit"), ce = Col("engaged"), ca = Col("angle_deg"), cc = Col("curvature");
                 TruckPilot.Core.LaneRoute? route = null;
                 var oldA = new List<float>(); var newA = new List<float>();
                 double oldJ = 0, newJ = 0; int n = 0;
-                foreach (var line in lines.Skip(1))
+                foreach (var f in log.Rows())
                 {
-                    var f = line.Split(',');
                     float G(int i) => float.Parse(f[i], System.Globalization.CultureInfo.InvariantCulture);
                     if (f[ce] != "1" || MathF.Abs(G(cc)) < 0.002f) { oldA.Clear(); newA.Clear(); continue; }
                     float hd = G(ch) * 2 * MathF.PI;
@@ -112,14 +111,13 @@ internal static class Program
                 var lanes = LiveCommand.LoadLanes(gameDir);
                 float set = (args.Length > 2 ? float.Parse(args[2], System.Globalization.CultureInfo.InvariantCulture) : 90f) / 3.6f;
                 var keeper = new TruckPilot.Core.SpeedKeeper { SetSpeed = set };
-                var lines = File.ReadAllLines(args[1]);
-                var head = lines[0].Split(',');
+                using var log = new TruckPilot.Core.DriveCsv(args[1]);
+                var head = log.Header;
                 int Col(string n) => Array.IndexOf(head, n);
                 int cx = Col("x"), cy = Col("y"), cz = Col("z"), ch = Col("heading_unit"), cv = Col("speed_ms"), ct = Col("t"), ce = Col("engaged"), cg = Col("target_kmh");
                 double next = 0; int limited = 0, total = 0;
-                foreach (var line in lines.Skip(1))
+                foreach (var f in log.Rows())
                 {
-                    var f = line.Split(',');
                     float G(int i) => float.Parse(f[i], System.Globalization.CultureInfo.InvariantCulture);
                     if (G(ct) < next) continue;
                     next = G(ct) + 1.0;

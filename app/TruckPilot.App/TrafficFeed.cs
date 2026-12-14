@@ -19,7 +19,10 @@ internal sealed class TrafficFeed : IDisposable
     /// <param name="Seq">Monotonic counter incremented on every completed read.</param>
     /// <param name="SimTimeSeconds">Game simulation time (seconds) active when this snapshot was captured.</param>
     public sealed record Snapshot(RoadUser[] Users, ShownVehicle[] Shown, uint[] Ids, long AtMs, bool Ok, string Status,
-        long Seq = 0, double SimTimeSeconds = 0);
+        long Seq = 0, double SimTimeSeconds = 0)
+    {
+        public bool Fresh => Ok && Environment.TickCount64 - AtMs < 500;
+    }
 
     private readonly Thread _thread;
     private readonly AutoResetEvent _wake = new(false);

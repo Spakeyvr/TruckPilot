@@ -26,7 +26,58 @@ internal static class LaneSimCommand
             ("truck turns 30% more than assumed", 0.5f, 0.244f, 0.045f, 0.20f),
             ("slow truck: 120 ms delay, 0.4 s lag", 0.5f, 0.188f, 0.120f, 0.40f),
         };
-        bool ok = true;
+        // The upper deck passes directly under the test point in plan view.
+        // The lower deck is 0.5 m away laterally and carries the actual lead.
+        var crossing = new LaneRoute(lanes, new Lane
+        {
+            Points = [new(0, -20), new(0, 20), new(-20, 20), new(-20, 0), new(20, 0)],
+            Heights = [10, 10, 5, 0, 0]
+        });
+        var car = new RoadUser(new(0, 0.5f), 0, Vector2.UnitX, 10, 4, 2);
+        bool ok = TrafficLogic.Assess(crossing, 85, 0, 15, [car]).LeadIndex == 0
+            && TrafficLogic.Assess(crossing, 85, 0, 15, [car with { Height = 10 }]).LeadIndex == -1
+            && crossing.Project(car.Position, 85, 95, 3, 0) == null;
+        Console.WriteLine($"{(ok ? "PASS" : "FAIL")}  traffic on overlapping decks and projection limits");
+        {
+            // Recorded 2026-12-14. The ger31 city approach uses an expressway
+            // lane template. GPS used to take the right turn through mod_ger_75.
+            static Vector2 Dir(float h) => new(-MathF.Sin(h * MathF.Tau), -MathF.Cos(h * MathF.Tau));
+            Lane At(float x, float y, float z, float h) => lanes.Locate(x, z, Dir(h), y)!.Value.Lane;
+            var approach = At(18349.83f, 38.36f, 20173.57f, 0.6348f);
+            var destLane = At(18310.87f, 49.76f, 20520f, 0.49465f);
+            var graph = new LaneGraph(lanes);
+            var plan = new RoutePlan(graph, new Destination("", "", destLane.Points[0], [destLane.Index], false));
+            var pos = new Vector2(18349.83f, 20173.57f);
+            var advice = plan.Advise(approach, LaneGraph.Along(approach, pos));
+            var junction = plan.BestSuccessor(approach)!;
+            var raw = new LaneRoute(lanes, approach) { Choose = plan.BestSuccessor };
+            var safe = new LaneRoute(lanes, approach) { Choose = plan.MotorwaySuccessor };
+            float at = safe.Track(pos, Dir(0.6348f))!.Value.S;
+            raw.Extend(at, 120);
+            safe.Extend(at, 120);
+            var motorway = At(17639.10f, 45.13f, 19451.89f, 0.50284f);
+            var exit = plan.Advise(motorway, 0);
+            bool localOk = !safe.IsHighwayAt(at) && plan.MotorwaySuccessor(approach) == null
+                && plan.MotorwaySuccessor(junction) == null && advice.Maneuver == "Turn right"
+                && advice.ManeuverIn is > 15 and < 35 && raw.UpcomingIntersectionTurn(at, 50).Found
+                && !safe.UpcomingIntersectionTurn(at, 50).Found
+                && Vector2.Distance(raw.PointAt(at + 55), safe.PointAt(at + 55)) > 15;
+            var split = plan.MotorwaySuccessor(motorway);
+            bool motorwayOk = RoutePlan.IsHighway(motorway) && exit.Maneuver == "Exit right"
+                && split != null && graph.Next[split.Index].Length > 1
+                && plan.MotorwaySuccessor(split) is Lane ramp && ramp == plan.BestSuccessor(split);
+            ok &= localOk && motorwayOk;
+            Console.WriteLine($"{(localOk && motorwayOk ? "PASS" : "FAIL")}  NoA: motorway {exit.Maneuver} ({motorwayOk}), city {advice.Maneuver} in {advice.ManeuverIn:0.0} m ({localOk}), turn detected {raw.UpcomingIntersectionTurn(at, 50).Found}, straight {(!safe.UpcomingIntersectionTurn(at, 50).Found)}");
+        }
+        var target = new LaneRoute(lanes, new Lane { Points = [new(0, 0), new(50, 0)], Heights = [0, 0] });
+        var rearCar = car with { Position = new(-6, 0) };
+        bool overlap = TrafficLogic.OverlapsLaneChange(target, 2, 15, rearCar)
+            && !TrafficLogic.OverlapsLaneChange(target, 2, 15, rearCar with { Height = 8 })
+            && !TrafficLogic.OverlapsLaneChange(target, 2, 15, rearCar with { Position = new(-6, 4) })
+            && TrafficLogic.OverlapsLaneChange(target, 2, 15, car with { Position = new(18, 0), Length = 16 })
+            && !TrafficLogic.OverlapsLaneChange(target, 2, 15, car with { Position = new(18, 0) });
+        ok &= overlap;
+        Console.WriteLine($"{(overlap ? "PASS" : "FAIL")}  lane-change overlap at route start and long trailer clearance");
         LaneKeepSimResult? first = null;
         foreach (var c in cases)
         {
@@ -105,6 +156,67 @@ internal static class LaneSimCommand
             bool brakeOk = brakeTimes.All(float.IsFinite) && spread <= oneFrame;
             ok &= brakeOk;
             Console.WriteLine($"{(brakeOk ? "PASS" : "FAIL")}  brake build-up spread across 30/60/144 fps: {spread * 1000:0} ms (limit {oneFrame * 1000:0} ms)");
+        }
+        {
+            // Same game frames, with extra polling between them. Neither learning nor curve
+            // smoothing should depend on how often the control loop sees a repeated frame.
+            var once = new SpeedKeeper { SetSpeed = 25 };
+            var polled = new SpeedKeeper { SetSpeed = 25 };
+            float delta = 0;
+            for (int i = 0; i < 400; i++)
+            {
+                float v = 12 + i * 0.02f;
+                var route = i < 300 ? null : crossing;
+                var a = once.Update(v, 0.03f, route, 5);
+                var b = polled.Update(v, 0.03f, route, 5);
+                var repeat = polled.Update(v, 0, route, 5, speedDt: 0);
+                delta = MathF.Max(delta, MathF.Abs(a.Throttle - b.Throttle));
+                delta = MathF.Max(delta, MathF.Abs(a.Brake - b.Brake));
+                delta = MathF.Max(delta, MathF.Abs(a.Target - repeat.Target));
+            }
+            bool stable = delta < 1e-5f;
+            ok &= stable;
+            Console.WriteLine($"{(stable ? "PASS" : "FAIL")}  duplicate frames preserve pedal learning and curve target (max difference {delta:0.00000})");
+        }
+        {
+            var sk = new SpeedKeeper { SetSpeed = 25 };
+            for (int i = 0; i < 150; i++) sk.Update(10, 0.01f, null, 0);
+            var lift = sk.Update(10, 0, null, 0, throttleOverride: true, speedDt: 0);
+            bool released = lift.Throttle == 0 && lift.Brake == 0;
+            ok &= released;
+            Console.WriteLine($"{(released ? "PASS" : "FAIL")}  driver accelerator immediately releases both assisted pedals");
+        }
+        {
+            var sk = new SpeedKeeper { SetSpeed = 25 };
+            var route = new LaneRoute(lanes, new Lane { Points = [new(0, 0), new(40, 0)], Heights = [0, 0] });
+            var straight = sk.Curves(route, 0, 20);
+            route.Choose = _ => new Lane { Points = [new(40, 0), new(40, 50)], Heights = [0, 0] };
+            route.Extend(0, 80);
+            var turn = sk.Curves(route, 0, 20);
+            bool updated = turn.Here < straight.Here && turn == new SpeedKeeper { SetSpeed = 25 }.Curves(route, 0, 20)
+                && sk.Curves(crossing, 0, 20) == new SpeedKeeper { SetSpeed = 25 }.Curves(crossing, 0, 20);
+            ok &= updated;
+            Console.WriteLine($"{(updated ? "PASS" : "FAIL")}  curve preview updates after route extension and replacement");
+        }
+        {
+            bool smooth = true;
+            foreach (float dt in new[] { 1f / 30, 1f / 60, 0.01f })
+            {
+                var sk = new SpeedKeeper { SetSpeed = 22 };
+                SpeedOutput last = default;
+                for (int i = 0; i < 100; i++) last = sk.Update(0, dt, null, 0, new LeadVehicle(4, 0));
+                smooth &= last.Brake >= 0.34f && last.Throttle == 0;
+                for (int i = 0; i < 100; i++)
+                {
+                    var next = sk.Update(0, dt, null, 0, new LeadVehicle(10, 3));
+                    smooth &= next.Throttle * next.Brake == 0 && last.Brake - next.Brake <= 1.5f * dt + 1e-5f
+                        && next.Throttle - last.Throttle <= dt + 1e-5f;
+                    last = next;
+                }
+                smooth &= last.Throttle > 0 && last.Brake == 0;
+            }
+            ok &= smooth;
+            Console.WriteLine($"{(smooth ? "PASS" : "FAIL")}  stop and go releases brake smoothly before applying throttle");
         }
         {
             // Regression test (B1): with game cruise control active, SpeedKeeper sends no throttle but still brakes for slower traffic.

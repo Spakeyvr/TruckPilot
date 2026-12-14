@@ -55,6 +55,8 @@ internal sealed partial class DriveView
         public IslandWallSpan[]? CustomWalls;
     }
 
+    private readonly List<SurfacePoly> _yardPolys = new();
+
     private sealed class LotSurfaceCache
     {
         public SurfacePoly? CurbGlow;
@@ -110,6 +112,7 @@ internal sealed partial class DriveView
     private readonly Pen _islandRimPen = new(Color.Gray, 1f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
 
     private Bitmap? _overlayBmp;
+    private int[] _fogRow = [], _fogX = [];
     private int _fogW, _fogH;
     private float _fogCy, _fogFocal, _fogPitch, _fogAlpha = -1f;
     private Color _fogBack;
@@ -150,12 +153,7 @@ internal sealed partial class DriveView
     /// </summary>
     private bool IsOffHighwayForSurfaces(DriveState s)
     {
-        if (s.Lane.HasLane)
-        {
-            if (!s.OnHighway) return true;
-            if (s.Lane.Lane?.Road is { IsHighway: false }) return true;
-            return false;
-        }
+        if (s.Lane.HasLane) return !s.OnHighway;
         return !_lastKnownHighway || _noLaneSeconds >= 1.2f || Instant || map.IsInsideLot(s.Position, s.Height, margin: 2f);
     }
 
@@ -163,7 +161,7 @@ internal sealed partial class DriveView
     {
         if (s.Lane.HasLane)
         {
-            _lastKnownHighway = s.OnHighway && !(s.Lane.Lane?.Road is { IsHighway: false });
+            _lastKnownHighway = s.OnHighway;
             _noLaneSeconds = 0f;
         }
         else
@@ -214,9 +212,10 @@ internal sealed partial class DriveView
 
     private static IslandPoly MakeIsland(Vector2[] pts, float[] hs, bool[]? openEdges = null)
     {
-        float area2 = 0f;
+        // Distant map coordinates lose small islands when products are rounded to float.
+        double area2 = 0;
         for (int i = 0, j = pts.Length - 1; i < pts.Length; j = i++)
-            area2 += pts[j].X * pts[i].Y - pts[i].X * pts[j].Y;
+            area2 += (double)pts[j].X * pts[i].Y - (double)pts[i].X * pts[j].Y;
         if (area2 < 0f)
         {
             Array.Reverse(pts);
@@ -253,10 +252,11 @@ internal sealed partial class DriveView
         }
         if (pts.Count < 3) return null;
 
-        float area2 = 0f;
+        // Distant map coordinates lose small islands when products are rounded to float.
+        double area2 = 0;
         for (int i = 0, j = pts.Count - 1; i < pts.Count; j = i++)
-            area2 += pts[j].X * pts[i].Y - pts[i].X * pts[j].Y;
-        if (MathF.Abs(area2) < 0.5f) return null;
+            area2 += (double)pts[j].X * pts[i].Y - (double)pts[i].X * pts[j].Y;
+        if (Math.Abs(area2) < 0.5) return null;
         if (area2 < 0f) { pts.Reverse(); hs.Reverse(); }
         return (pts.ToArray(), hs.ToArray());
     }
@@ -307,7 +307,7 @@ internal sealed partial class DriveView
             const float lotOverlap = 0.04f;
             var asphalt = OffsetClosedPolygon(clean.Pts, clean.Hs, lotOverlap, area.IsUnpaved);
             SurfacePoly? rim = null, glow = null;
-            if (!area.IsUnpaved)
+            if (!area.IsUnpaved && (area.Prefab == null || map.VisualOf(area.Prefab) != null))
             {
                 rim = OffsetClosedPolygon(clean.Pts, clean.Hs, lotOverlap + CurbRimWidth, false);
                 glow = OffsetClosedPolygon(clean.Pts, clean.Hs, lotOverlap + CurbGlowWidth * 0.72f, false);
@@ -959,7 +959,7 @@ internal sealed partial class DriveView
         if (n < 3) return;
         _clipIn.Clear();
         float minZ = float.MaxValue, maxZ = float.MinValue;
-        bool anyLeft = false, anyRight = false;
+        bool anyLeft = false, anyRight = false, anyAbove = false, anyBelow = false;
 
         for (int i = 0; i < n; i++)
         {
@@ -967,11 +967,14 @@ internal sealed partial class DriveView
             _clipIn.Add(c);
             if (c.Z < minZ) minZ = c.Z;
             if (c.Z > maxZ) maxZ = c.Z;
-            float bound = MathF.Max(c.Z, Near) * 1.9f + 45f;
+            float depth = MathF.Max(c.Z, Near);
+            float bound = depth * (_cx + 3) / _focal;
+            if (c.Y * _focal < (_cy + 3) * depth) anyBelow = true;
+            if (-c.Y * _focal < (_screenBottom - _cy + 3) * depth) anyAbove = true;
             if (c.X > -bound) anyLeft = true;
             if (c.X < bound) anyRight = true;
         }
-        if (maxZ < Near || minZ > Far + 25f || !anyLeft || !anyRight) return;
+        if (maxZ < Near || minZ > Far + 25f || !anyLeft || !anyRight || !anyAbove || !anyBelow) return;
 
         AddClippedCameraPoly(path, _clipIn, minZ, maxZ);
     }
@@ -1080,6 +1083,15 @@ internal sealed partial class DriveView
             Collect(plates, _plateCurbPath, lift);
             FillLayer(_curbPath, color);
             FillLayer(_plateCurbPath, color);
+        }
+
+        // A depot footprint describes the yard extent, not a surveyed curb
+        // or a clear route. Leave its interior unmarked and draw roads over it.
+        if (_yardPolys.Count > 0)
+        {
+            ResetWinding(_dirtPath);
+            Collect(_yardPolys, _dirtPath, 0);
+            FillLayer(_dirtPath, Colors.Asphalt);
         }
 
         // 2. Dirt/unpaved roads (flat, no curb).
@@ -1421,8 +1433,8 @@ internal sealed partial class DriveView
         float yHorizon = _cy - _focal * (_sin / MathF.Max(_cos, 0.05f));
         var cNearFade = ToCamera(new Vector3(0, 118f - _camera.Back, 0));
         float yFadeEnd = cNearFade.Z > Near ? Project(cNearFade).Y : height * 0.24f;
-        float fogBottom = Math.Clamp(yFadeEnd, MathF.Max(height * 0.12f, yHorizon + 32f), height * 0.42f);
-        float horizonPos = Math.Clamp(yHorizon / MathF.Max(fogBottom, 1f), 0.06f, 0.65f);
+        float fogBottom = Math.Clamp(yFadeEnd, MathF.Min(height * 0.42f, MathF.Max(height * 0.12f, yHorizon + 32f)), height * 0.42f);
+        float horizonPos = Math.Clamp((yHorizon + height * 0.056f) / MathF.Max(fogBottom, 1f), 0.06f, 0.82f);
 
         bool dirty = _overlayBmp == null || _fogW != width || _fogH != height
             || MathF.Abs(_fogCy - _cy) > 0.5f || MathF.Abs(_fogFocal - _focal) > 0.5f
@@ -1431,69 +1443,53 @@ internal sealed partial class DriveView
 
         if (dirty)
         {
-            _overlayBmp?.Dispose();
-            _overlayBmp = new Bitmap(width, height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
-            using var og = Graphics.FromImage(_overlayBmp);
-            og.Clear(Color.Transparent);
-            og.SmoothingMode = SmoothingMode.AntiAlias;
-
-            int aMax = (int)Math.Clamp(qBlend * 255f, 0, 255);
-            int aMid = (int)Math.Clamp(qBlend * 170f, 0, 255);
-            int aSoft = (int)Math.Clamp(qBlend * 52f, 0, 255);
-
-            // Oversized elliptical spotlight enclosing all four viewport corners so FillPath covers the entire screen
-            // seamlessly with zero Region.Exclude aliasing seam, rasterized once into a cached premultiplied Bitmap.
-            float rx = width * 0.90f;
-            float ry = height * 1.15f;
-            float vcX = width * 0.50f;
-            float vcY = height * 0.68f;
-            using var vigPath = new GraphicsPath();
-            vigPath.AddEllipse(vcX - rx, vcY - ry, rx * 2f, ry * 2f);
-            using var vigBrush = new PathGradientBrush(vigPath)
+            // GDI+ radial gradients and scaled alpha blits stall the UI during
+            // transitions. Cache a full-size premultiplied layer for a direct blit.
+            const System.Drawing.Imaging.PixelFormat format = System.Drawing.Imaging.PixelFormat.Format32bppPArgb;
+            if (_overlayBmp == null || _overlayBmp.Width != width || _overlayBmp.Height != height)
             {
-                CenterPoint = new PointF(vcX, vcY),
-                CenterColor = Color.FromArgb(0, Back),
-                SurroundColors = [Color.FromArgb(aMax, Back)],
-                InterpolationColors = new ColorBlend
+                _overlayBmp?.Dispose();
+                _overlayBmp = new Bitmap(width, height, format);
+                _fogRow = new int[width];
+                _fogX = new int[width];
+                for (int x = 0; x < width; x++)
                 {
-                    // PathGradientBrush positions go 0 = outer boundary -> 1 = center.
-                    Colors =
-                    [
-                        Color.FromArgb(aMax, Back),
-                        Color.FromArgb((int)(qBlend * 242f), Back),
-                        Color.FromArgb((int)(qBlend * 115f), Back),
-                        Color.FromArgb(0, Back),
-                        Color.FromArgb(0, Back),
-                    ],
-                    Positions = [0f, 0.28f, 0.44f, 0.58f, 1f],
-                },
-            };
-            og.FillPath(vigBrush, vigPath);
+                    float dx = ((x + 0.5f) / width - 0.5f) / 0.90f;
+                    _fogX[x] = (int)(dx * dx * 4096);
+                }
+            }
 
-            using var fogBrush = new LinearGradientBrush(new PointF(0, -1f), new PointF(0, fogBottom + 1f), Back, Color.Transparent)
+            static float Smooth(float x)
             {
-                WrapMode = WrapMode.TileFlipXY,
-                InterpolationColors = new ColorBlend
+                x = Math.Clamp(x, 0, 1);
+                return x * x * (3 - 2 * x);
+            }
+
+            Span<int> colors = stackalloc int[256];
+            for (int a = 0; a < colors.Length; a++)
+                colors[a] = (a << 24) | ((Back.R * a + 127) / 255 << 16) |
+                    ((Back.G * a + 127) / 255 << 8) | (Back.B * a + 127) / 255;
+            Span<int> radial = stackalloc int[4096];
+            for (int i = 0; i < radial.Length; i++)
+                radial[i] = (int)(255 * qBlend * Smooth((MathF.Sqrt(i / 4096f) - 0.42f) / 0.32f));
+
+            var bits = _overlayBmp.LockBits(new Rectangle(0, 0, width, height), System.Drawing.Imaging.ImageLockMode.WriteOnly, format);
+            try
+            {
+                for (int y = 0; y < height; y++)
                 {
-                    Colors =
-                    [
-                        Color.FromArgb(aMax, Back),
-                        Color.FromArgb(aMax, Back),
-                        Color.FromArgb(aMid, Back),
-                        Color.FromArgb(aSoft, Back),
-                        Color.FromArgb(0, Back),
-                    ],
-                    Positions =
-                    [
-                        0f,
-                        horizonPos,
-                        horizonPos + (1f - horizonPos) * 0.34f,
-                        horizonPos + (1f - horizonPos) * 0.70f,
-                        1f,
-                    ],
-                },
-            };
-            og.FillRectangle(fogBrush, 0, 0, width, fogBottom);
+                    float dy = ((y + 0.5f) / height - 0.68f) / 1.15f;
+                    int y2 = (int)(dy * dy * 4096);
+                    int mist = (int)(255 * qBlend * Smooth((1 - y / fogBottom) / (1 - horizonPos)));
+                    for (int x = 0; x < width; x++)
+                    {
+                        int edge = radial[_fogX[x] + y2];
+                        _fogRow[x] = colors[mist + (edge * (255 - mist) + 127) / 255];
+                    }
+                    System.Runtime.InteropServices.Marshal.Copy(_fogRow, 0, bits.Scan0 + y * bits.Stride, width);
+                }
+            }
+            finally { _overlayBmp.UnlockBits(bits); }
 
             _fogW = width; _fogH = height; _fogCy = _cy; _fogFocal = _focal;
             _fogPitch = _camera.PitchDegrees; _fogAlpha = qBlend; _fogBack = Back;

@@ -166,6 +166,28 @@ public sealed class LaneMap
             return start;
         }
 
+        // Some one-way exits (especially UK ramps) have different lane offsets at
+        // each junction. Use only a single unambiguous, direction-matched port.
+        float PortOffset(MapNode node, ulong nodeUid, bool atEnd, float nominal)
+        {
+            if (!PrefabsByUid.TryGetValue(node.ForwardItemUid, out var item) &&
+                !PrefabsByUid.TryGetValue(node.BackwardItemUid, out item)) return nominal;
+            int j = Array.IndexOf(item.NodeUids, nodeUid);
+            if (j < 0 || PrefabPlacement.TryCreate(map, defs, item) is not PrefabPlacement p ||
+                j >= p.Descriptor.Nodes.Length) return nominal;
+            var port = p.Descriptor.Nodes[p.DescriptorNodeIndex(j)];
+            var curves = atEnd ? port.InputCurves : port.OutputCurves;
+            if (curves.Length != 1 || port.InputCurves.Length + port.OutputCurves.Length != 1 ||
+                (uint)curves[0] >= (uint)p.Descriptor.Curves.Length) return nominal;
+            var curve = p.Descriptor.Curves[curves[0]];
+            var delta = p.ToWorld(atEnd ? curve.Start : curve.End) - node.Position;
+            var f = Vector2.Normalize(new Vector2(node.Forward.X, node.Forward.Z));
+            float offset = f.X * delta.Z - f.Y * delta.X;
+            float shift = MathF.Abs(offset - nominal);
+            return shift is > 0.05f and <= 1.5f && MathF.Abs(delta.Y) < 1f &&
+                MathF.Abs(f.X * delta.X + f.Y * delta.Z) < 0.3f ? offset : nominal;
+        }
+
         var nodeMarkedRoads = new HashSet<ulong>();
         var nodePavedRoads = new HashSet<ulong>();
         var nodeAnyRoads = new HashSet<ulong>();
@@ -176,6 +198,18 @@ public sealed class LaneMap
             if (!map.Nodes.TryGetValue(road.Node0Uid, out var a) || !map.Nodes.TryGetValue(road.Node1Uid, out var b)) continue;
             var slots = LayoutFor(road, out var look);
             var startOffsets = StartOffsetsFor(road, slots, a);
+            if (slots.Length == 1 && slots[0].Drivable && slots[0].WithItem && road.Length >= 15f)
+            {
+                float nominal = slots[0].Offset;
+                float start = startOffsets?[0] ?? PortOffset(a, road.Node0Uid, false, nominal);
+                float end = PortOffset(b, road.Node1Uid, true, nominal);
+                if (start != nominal || end != nominal)
+                {
+                    // Layouts are cached by road look. Keep corrections local to this road.
+                    startOffsets = [start];
+                    slots = [slots[0] with { Offset = end }];
+                }
+            }
             int segments = Math.Clamp((int)MathF.Ceiling(road.Length / metersPerPoint), startOffsets != null ? 8 : 2, 200);
             var pts = new Vector2[segments + 1];
             var normals = new Vector2[segments + 1];
@@ -293,6 +327,7 @@ public sealed class LaneMap
             for (int k = 0; k < polyList.Count; k++)
                 if (polyList[k].Kind == MapAreaKind.Lot) { hasLotPoly = true; break; }
 
+            int firstArea = Areas.Count;
             if (hasLotPoly)
             {
                 foreach (var poly in polyList)
@@ -312,6 +347,7 @@ public sealed class LaneMap
             // On curve-less lot prefabs, also emit non-polygon road-width MapPoint connector segments (including RoadSize 0 = one-way).
             if (p.Descriptor.Curves.Length == 0 && p.Descriptor.MapPoints.Length >= 2)
             {
+                int polygonEnd = Areas.Count;
                 var mps = p.Descriptor.MapPoints;
                 for (int mi = 0; mi < mps.Length; mi++)
                 {
@@ -335,6 +371,17 @@ public sealed class LaneMap
                         var dir = delta / len;
                         var right = new Vector2(-dir.Y, dir.X);
                         float halfW = rsA == 0 ? 2.6f : rsA == 0xE ? 3.8f : Math.Clamp(rsA, 1, 4) * 2.1f;
+                        // A route spoke inside a yard does not widen its perimeter.
+                        // Retain links that actually leave the lot for the road.
+                        bool inside = false;
+                        for (int j = firstArea; j < polygonEnd; j++)
+                        {
+                            var lot = Areas[j];
+                            if (lot.Kind != MapAreaKind.Lot) continue;
+                            bool Covered(Vector2 q) => PointInPolygon(q, lot.Points) || DistanceSqToPolygonEdges(q, lot.Points) <= halfW * halfW;
+                            if (Covered(pa) && Covered(pb) && PointInPolygon((pa + pb) / 2, lot.Points)) { inside = true; break; }
+                        }
+                        if (inside) continue;
                         var qPts = new[] { pa - right * halfW, pb - right * halfW, pb + right * halfW, pa + right * halfW };
                         var qHs = new[] { wa.Y, wb.Y, wb.Y, wa.Y };
                         AddArea(qPts, qHs, MapAreaKind.Lot, prefabUnpaved, false, item, 0);
@@ -825,7 +872,8 @@ public sealed class LaneMap
                 var dir = ab / MathF.Sqrt(len2);
                 // 2D cross product with y = south: positive means p is to the right of the direction of travel.
                 float cross = dir.X * (p.Y - c.Y) - dir.Y * (p.X - c.X);
-                var m = new LaneMatch(lane, d, cross >= 0 ? d : -d, c, dir, h);
+                // At a segment end the distance can include travel along the lane.
+                var m = new LaneMatch(lane, d, cross, c, dir, h);
                 if (bestAnyHeading == null || d < bestAnyHeading.Value.Distance) bestAnyHeading = m;
                 if (heading is Vector2 hd && Vector2.Dot(hd, dir) >= 0.5f && (best == null || d < best.Value.Distance)) best = m;
             }

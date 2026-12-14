@@ -217,8 +217,8 @@ public sealed class LaneMap
             for (int i = 0; i <= segments; i++)
             {
                 float t = i / (float)segments;
-                var p = GameMap.RoadPoint(a, b, t);
-                var d = GameMap.RoadTangent(a, b, t);
+                var p = GameMap.RoadPoint(a, b, road.Length, t);
+                var d = GameMap.RoadTangent(a, b, road.Length, t);
                 var dir = new Vector2(d.X, d.Z);
                 dir = dir.LengthSquared() > 1e-9f ? Vector2.Normalize(dir) : new Vector2(a.Forward.X, a.Forward.Z);
                 pts[i] = new Vector2(p.X, p.Z);

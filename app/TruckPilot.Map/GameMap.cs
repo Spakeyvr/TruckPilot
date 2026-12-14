@@ -103,22 +103,24 @@ public sealed class GameMap
     }
 
     /// <summary>
-    /// Centerline of a road item: a cubic Hermite spline through its two nodes, with tangents of
-    /// length |p1 - p0| along each node's forward direction (how the game builds polyline items).
+    /// Scale both Hermite tangents by the stored road length. The straight chord
+    /// shortens the handles on tight ramps and pulls both lanes toward the inside.
     /// </summary>
-    public static Vector3 RoadPoint(MapNode a, MapNode b, float t)
+    public static Vector3 RoadPoint(MapNode a, MapNode b, float length, float t)
     {
-        float d = Vector3.Distance(a.Position, b.Position);
-        float t2 = t * t, t3 = t2 * t;
-        float h00 = 2 * t3 - 3 * t2 + 1, h10 = t3 - 2 * t2 + t, h01 = -2 * t3 + 3 * t2, h11 = t3 - t2;
-        return a.Position * h00 + a.Forward * (d * h10) + b.Position * h01 + b.Forward * (d * h11);
+        float u = 1f - t;
+        var delta = b.Position - a.Position;
+        float d = length > 0 && float.IsFinite(length) ? length : delta.Length();
+        return a.Position + (delta * (t * t * (3f - 2f * t))
+            + (a.Forward * u - b.Forward * t) * (d * t * u));
     }
 
-    /// <summary>Derivative of <see cref="RoadPoint"/> with respect to t (points along the road; not normalized).</summary>
-    public static Vector3 RoadTangent(MapNode a, MapNode b, float t)
+    /// <summary>Derivative of <see cref="RoadPoint"/> with respect to t.</summary>
+    public static Vector3 RoadTangent(MapNode a, MapNode b, float length, float t)
     {
-        float d = Vector3.Distance(a.Position, b.Position);
-        float t2 = t * t;
-        return a.Position * (6 * t2 - 6 * t) + a.Forward * (d * (3 * t2 - 4 * t + 1)) + b.Position * (-6 * t2 + 6 * t) + b.Forward * (d * (3 * t2 - 2 * t));
+        var delta = b.Position - a.Position;
+        float d = length > 0 && float.IsFinite(length) ? length : delta.Length();
+        return delta * (6f * t * (1f - t)) + a.Forward * (d * (3f * t * t - 4f * t + 1f))
+            + b.Forward * (d * t * (3f * t - 2f));
     }
 }

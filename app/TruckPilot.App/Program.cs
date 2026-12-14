@@ -237,7 +237,12 @@ internal static class Program
                 Console.WriteLine($"prefab {TruckPilot.Map.Scs.Token.ToString(grp.Key.Model)}: sem={semName}, {all.Count} paths ({all.Count(l => l.Drivable)} drivable), stops={vis?.StopBars.Length ?? 0}, arrows={vis?.Arrows.Length ?? 0}");
                 foreach (var l in all.Take(12))
                     Console.WriteLine(FormattableString.Invariant($"   path {l.CurveIndex} drivable {l.Drivable} pts {l.Points.Length} from {l.Points[0].X:0.0},{l.Points[0].Y:0.0} to {l.Points[^1].X:0.0},{l.Points[^1].Y:0.0} h {l.Heights[0]:0.0}..{l.Heights[^1]:0.0} len {l.Points.Zip(l.Points.Skip(1), System.Numerics.Vector2.Distance).Sum():0}"));
-                var strips = DriveView.JunctionLines(all.Where(l => l.Drivable).ToList());
+                if (vis is { HasCompactJunctionPlate: true })
+                {
+                    Console.WriteLine($"   -> {vis.PaintedLines.Length} perimeter and road markings, no turn-path outlines");
+                    continue;
+                }
+                var strips = DriveView.JunctionLines(all.Where(l => l.Drivable).ToList(), vis?.IsHighway == true);
                 Console.WriteLine($"   -> {strips.Count} lines, {strips.Sum(x => x.P.Length)} points");
             }
             return 0;

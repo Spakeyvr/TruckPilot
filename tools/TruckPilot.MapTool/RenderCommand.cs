@@ -53,7 +53,7 @@ internal static class RenderCommand
             if (!Near(a.Position, 1000) && !Near(b.Position, 1000)) continue;
             int steps = Math.Clamp((int)(road.Length * scale / 4), 2, 48);
             var pts = new PointF[steps + 1];
-            for (int i = 0; i <= steps; i++) { var p = GameMap.RoadPoint(a, b, i / (float)steps); pts[i] = ToPx(p.X, p.Z); }
+            for (int i = 0; i <= steps; i++) { var p = GameMap.RoadPoint(a, b, road.Length, i / (float)steps); pts[i] = ToPx(p.X, p.Z); }
             g.DrawLines(road.HiddenInUiMap ? hiddenPen : roadPen, pts);
             roadsDrawn++;
         }

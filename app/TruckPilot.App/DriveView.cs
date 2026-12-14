@@ -78,15 +78,13 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
     {
         public required Vector2[] P;
         public required float[] H, W;
-        public bool Dashed;
+        public bool Dashed, Taper;
         /// <summary>True on roads with no painted lane lines: drawn noticeably more faded when disengaged to show lower confidence.</summary>
         public bool LowConfidence;
         public bool IsCenterDivider;
         public bool IsMedianEdge;
         public bool IsPrefabOpenEdge;
         public bool IsShortPrefabFragment;
-        /// <summary>True for clean junction painted lines that fade in with FSD surfaces (replacing raw JunctionLines).</summary>
-        public bool SurfaceOnly;
     }
 
     private List<Strip> _marks = new();
@@ -454,13 +452,12 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
                     IsCenterDivider = centerDivider, IsMedianEdge = curbSideEdge,
                 });
             int first = ordered[0], last = ordered[^1];
-            // Split motorway carriageways may be separate map items. Use traffic handedness
-            // to pick the inside shoulder, keeping both stripes just inside the pavement.
+            // Match the half-width used by junctions so shoulder lines meet at the port.
             bool split = road.IsHighway && ordered.Count > 1 && !road.IsUnpaved &&
                 ordered.All(k => road.Slots[k].WithItem == road.Slots[first].WithItem && road.SlotMarked(k));
             bool insideLeft = road.Slots[first].WithItem != road.Road.LeftHandTraffic;
-            float left = road.Slots[first].Width / 2 - (split ? 0.18f : 0);
-            float right = road.Slots[last].Width / 2 - (split ? 0.18f : 0);
+            float left = road.Slots[first].Width / 2;
+            float right = road.Slots[last].Width / 2;
             Line(road.StartOffset(first) - left, road.Slots[first].Offset - left, false, !road.SlotMarked(first), split && insideLeft, !split && !road.IsUnpaved);
             Line(road.StartOffset(last) + right, road.Slots[last].Offset + right, false, !road.SlotMarked(last), split && !insideLeft, !split && !road.IsUnpaved);
             for (int i = 0; i + 1 < ordered.Count; i++)
@@ -498,26 +495,31 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
             bool multiArmJunction = vis != null && !vis.IsHighway && vis.Arms.Length >= 3 && !vis.IsDepotOrYard && !vis.IsMultiLevel;
             bool clearInterior = vis is { HasCompactJunctionPlate: true };
 
-            if (!_prefabMarks.TryGetValue(prefab, out var lines)) _prefabMarks[prefab] = lines = JunctionLines(prefabLanes.Where(l => l.Drivable).ToList());
-            foreach (var line in lines)
+            // A compact intersection has a perimeter built from its road mouths.
+            // Offsetting every turn path instead creates forks and false paint.
+            if (!clearInterior)
             {
-                if (Weights(line.P, line.H) is float[] w)
+                if (!_prefabMarks.TryGetValue(prefab, out var lines)) _prefabMarks[prefab] = lines = JunctionLines(prefabLanes.Where(l => l.Drivable).ToList(), vis?.IsHighway == true);
+                foreach (var line in lines)
                 {
-                    marks.Add(new Strip
+                    if (Weights(line.P, line.H) is float[] w)
                     {
-                        P = line.P, H = line.H, W = w, Dashed = line.Dashed, LowConfidence = prefabLowConf,
-                        IsPrefabOpenEdge = clearInterior || (multiArmJunction && line.IsPrefabOpenEdge),
-                        IsShortPrefabFragment = multiArmJunction && line.IsShortPrefabFragment,
-                    });
+                        marks.Add(new Strip
+                        {
+                            P = line.P, H = line.H, W = w, Dashed = line.Dashed, Taper = line.Taper, LowConfidence = prefabLowConf,
+                            IsPrefabOpenEdge = multiArmJunction && line.IsPrefabOpenEdge,
+                            IsShortPrefabFragment = multiArmJunction && line.IsShortPrefabFragment,
+                        });
+                    }
                 }
             }
 
-            // Emit clean continuous junction through-road lane & center lines (outer corner curbs are rendered in 3D).
+            // In line mode draw the perimeter where surface mode shows raised curbs.
             if (vis != null && vis.PaintedLines.Length > 0)
             {
                 foreach (var pl in vis.PaintedLines)
                 {
-                    if (!pl.IsCenterDivider && !pl.Dashed) continue; // outer corner edge is already the luminous 3D curb
+                    bool corner = !pl.IsCenterDivider && !pl.Dashed;
                     if (Weights(pl.Points, pl.Heights) is not float[] w) continue;
                     if (pl.FadeStart || pl.FadeEnd) ApplyEndFade(pl.Points, w, pl.FadeStart, pl.FadeEnd, 3.2f);
                     marks.Add(new Strip
@@ -525,7 +527,7 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
                         P = pl.Points, H = pl.Heights, W = w,
                         Dashed = pl.Dashed, LowConfidence = prefabLowConf,
                         IsCenterDivider = pl.IsCenterDivider,
-                        SurfaceOnly = true,
+                        IsPrefabOpenEdge = corner,
                     });
                 }
             }
@@ -712,7 +714,7 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
     /// where paths cross or merge), exactly between two parallel paths (a shared line: dashed between lanes going
     /// the same way, solid between opposite directions), or out in the open (the solid edge of the road).
     /// </summary>
-    internal static List<Strip> JunctionLines(List<Lane> curves)
+    internal static List<Strip> JunctionLines(List<Lane> curves, bool highway)
     {
         const float half = LaneLayout.LaneWidth / 2;
         var result = new List<Strip>();
@@ -722,7 +724,7 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
             if (pts.Length < 2) continue;
             for (int side = -1; side <= 1; side += 2)
             {
-                var run = new List<Vector2>(); var runH = new List<float>(); int runKind = 0;      // 0 none, 1 solid open edge, 2 dashed same-dir, 3 solid opposite-dir
+                var run = new List<Vector2>(); var runH = new List<float>(); int runKind = 0;      // 0 none, 1 solid open edge, 2 dashed same-dir, 3 solid opposite-dir, 4 merge divider
                 void Flush()
                 {
                     if (run.Count >= 2)
@@ -732,7 +734,7 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
                         result.Add(new Strip
                         {
                             P = run.ToArray(), H = runH.ToArray(), W = [],
-                            Dashed = runKind == 2,
+                            Dashed = runKind is 2 or 4, Taper = runKind == 4,
                             IsPrefabOpenEdge = runKind == 1,
                             IsShortPrefabFragment = totalLen < 8f,
                         });
@@ -741,10 +743,15 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
                 }
                 for (int i = 0; i < pts.Length; i++)
                 {
-                    var dir = Vector2.Normalize(i + 1 < pts.Length ? pts[i + 1] - pts[i] : pts[i] - pts[i - 1]);
+                    var tangent = pts[Math.Min(i + 1, pts.Length - 1)] - pts[Math.Max(0, i - 1)];
+                    if (tangent.LengthSquared() < 1e-6f) continue;
+                    var dir = Vector2.Normalize(tangent);
                     // judge slightly inside the path's ends, so the paths that continue this one don't count as neighbours
                     var probeBase = i == 0 ? pts[0] + dir * 0.4f : i == pts.Length - 1 ? pts[i] - dir * 0.4f : pts[i];
-                    var q = probeBase + new Vector2(-dir.Y, dir.X) * (side * half);
+                    var outward = new Vector2(-dir.Y, dir.X) * side;
+                    var edge = pts[i] + outward * half;
+                    var q = probeBase + outward * half;
+                    bool taper = false;
                     float nearest = float.MaxValue, nearestDot = 0; Lane? nearestLane = null;
                     foreach (var b in curves)
                     {
@@ -762,17 +769,59 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
                             // Ignore curves on a different vertical deck (multi-level stack interchanges / flyovers).
                             float bh = b.Heights[k] + (b.Heights[k + 1] - b.Heights[k]) * t;
                             if (MathF.Abs(bh - hs[i]) > 3.5f) continue;
-                            float d = Vector2.Distance(q, bp[k] + seg * t);
+                            var delta = bp[k] + seg * t - q;
+                            float d = delta.Length();
+                            // At a split, two paths can occupy the same lane. Only a
+                            // center across this edge can share a painted divider.
+                            // On our side keep the outermost edge of the two paths.
+                            float lateral = Vector2.Dot(delta, outward);
+                            // The auxiliary path converges into the through lane.
+                            // Keep the divider on the straight path until the
+                            // remaining strip of pavement is too narrow for paint.
+                            // Internal segment projections clamp to a vertex. Don't
+                            // classify a distant vertex as a lane beside this sample.
+                            if (highway && a.Points.Length == 2 && bp.Length > 2 && d <= half + 0.25f &&
+                                lateral + half is > 0.55f and < LaneLayout.LaneWidth + 0.20f &&
+                                Vector2.Dot(seg, dir) > 0.96f * MathF.Sqrt(len2) &&
+                                MathF.Min(MathF.Abs(Vector2.Dot(bp[0] - probeBase, outward)),
+                                          MathF.Abs(Vector2.Dot(bp[^1] - probeBase, outward))) < 0.35f)
+                            {
+                                // The merging path overlaps its own divider by design.
+                                // Other paths may still suppress it below.
+                                taper = true;
+                                continue;
+                            }
+                            if (highway && lateral < 0)
+                            {
+                                if (d >= half - 0.01f) continue;
+                                d = 0; // inside the neighbouring ribbon
+                            }
                             if (d < nearest) { nearest = d; nearestDot = Vector2.Dot(seg / MathF.Sqrt(len2), dir); nearestLane = b; }
                         }
                     }
                     int kind;
                     if (nearest < 2.0f) kind = 0;
+                    else if (taper) kind = 4;
                     else if (nearest <= 2.5f)
-                        kind = MathF.Abs(nearestDot) < 0.7f || a.CurveIndex > nearestLane!.CurveIndex ? 0 : nearestDot > 0 ? 2 : 3;      // drawn once, by the lower-numbered path
+                    {
+                        // Prefer the straight through lane over a curved exit.
+                        var other = nearestLane!;
+                        bool straight = a.Points.Length == 2, otherStraight = other.Points.Length == 2;
+                        bool owns = highway && straight != otherStraight ? straight : a.CurveIndex < other.CurveIndex;
+                        kind = MathF.Abs(nearestDot) < 0.7f || !owns ? 0 : nearestDot > 0 ? 2 : 3;
+                    }
                     else kind = 1;
-                    if (kind != runKind) { Flush(); runKind = kind; }
-                    if (kind != 0) { run.Add(pts[i] + new Vector2(-dir.Y, dir.X) * (side * half)); runH.Add(hs[i]); }
+                    if (kind != runKind)
+                    {
+                        if (highway && runKind != 0 && kind != 0)
+                        {
+                            run.Add(edge);
+                            runH.Add(hs[i]);
+                        }
+                        Flush();
+                        runKind = kind;
+                    }
+                    if (kind != 0) { run.Add(edge); runH.Add(hs[i]); }
                 }
                 Flush();
             }
@@ -787,11 +836,7 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
     {
         float surf = SurfaceStrengthFor();
         float fadeScale = faded ? 0.32f : 1f;
-        if (m.SurfaceOnly)
-        {
-            fadeScale *= surf;
-        }
-        else if (surf > 0.01f)
+        if (surf > 0.01f)
         {
             // When FSD surfaces are active, replace raw prefab open edges & short scraps with the clean continuous
             // junction lines, and hide redundant inner edge stripes alongside 3D raised concrete median islands.
@@ -821,10 +866,12 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
                     float t = 0;
                     while (t < len)
                     {
-                        float phase = (along + t) % 15f;
-                        float step = MathF.Max(0.01f, phase < 6f ? MathF.Min(6f - phase, len - t) : MathF.Min(15f - phase, len - t));
+                        float period = m.Taper ? 5f : 15f;
+                        float dash = m.Taper ? 2f : 6f;
+                        float phase = (along + t) % period;
+                        float step = MathF.Max(0.01f, MathF.Min((phase < dash ? dash : period) - phase, len - t));
                         float t1 = MathF.Min(1, (t + step) / len);
-                        if (phase < 6f) Paint(g, Vector2.Lerp(a, b, t / len), ha + (hb - ha) * t / len, Vector2.Lerp(a, b, t1), ha + (hb - ha) * t1, weight, baseColor, inkColor, widthMeters);
+                        if (phase < dash) Paint(g, Vector2.Lerp(a, b, t / len), ha + (hb - ha) * t / len, Vector2.Lerp(a, b, t1), ha + (hb - ha) * t1, weight, baseColor, inkColor, widthMeters);
                         t += step;
                     }
                 }

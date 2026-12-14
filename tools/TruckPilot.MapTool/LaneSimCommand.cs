@@ -78,10 +78,37 @@ internal static class LaneSimCommand
             && !TrafficLogic.OverlapsLaneChange(target, 2, 15, car with { Position = new(18, 0) });
         ok &= overlap;
         Console.WriteLine($"{(overlap ? "PASS" : "FAIL")}  lane-change overlap at route start and long trailer clearance");
+        var caseStart = start;
+        if (args.Length == 1)
+        {
+            // Zürich ger2a ramp, 2026-12-14. The chord-based spline misplaced
+            // the stopped truck by 5.08 m. Check a world anchor independently
+            // of the controller, which can follow even a misplaced path well.
+            var stop = lanes.Locate(-4296.63f, 18795.07f, -Vector2.UnitY, 39.48f);
+            var ramp = LaneKeepSim.Run(lanes, new(-4398.09f, 18893.65f), 43.8f, 0.828f, 15.7f, 24f,
+                settle: 1f, setSpeed: 85f / 3.6f, trailerLength: 13.6f);
+            bool rampOk = stop is { Distance: < 1.5f } && stop.Value.Lane.Road?.Look?.Token == "ger2a"
+                && ramp.Ended == null && ramp.Meters > 250f && ramp.MaxOffset < 0.6f;
+            ok &= rampOk;
+            Console.WriteLine($"{(rampOk ? "PASS" : "FAIL")}  Zurich ramp check: recorded stop {stop?.Distance:0.00} m from center, simulated max offset {ramp.MaxOffset:0.00} m over {ramp.Meters:0} m");
+
+            // Zürich at_1400f -> ger16 -> at_1400l. An auxiliary lane opens
+            // and closes on the right while the truck continues straight.
+            var through = LaneKeepSim.Run(lanes, new(-5362.9f, 18130f), 46.33f, 0.15441f,
+                85f / 3.6f, 7f, settle: 0f, trailerLength: 13.6f);
+            bool throughOk = through.Ended == null && through.Meters > 145f && through.MaxOffset < 0.25f;
+            ok &= throughOk;
+            Console.WriteLine($"{(throughOk ? "PASS" : "FAIL")}  Zurich through lane at merge: {through.MaxOffset:0.00} m max over {through.Meters:0} m");
+
+            // Apply the test offsets from lane center. The recorded motorway
+            // position itself is already 0.85 m to the right of center.
+            var forward = new Vector2(-MathF.Sin(heading * MathF.Tau), -MathF.Cos(heading * MathF.Tau));
+            caseStart = lanes.Locate(start.X, start.Y, forward, height)?.Closest ?? start;
+        }
         LaneKeepSimResult? first = null;
         foreach (var c in cases)
         {
-            var r = LaneKeepSim.Run(lanes, start, height, heading, kmh / 3.6f, seconds, c.Offset, c.Gain, c.Delay, c.Lag);
+            var r = LaneKeepSim.Run(lanes, caseStart, height, heading, kmh / 3.6f, seconds, c.Offset, c.Gain, c.Delay, c.Lag);
             first ??= r;
             bool pass = r.MaxOffset < 0.6f && r.Meters > 1000 && r.SteeringJitter < 0.00012f;
             ok &= pass;

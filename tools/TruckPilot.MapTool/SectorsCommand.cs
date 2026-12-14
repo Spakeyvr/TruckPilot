@@ -35,7 +35,7 @@ internal static class SectorsCommand
         {
             if (!map.Nodes.TryGetValue(r.Node0Uid, out var a) || !map.Nodes.TryGetValue(r.Node1Uid, out var b)) continue;
             double len = 0; var prev = a.Position;
-            for (int i = 1; i <= 32; i++) { var p = GameMap.RoadPoint(a, b, i / 32f); len += System.Numerics.Vector3.Distance(prev, p); prev = p; }
+            for (int i = 1; i <= 32; i++) { var p = GameMap.RoadPoint(a, b, r.Length, i / 32f); len += System.Numerics.Vector3.Distance(prev, p); prev = p; }
             double rel = Math.Abs(len - r.Length) / Math.Max(1, r.Length);
             if (rel > 0.02) lengthMismatch++;
             worst = Math.Max(worst, rel);

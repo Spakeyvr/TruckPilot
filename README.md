@@ -16,8 +16,8 @@ A Tesla-style driver-assistance (ADAS) app and driving visualization for **Euro 
   - Smoothly animated merge/split transition between two blue lane lines (Autopilot) and the single centered blue path planner (Navigate on Autopilot)
   - Dashed blue crossing line and target-lane highlight during lane changes
   - Smoothly interpolated AI traffic models and translucent trailer rendering with working blinkers
-  - Full-screen **"Take Over Immediately"** alert when approaching non-highway intersection turns or on urgent disengagements
-  - Optional **"Hands-on-wheel reminder"** (simulates Autopilot's escalating *"Apply slight turning force to steering wheel"* prompt, pulsing top-edge glow, chime, and forced disengage)
+  - Full-screen **"Take Over Immediately"** alert when approaching non-highway intersection turns, when the lane ends or is lost, or when the hands-on-wheel reminder is ignored. TruckPilot keeps steering, brakes to a full stop, and holds the truck there until you take over (engage key, brake, steering, or accelerator). Once stopped it switches the hazard lights on, except at intersections, and switches them off again when you take over. If TruckPilot loses contact with the game or has an internal error, it can't do this and you get the alert only
+  - Optional **"Hands-on-wheel reminder"** (simulates Autopilot's escalating *"Apply slight turning force to steering wheel"* prompt, pulsing top-edge glow, chime, and finally the controlled stop above)
 - **Force-Feedback Steering Wheel Support (`WheelFeedback`)** — Optionally drives your DirectInput FFB wheel to follow Autopilot's steering, holds a Tesla-like detent so twisting the wheel naturally takes over, and provides a speed-sensitive driving feel while disengaged. Works with keyboard and gamepad too.
 - **Custom Sound Packs** — Ships with built-in synthesized chimes (no third-party or Tesla audio included; picking the optional **Tesla** pack on the Sound page downloads its sounds from Tesla's online owner's manual) and supports custom `.wav`, `.mp3`, or `.ogg` packs in `Documents\TruckPilot\SoundPacks\`.
 

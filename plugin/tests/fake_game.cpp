@@ -168,7 +168,7 @@ static int run_cycle(const char *dll_path, int cycle)
 	ip.register_device = fake_register_device;
 	CHECK(inp_init(SCS_INPUT_VERSION_1_00, &ip) == SCS_RESULT_ok, "scs_input_init ok (input first)");
 	CHECK(g_device_registered && g_device.type == SCS_INPUT_DEVICE_TYPE_semantical, "semantical device registered");
-	CHECK(g_device_inputs.size() == 11 && strcmp(g_device_inputs[0].name, "steering") == 0, "11 inputs, [0] = steering");
+	CHECK(g_device_inputs.size() == 12 && strcmp(g_device_inputs[0].name, "steering") == 0 && strcmp(g_device_inputs[11].name, "flasher4way") == 0, "12 inputs, [0] = steering, [11] = flasher4way");
 
 	scs_telemetry_init_params_v100_t tp = {};
 	tp.common.game_name = "Euro Truck Simulator 2"; tp.common.game_id = SCS_GAME_ID_EUT2;
@@ -188,7 +188,10 @@ static int run_cycle(const char *dll_path, int cycle)
 	CHECK(fabsf(in[1] - 0.5f) < 1e-6f, "throttle 0.5 delivered (got %.3f)", in[1]);
 	CHECK(in[2] == 0.0f, "brake 0 delivered");
 	CHECK(in[3] == 1.0f && in[4] == 0.0f, "left blinker pressed, right not");
-	CHECK(in[9] == 1.0f, "accmode pressed");
+	CHECK(in[9] == 1.0f && in[11] == 0.0f, "accmode pressed, hazard lights not");
+	cw.write(true, 0.25f, 0.5f, 0.0f, TP_BTN_HAZARD);
+	in = poll_input();
+	CHECK(in[11] == 1.0f && in[3] == 0.0f && in[10] == 0.0f, "hazard lights pressed, nothing else");
 
 	sim_frame(-31234.5, 18765.25, 0.25f, 22.2f, 0.1f);
 	tp_telemetry_t t = {};

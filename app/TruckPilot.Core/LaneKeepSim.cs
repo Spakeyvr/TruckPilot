@@ -26,6 +26,8 @@ public sealed class LaneKeepSimResult
     public float SecondsOffRoute;
     public List<string> RouteEvents = new();
     public string? Ended;                             // why the drive stopped early, if it did
+    public string? StopReason;                        // with stopAtTrouble: why the truck was brought to a stop in its lane
+    public float EndRouteAhead;
     public Vector2 EndPosition;
     public List<Vector2> Trace = new();
     public List<(float Seconds, float Meters, string Where, float Offset)> Worst = new();
@@ -45,11 +47,11 @@ public static class LaneKeepSim
         float startOffset = 0f, float truckGain = 0.188f, float delay = 0.045f, float lag = 0.20f, float settle = 12f,
         (float Time, int Direction)[]? laneChanges = null, float setSpeed = 0, (float Gap, Func<float, float> Speed)? lead = null, Action<string>? trace = null, RoutePlan? plan = null, Func<Lane, Lane?>? chooser = null,
         float gameFps = 0f, float throttleAccel = 1.4f, float coastDrag = 0.12f, float aeroDrag = 0.00035f, Func<float, float>? gradeOverride = null,
-        float trailerLength = 0f, float physicsGradeBias = 0f)
+        float trailerLength = 0f, float physicsGradeBias = 0f, bool stopAtTrouble = false)
     {
         const float dt = 0.01f;
         var result = new LaneKeepSimResult();
-        var keeper = new LaneKeeper(map);
+        var keeper = new LaneKeeper(map) { StopInsteadOfHandBack = stopAtTrouble };
         float heading = headingUnit * 2 * MathF.PI;                     // radians, counterclockwise from north
         Vector2 ForwardOf(float hd) => new(-MathF.Sin(hd), -MathF.Cos(hd));
         Vector2 Forward() => ForwardOf(heading);
@@ -150,6 +152,8 @@ public static class LaneKeepSim
                 result.Ended = (keeper.DisengageReason ?? "disengaged") + $" (offset {o.Offset:0.00} m, angle {o.Angle * 180 / MathF.PI:0.0} deg, lane curvature {o.Curvature:0.0000}, speed {readSpeed * 3.6f:0} km/h, on {(o.Lane?.Road is RoadShape rs ? "road " + rs.Look?.Token : o.Lane?.Prefab != null ? "junction " + TruckPilot.Map.Scs.Token.ToString(o.Lane.Prefab.Model) + " path " + o.Lane.CurveIndex : "?")})";
                 break;
             }
+            result.StopReason ??= keeper.TakeStopReason();
+            result.EndRouteAhead = o.RouteAhead;
             // A request stays on, like a blinker left on, until the change can start (or 20 s have passed).
             if (pending < (laneChanges?.Length ?? 0) && t >= laneChanges![pending].Time)
             {
@@ -218,7 +222,7 @@ public static class LaneKeepSim
                     if (ahead != null) result.SecondsFollowing += dt;
                 }
                 simGrade = gradeOverride != null ? gradeOverride(t) : (keeper.Route != null ? keeper.Route.GradeAt(o.S, 16f) : 0f);
-                var want = cruise.Update(readSpeed, ctrlDt, keeper.Route, o.S, ahead, speedDt: speedDt, grade: gradeOverride != null ? simGrade : null);
+                var want = cruise.Update(readSpeed, ctrlDt, keeper.Route, o.S, ahead, speedDt: speedDt, stopDistance: result.StopReason != null ? MathF.Max(0f, o.RouteAhead - 5f) : null, forceStop: result.StopReason != null, grade: gradeOverride != null ? simGrade : null);
                 if (asyncFrames) { cmdThrottle = want.Throttle; cmdBrake = want.Brake; }
                 else
                 {

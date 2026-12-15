@@ -554,6 +554,7 @@ enum input_index_t : scs_u32_t
 	IN_CRUIECTRLRES,
 	IN_ACCMODE,
 	IN_LANEASSIST,
+	IN_HAZARD,
 	IN_COUNT
 };
 
@@ -569,13 +570,14 @@ static const scs_input_device_input_t g_inputs[IN_COUNT] = {
 	{"cruiectrlres", "Cruise resume",      SCS_VALUE_TYPE_bool},
 	{"accmode",      "Adaptive cruise",    SCS_VALUE_TYPE_bool},
 	{"laneassist",   "Lane assist",        SCS_VALUE_TYPE_bool},
+	{"flasher4way",  "Hazard lights",      SCS_VALUE_TYPE_bool},
 };
 
 static const uint32_t g_button_bit_for_input[IN_COUNT] = {
 	0, 0, 0,
 	TP_BTN_LBLINKER, TP_BTN_RBLINKER,
 	TP_BTN_CRUIECTRL, TP_BTN_CRUIECTRLINC, TP_BTN_CRUIECTRLDEC, TP_BTN_CRUIECTRLRES,
-	TP_BTN_ACCMODE, TP_BTN_LANEASSIST,
+	TP_BTN_ACCMODE, TP_BTN_LANEASSIST, TP_BTN_HAZARD,
 };
 
 struct input_state_t

@@ -77,6 +77,15 @@ public sealed class LaneKeeper(LaneMap map)
     public Lane? CurrentLane => _pose.Lane;
     public bool Engaged { get; private set; }
     public string? DisengageReason { get; private set; }
+    /// <summary>
+    /// With true, a lane that ends or a truck far off its lane does not switch lane keeping off: it goes on steering as
+    /// well as it can and reports why through <see cref="TakeStopReason"/>, so the truck can be stopped under control.
+    /// </summary>
+    public bool StopInsteadOfHandBack { get; set; }
+    private const float LaneEndBraking = 2.5f;      // m/s^2, how hard the truck may have to brake to stop before the lane's end
+    private const float BlindSteeringRate = 0.3f;   // per second
+    private string? _stopReason;
+    private float _blindSteering, _blindTarget;
     private float _steering, _integral, _xFiltered, _yFiltered, _curvFiltered, _prevCurv, _curvRate, _engageTime;
     // Smooth human-like curve apex bias (+ = right): gently hugs the inside of curves when no lane exists on the curb side.
     private float _curveBias, _curveBiasRate, _curveBiasTarget;
@@ -103,7 +112,7 @@ public sealed class LaneKeeper(LaneMap map)
     {
         if (!CanEngage(last)) return false;
         Engaged = true;
-        DisengageReason = null;
+        DisengageReason = _stopReason = null;
         _steering = Math.Clamp(currentSteering, -MaxSteering, MaxSteering);
         _integral = 0;
         _curveBias = _curveBiasRate = _curveBiasTarget = 0;
@@ -129,6 +138,22 @@ public sealed class LaneKeeper(LaneMap map)
         _changeOriginLane = null;
         _xFiltered = _yFiltered = 0;
         _engageTime = 0;
+    }
+
+    /// <summary>Why the truck has to be stopped (see <see cref="StopInsteadOfHandBack"/>), reported once; otherwise null.</summary>
+    public string? TakeStopReason() { string? r = _stopReason; _stopReason = null; return r; }
+
+    /// <summary>Steering while the truck stops without a lane to follow: goes over to the bend the last known lane had, and stays there.</summary>
+    public float SteerBlind(float dt)
+    {
+        float step = BlindSteeringRate * (float.IsFinite(dt) ? Math.Clamp(dt, 0f, 0.1f) : 0f);
+        return _blindSteering += Math.Clamp(_blindTarget - _blindSteering, -step, step);
+    }
+
+    private void LoseLane()
+    {
+        if (StopInsteadOfHandBack) _stopReason ??= "lost the lane";
+        Disengage("lost the lane");
     }
 
     /// <summary>The direction of a lane change that has just finished (-1 or +1), reported once; otherwise 0.</summary>
@@ -229,14 +254,14 @@ public sealed class LaneKeeper(LaneMap map)
     /// <param name="totalSteering">Steering the truck is getting right now (driver's wheel plus ours), positive = left.</param>
     /// <param name="slipAngle">Velocity direction minus chassis heading, rad (+ = moving right of nose). Removes wheelbase/tire slip drift in curves.</param>
     /// <param name="trailerLength">Approximate coupled trailer length behind the tractor (m, 0 if bobtail); reduces inside curve bias to account for trailer off-tracking.</param>
-    public LaneKeepOutput Update(Vector2 position, float height, Vector2 forward, float speed, float dt, float yawRate = 0, float totalSteering = 0, float learnDt = -1f, float slipAngle = 0f, bool allowLaneEnd = false, float trailerLength = 0f)
+    public LaneKeepOutput Update(Vector2 position, float height, Vector2 forward, float speed, float dt, float yawRate = 0, float totalSteering = 0, float learnDt = -1f, float slipAngle = 0f, float trailerLength = 0f)
     {
         // While engaged the truck sticks to its route. While not, the route follows wherever the driver goes.
         RoutePose? pose = Route?.Track(position, forward);
         bool relocate = pose == null || (!Engaged && (MathF.Abs(pose.Value.Offset) > LaneLayout.LaneWidth / 2 || MathF.Abs(pose.Value.Angle) > 1f));
         if (relocate)
         {
-            if (Engaged && pose == null) Disengage("lost the lane");
+            if (Engaged && pose == null) LoseLane();
             if (!Engaged)
             {
                 Route = map.Locate(position.X, position.Y, forward, height) is LaneMatch m ? new LaneRoute(map, m.Lane) { Choose = _chooser } : null;
@@ -340,16 +365,23 @@ public sealed class LaneKeeper(LaneMap map)
         float angle = p.Angle + slip - referenceRate / vGain; // actual travel direction away from where it should go
         if (!float.IsFinite(error) || !float.IsFinite(angle) || !float.IsFinite(curvature))
         {
-            if (Engaged) Disengage("lost the lane");
+            if (Engaged) LoseLane();
             return new LaneKeepOutput(false, 0, 0, 0, 0, 0, null);
         }
         _error = error; _errorRate = vGain * angle;
 
         if (Engaged)
         {
-            if (MathF.Abs(error) > MaxOffset) Disengage("too far from the lane center");
-            else if (MathF.Abs(angle) > MaxAngle) Disengage("pointing away from the lane");
-            else if (!allowLaneEnd && ahead < MathF.Max(15f, v * 1.5f)) Disengage("the lane ends");
+            float endMargin = MathF.Max(15f, v * 1.5f);
+            if (StopInsteadOfHandBack) endMargin = MathF.Max(endMargin, v * v / (2f * LaneEndBraking) + 5f);
+            string? trouble = MathF.Abs(error) > MaxOffset ? "too far from the lane center"
+                : MathF.Abs(angle) > MaxAngle ? "pointing away from the lane"
+                : ahead < endMargin ? "the lane ends" : null;
+            if (trouble != null)
+            {
+                if (StopInsteadOfHandBack) _stopReason ??= trouble;
+                else Disengage(trouble);
+            }
         }
         if (!Engaged) return new LaneKeepOutput(true, p.Offset, p.Angle, curvature, 0, ahead, p.Lane) { S = p.S };
 
@@ -402,6 +434,8 @@ public sealed class LaneKeeper(LaneMap map)
         float maxStep = rateLimit * stepDt;
         _steering += Math.Clamp(target - _steering, -maxStep, maxStep);
         if (!float.IsFinite(_steering)) _steering = 0f;
+        _blindSteering = _steering;
+        _blindTarget = Math.Clamp(_curvFiltered / SteeringGain, -MaxSteering, MaxSteering);
         return new LaneKeepOutput(true, p.Offset, p.Angle, _curvFiltered, _steering, ahead, p.Lane) { Reference = reference, LaneChange = changing, LaneChangeProgress = progress, S = p.S };
     }
 

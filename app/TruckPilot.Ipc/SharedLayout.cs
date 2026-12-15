@@ -26,6 +26,7 @@ public enum TpButtons : uint
     CruiseResume = 1u << 5,
     AccMode = 1u << 6,
     LaneAssist = 1u << 7,
+    Hazard = 1u << 8,       // plugins before 2026-12-15 ignore it
 }
 
 [StructLayout(LayoutKind.Sequential, Pack = 1)]

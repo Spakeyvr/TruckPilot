@@ -255,6 +255,22 @@ internal static class LaneSimCommand
             ok &= ccOk;
             Console.WriteLine($"{(ccOk ? "PASS" : "FAIL")}  braking with game cruise control on: clear (thr {clear.Throttle:0.00} brk {clear.Brake:0.00}), slower lead (thr {slowed.Throttle:0.00} brk {slowed.Brake:0.00})");
         }
+        if (first is { Trace.Count: > 120 } && first.Ended?.StartsWith("the lane ends", StringComparison.Ordinal) == true)
+        {
+            // "Take over immediately": up to the place where the first drive ran out of lane, the truck has to stop by itself in time.
+            Vector2 a = first.Trace[^120], d = Vector2.Normalize(first.Trace[^119] - a);
+            var at = lanes.Locate(a.X, a.Y, d)!.Value;
+            var r = LaneKeepSim.Run(lanes, at.Closest, at.Height, MathF.Atan2(-d.X, -d.Y) / MathF.Tau, kmh / 3.6f, 60f, setSpeed: kmh / 3.6f, stopAtTrouble: true);
+            bool pass = r.Ended == null && r.StopReason == "the lane ends" && r.EndSpeed < 0.1f && r.EndRouteAhead > 1f && r.MaxOffset < 0.6f && r.MaxBrake < 0.5f;
+            ok &= pass;
+            Console.WriteLine($"{(pass ? "PASS" : "FAIL")}  take over alert where the lane ends: stops {r.EndRouteAhead:0.0} m before the end, max brake {r.MaxBrake:0.00}, max offset {r.MaxOffset:0.00} m, reason: {r.StopReason ?? "none"}, ended: {r.Ended ?? "time up"}");
+        }
+        {
+            var problems = HazardSwitch.SelfCheck();
+            ok &= problems.Count == 0;
+            Console.WriteLine($"{(problems.Count == 0 ? "PASS" : "FAIL")}  hazard lights: on once, off again only if TruckPilot switched them on");
+            foreach (string p in problems) Console.WriteLine($"         {p}");
+        }
         {
             // The wheel motor's direction test, on simulated wheels: always right when left alone, never fooled by a hand.
             var (problems, summary) = MotorDirectionTest.SelfCheck();

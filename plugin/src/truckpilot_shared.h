@@ -34,6 +34,7 @@ enum tp_button_bits : uint32_t
 	TP_BTN_CRUIECTRLRES = 1u << 5,  // "cruiectrlres" cruise resume
 	TP_BTN_ACCMODE      = 1u << 6,  // "accmode"      adaptive cruise mode
 	TP_BTN_LANEASSIST   = 1u << 7,  // "laneassist"   game's own lane keeping assist
+	TP_BTN_HAZARD       = 1u << 8,  // "flasher4way"  hazard lights (toggle press)
 };
 
 #pragma pack(push, 1)

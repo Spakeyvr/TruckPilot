@@ -24,7 +24,7 @@ public readonly record struct GpsSnapshot(
 /// pickup GPS before attaching a trailer, External Contracts, Quick Jobs, Special Transport, garages,
 /// service stations, and fuel stops.
 ///
-/// Path (found and verified on ETS2 1.62.3.3, Windows x64):
+/// Path (found on ETS2 1.62.3.3, checked again on 1.62.4.2, Windows x64):
 ///   code signature of truck.navigation.distance callback -> static pointer to game manager + gps offset (+0x4128)
 ///   gps + 0x208: dynamic array {vtable, data, count, capacity} of 24-byte entries, entry + 0x08 = MapNode*
 ///   gps + 0x284: float navDistance, +0x288: float navTime

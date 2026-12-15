@@ -34,7 +34,7 @@ Download `TruckPilot-Setup.exe` from the [latest release](../../releases/latest)
 - **OS:** Windows 10 / 11 (x64)
 - **Game:** Euro Truck Simulator 2 (singleplayer)
   - Map format version `907` (ETS2 1.59–1.62)
-  - AI traffic and GPS memory readers verified on **ETS2 1.62.x** (strictly read-only via `ReadProcessMemory`; on other game versions traffic detection disables itself safely and navigation falls back to the active job)
+  - AI traffic and GPS memory readers verified on **ETS2 1.62.x**, last checked on 1.62.4.2 (strictly read-only via `ReadProcessMemory`; on other game versions traffic detection disables itself safely and navigation falls back to the active job)
 - **To build from source:**
   - [.NET 10 SDK](https://dotnet.microsoft.com/)
   - [CMake](https://cmake.org/) + Visual Studio C++ Build Tools (x64)

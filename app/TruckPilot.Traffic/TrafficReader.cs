@@ -63,7 +63,7 @@ public struct TrafficVehicle
 /// Reads the AI traffic vehicles from the memory of the running game. Strictly read-only
 /// (OpenProcess with VM_READ | QUERY_INFORMATION and ReadProcessMemory, nothing else).
 ///
-/// Path (found and checked on ETS2 1.62.3.3, Windows x64):
+/// Path (found on ETS2 1.62.3.3, checked again on 1.62.4.2, Windows x64):
 ///   code signature in eurotrucks2.exe -> static pointer to the traffic manager
 ///   manager + 0xF0: dynamic array {vtable, data, count, capacity} of 16-byte entries, entry + 0 = vehicle pointer
 ///   vehicle: placement at +0x28 (float x, y, z; int16 sector x, z; quaternion w, x, y, z), local box at +0x48,

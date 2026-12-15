@@ -22,6 +22,7 @@ internal static class Program
                 case "raw": return RawList.Run();
                 case "selftest": return SelfTest.Run();
                 case "lanecheck": return LaneCheckCommand.Run(args);
+                case "gps": return Gps();
                 case "sig": return Sig(args);
                 case "dump": return Dump(args);
                 case "ptr": return Ptr(args);
@@ -32,6 +33,7 @@ internal static class Program
                     Console.WriteLine("  list [maxDist]                        the same table once");
                     Console.WriteLine("  track [seconds=30] [hz=20]            follow every vehicle and check speed / heading / persistence");
                     Console.WriteLine("  lanecheck [seconds=20] [maxDist=400]  compare traffic positions with our lane map");
+                    Console.WriteLine("  gps                                   GPS route from game memory next to the SDK's own navigation values");
                     Console.WriteLine("  selftest                              fail-soft paths and read cost");
                     Console.WriteLine("research: raw | respawn [seconds] | sig <pattern...> | dump <addr|exe+rva> [len] | ptr <lo> [hi] [max] | posscan [radius] [samples] [ms]");
                     return 1;
@@ -49,6 +51,20 @@ internal static class Program
         ProcessMemory? pm = ProcessMemory.Open("eurotrucks2", out string err);
         if (pm == null) Console.WriteLine("cannot attach: " + err);
         return pm;
+    }
+
+    /// <summary>The SDK publishes the same distance and time, so a wrong offset in GpsReader shows up as a mismatch.</summary>
+    private static int Gps()
+    {
+        using var reader = new GpsReader();
+        using var tel = new TelemetryReader();
+        GpsSnapshot g = reader.Read();
+        Console.WriteLine($"gps: {g.Status}");
+        Console.WriteLine($"  memory: {g.NavDistance:0.0} m, {g.NavTime:0.0} s");
+        if (tel.TryRead(out TpTelemetry t)) Console.WriteLine($"  SDK:    {t.NavigationDistance:0.0} m, {t.NavigationTime:0.0} s");
+        else Console.WriteLine("  SDK:    no telemetry");
+        foreach (GpsNode n in g.Destinations) Console.WriteLine($"  destination 0x{n.NodeUid:X} at {n.X:0.0} {n.Y:0.0} {n.Z:0.0}");
+        return g.Ok ? 0 : 1;
     }
 
     private static int Sig(string[] args)

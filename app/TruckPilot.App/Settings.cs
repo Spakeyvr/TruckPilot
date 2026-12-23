@@ -212,7 +212,12 @@ internal static class GameFolder
         long now = Environment.TickCount64;
         lock (CacheGate)
         {
-            if (_cachedDir != null && Looks(_cachedDir)) return _cachedDir;
+            if (_cachedDir != null)
+            {
+                if (Looks(_cachedDir)) return _cachedDir;
+                _cachedDir = null;
+                _cachedAtMs = 0;
+            }
             // Avoid hitting Registry + libraryfolders.vdf every 1 s when the game isn't installed; retry every 10 s.
             if (_cachedAtMs != 0 && now - _cachedAtMs < 10_000) return _cachedDir;
         }

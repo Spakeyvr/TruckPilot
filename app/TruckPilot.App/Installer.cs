@@ -253,25 +253,69 @@ internal static class Installer
         {
             if (RemovePlugin(game, elevate: allowElevate) != null) exitCode = 1;
         }
+        if (removeSettings && !RemoveUserData(Settings.Folder)) exitCode = 1;
+        try { ScheduleAppRemoval(); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception) { return 1; }
         try { if (File.Exists(StartMenuLink)) File.Delete(StartMenuLink); } catch { }
         try { if (File.Exists(DesktopLink)) File.Delete(DesktopLink); } catch { }
         try { Registry.CurrentUser.DeleteSubKeyTree(UninstallKey, throwOnMissingSubKey: false); } catch { }
-        if (removeSettings) try { Directory.Delete(Settings.Folder, recursive: true); } catch { }
-        // A running exe cannot delete itself: wait ~2 s using ping (works in WinExe with no console, unlike timeout)
-        // and pass the path via environment variable so special characters in the folder name cannot break cmd.exe.
-        string folder = InstallFolder.TrimEnd('\\', '/');
-        if (Directory.Exists(folder))
-        {
-            var psi = new ProcessStartInfo("cmd.exe", "/c ping -n 3 127.0.0.1 >nul & rmdir /s /q \"%TP_DEL_DIR%\"")
-            {
-                CreateNoWindow = true,
-                UseShellExecute = false,
-                WorkingDirectory = Path.GetTempPath(),
-            };
-            psi.Environment["TP_DEL_DIR"] = folder;
-            Process.Start(psi);
-        }
         return exitCode;
+    }
+
+    private static void ScheduleAppRemoval()
+    {
+        // Move the running executable aside first. A reinstall during the delay owns the new TruckPilot.exe.
+        string folder = Path.GetFullPath(InstallFolder);
+        string exe = Path.Combine(folder, "TruckPilot.exe");
+        if (!File.Exists(exe)) return;
+        string retired = Path.Combine(folder, $"TruckPilot-{Guid.NewGuid():N}.tmp");
+        var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+            "/d /v:off /c ping -n 3 127.0.0.1 >nul & del /q \"%TP_DEL_EXE%\" & rmdir \"%TP_DEL_DIR%\"")
+        {
+            CreateNoWindow = true,
+            UseShellExecute = false,
+            WorkingDirectory = Environment.SystemDirectory,
+        };
+        psi.Environment["TP_DEL_DIR"] = folder;
+        psi.Environment["TP_DEL_EXE"] = retired;
+        File.Move(exe, retired);
+        try { Process.Start(psi)?.Dispose(); }
+        catch
+        {
+            File.Move(retired, exe);
+            throw;
+        }
+    }
+
+    // The data directory can be overridden. Never recursively delete it or follow a redirected logs folder.
+    internal static bool RemoveUserData(string folder)
+    {
+        if (!Directory.Exists(folder)) return true;
+        bool success = true;
+        void DeleteFile(string path)
+        {
+            try { File.Delete(path); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { success = false; }
+        }
+
+        try
+        {
+            if (File.GetAttributes(folder).HasFlag(FileAttributes.ReparsePoint)) return false;
+            foreach (string file in new[] { "settings.json", "settings.json.tmp", "settings.json.bak", "sounds.txt", "wheel.txt" })
+                DeleteFile(Path.Combine(folder, file));
+            string logs = Path.Combine(folder, "logs");
+            if (Directory.Exists(logs))
+            {
+                if (File.GetAttributes(logs).HasFlag(FileAttributes.ReparsePoint)) return false;
+                foreach (string file in new[] { "crash.log", "crash.log.old", "sounds.log", "gps_destinations.log" })
+                    DeleteFile(Path.Combine(logs, file));
+                foreach (var recording in DriveLog.Recordings(logs)) DeleteFile(recording.FullName);
+                if (!Directory.EnumerateFileSystemEntries(logs).Any()) Directory.Delete(logs);
+            }
+            if (!Directory.EnumerateFileSystemEntries(folder).Any()) Directory.Delete(folder);
+            return success;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
     }
 
     /// <summary>Asks a running TruckPilot to close (it listens for this) and waits a moment for it.</summary>

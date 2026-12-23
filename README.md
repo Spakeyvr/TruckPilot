@@ -129,7 +129,9 @@ TruckPilot.exe --sounds <pack-name>
 
 ## Drive Logs & Privacy
 
-While driving, TruckPilot records telemetry and controller data locally to `%LOCALAPPDATA%\TruckPilot\logs\autopilot_*.csv` so issues can be reviewed afterwards. When a new log starts, the oldest `autopilot_*.csv` files are automatically removed to keep the total under 250 MB. Nothing is uploaded. TruckPilot only goes online if you pick the **Tesla** sound pack, to download it from tesla.com.
+TruckPilot stores telemetry and controller data in `%LOCALAPPDATA%\TruckPilot\logs\autopilot_*.csv`. The same folder holds GPS destination changes, sound diagnostics and crash reports. Nothing is uploaded. TruckPilot only goes online if you pick the **Tesla** sound pack, to download it from tesla.com.
+
+When a new recording starts, TruckPilot removes the oldest timestamped drive logs to keep their total under 250 MB. To keep a recording, rename it after the drive to something like `motorway-test.csv`. Renamed recordings also survive uninstall, even if you choose to remove settings and logs. If the data or logs folder is a junction or symbolic link, TruckPilot skips automatic drive log cleanup.
 
 ---
 

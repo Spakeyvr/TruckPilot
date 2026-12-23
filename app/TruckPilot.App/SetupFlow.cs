@@ -46,7 +46,7 @@ internal sealed class SetupFlow : UiPanel
         {
             case 0:
                 Title("Welcome to TruckPilot");
-                Say("TruckPilot steers your truck, keeps the speed and follows the route to your job's destination in Euro Truck Simulator 2. Setting it up takes a minute: find the game, add a small plugin to it, and check your keys.");
+                Say("TruckPilot keeps your truck in its lane, controls speed and follows your GPS route on motorways in Euro Truck Simulator 2. First, find the game, install the plugin and check your keys.");
                 break;
             case 1:
             {
@@ -138,7 +138,7 @@ internal sealed class SetupFlow : UiPanel
             default:
                 Title("Ready");
                 var keys = KeyNames.Describe(Settings.Current.KeyFor(BindAction.Engage));
-                Say($"Start Euro Truck Simulator 2 and drive onto a road. When the steering wheel symbol at the top turns grey, press {keys} and TruckPilot takes over. With a job, it follows the route there.\n\nKeep your hands near the wheel: braking or steering hands control back at once.");
+                Say($"Drive onto a marked road. When the steering wheel symbol turns grey, press {keys} to engage. On motorways, TruckPilot can follow your GPS route.\n\nSteer or brake to take over. Handle intersection turns, traffic lights and stop signs yourself.");
                 break;
         }
         _back.Visible = _step > 0;

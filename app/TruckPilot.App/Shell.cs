@@ -458,12 +458,31 @@ internal sealed class MainForm : Form
     private void StartLoading()
     {
         string? dir = GameFolder.Find();
-        if (dir == null) { _loadFailed = false; _drive.Waiting("Euro Truck Simulator 2 not found", "Choose the game's folder under General.", spinner: false); return; }
-        if (_loading || dir == _loadedFrom) return;
-        _loading = true;
+        if (_loading || (dir != null && string.Equals(dir, _loadedFrom, StringComparison.OrdinalIgnoreCase))) return;
+        // The previous map must not keep driving or cover the loading and missing-game messages.
+        _loadedFrom = null;
+        _drive.Detach();
+        _autopilot?.Dispose(); _autopilot = null;
+        _view?.Dispose(); _view = null;
         _loadFailed = false;
+        if (dir == null)
+        {
+            _drive.Waiting("Euro Truck Simulator 2 not found", "Choose the game's folder under General.", spinner: false);
+            return;
+        }
+        _loading = true;
         _drive.Waiting("Loading the map", "Reading the roads from the game's files. This takes a few seconds.", spinner: true);
-        SlowTick();
+        _sidebar.SetStatus("Loading the map", Theme.C.SubText);
+        // A folder selection made during this load must supersede its result, including errors.
+        void Complete(Action apply)
+        {
+            UiPost(() =>
+            {
+                _loading = false;
+                if (!string.Equals(dir, GameFolder.Find(), StringComparison.OrdinalIgnoreCase)) StartLoading();
+                else apply();
+            });
+        }
         var thread = new Thread(() =>
         {
             try
@@ -474,14 +493,14 @@ internal sealed class MainForm : Form
                 using (var defs = new GameDefs(dir)) lanes = new LaneMap(gameMap, defs);
                 if (ValidateLoadedMap(gameMap, lanes) is string problem)
                 {
-                    UiPost(() => LoadFailed(problem));
+                    Complete(() => LoadFailed(problem));
                     return;
                 }
-                UiPost(() => Loaded(dir, lanes));
+                Complete(() => Loaded(dir, lanes));
             }
             catch (Exception ex)
             {
-                UiPost(() => LoadFailed(ex.Message));
+                Complete(() => LoadFailed(ex.Message));
             }
         }) { IsBackground = true, Name = "map loading" };
         thread.Start();
@@ -499,12 +518,7 @@ internal sealed class MainForm : Form
     private void LoadFailed(string detail)
     {
         if (IsDisposed || Disposing) return;
-        _loading = false;
         _loadFailed = true;
-        _loadedFrom = null;
-        _drive.Detach();
-        _autopilot?.Dispose(); _autopilot = null;
-        _view?.Dispose(); _view = null;
         _drive.Waiting("Could not read the map", detail, spinner: false);
         SlowTick();
     }
@@ -512,11 +526,8 @@ internal sealed class MainForm : Form
     private void Loaded(string dir, LaneMap lanes)
     {
         if (IsDisposed || Disposing) return;
-        _loading = false;
         _loadFailed = false;
         _loadedFrom = dir;
-        _autopilot?.Dispose();
-        _view?.Dispose();
         _view = new DriveView(lanes);
         _autopilot = new Autopilot(lanes);
         _autopilot.AttachWindow(Handle);
@@ -529,7 +540,12 @@ internal sealed class MainForm : Form
         string? game = GameFolder.Find();
         if (game == null) _sidebar.SetStatus("Game not found", c.Bad);
         else if (_loadFailed) _sidebar.SetStatus("Could not read the map", c.Bad);
-        else if (_autopilot == null) _sidebar.SetStatus("Loading the map", c.SubText);
+        else if (_autopilot == null)
+        {
+            // The folder may have returned after it disappeared during a load.
+            if (!_loading && IsHandleCreated) StartLoading();
+            _sidebar.SetStatus("Loading the map", c.SubText);
+        }
         else
         {
             var plugin = Installer.PluginStatus(game);

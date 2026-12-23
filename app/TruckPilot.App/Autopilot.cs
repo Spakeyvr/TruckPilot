@@ -1466,8 +1466,8 @@ internal sealed class DriveLog : IDisposable
             {
                 string folder = Folder;
                 Directory.CreateDirectory(folder);
-                string path = Path.Combine(folder, $"autopilot_{DateTime.Now:yyyyMMdd_HHmmss}.csv");
-                var stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
+                string path = Path.Combine(folder, FormattableString.Invariant($"autopilot_{DateTime.Now:yyyyMMdd_HHmmss_fff}.csv"));
+                var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read);
                 _writer = new StreamWriter(stream);
                 _writer.WriteLine("t,x,y,z,heading_unit,speed_ms,engaged,has_lane,offset_m,angle_deg,curvature,steering_wanted,command,sent,input_steering,effective_steering,player_wheel,yaw_rate,gain,brake,route_ahead,lane,reason,reference_m,lane_change,note,set_kmh,target_kmh,limiter,wanted_accel,throttle_cmd,brake_cmd,player_throttle,player_brake,wheel_pos,wheel_target,wheel_force,wheel_status,vehicles,lead_gap_m,lead_kmh,blocked_left,blocked_right,game_nav_m,route_nav_m,route_lane_change,route_deadline_m,route_maneuver");
                 ThreadPool.QueueUserWorkItem(_ => PruneOldLogs(folder, path));
@@ -1481,13 +1481,27 @@ internal sealed class DriveLog : IDisposable
         _pendingRow = true;
     }
 
+    // Include older logs with second precision. Leave renamed recordings and exports alone.
+    internal static IEnumerable<FileInfo> Recordings(string folder)
+    {
+        var logs = new DirectoryInfo(folder);
+        // Apply the same redirection checks to automatic pruning as to uninstall.
+        if (logs.Attributes.HasFlag(FileAttributes.ReparsePoint)
+            || logs.Parent?.Attributes.HasFlag(FileAttributes.ReparsePoint) == true) yield break;
+        foreach (var file in logs.EnumerateFiles("autopilot_*.csv"))
+        {
+            var stamp = Path.GetFileNameWithoutExtension(file.Name).AsSpan("autopilot_".Length);
+            if (DateTime.TryParseExact(stamp, stamp.Length == 15 ? "yyyyMMdd_HHmmss" : "yyyyMMdd_HHmmss_fff",
+                CultureInfo.InvariantCulture, DateTimeStyles.None, out _)) yield return file;
+        }
+    }
+
     internal static void PruneOldLogs(string folder, string currentPath, long maxTotalBytes = 250L * 1024 * 1024)
     {
         try
         {
             string currentFull = Path.GetFullPath(currentPath);
-            var files = new DirectoryInfo(folder)
-                .EnumerateFiles("autopilot_*.csv")
+            var files = Recordings(folder)
                 .Select(f => { try { return (Info: f, Size: f.Length, Time: f.LastWriteTimeUtc); } catch { return (Info: f, Size: -1L, Time: DateTime.MinValue); } })
                 .Where(x => x.Size >= 0)
                 .OrderBy(x => x.Time)

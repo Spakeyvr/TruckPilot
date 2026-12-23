@@ -64,7 +64,15 @@ public sealed class LaneKeeper(LaneMap map)
     public Func<Lane, Lane?>? RouteChooser
     {
         get => _chooser;
-        set { _chooser = value; if (Route != null) { Route.Choose = value; Route.Rechoose(_pose.S); } }
+        set
+        {
+            _chooser = value;
+            if (Route == null) return;
+            Route.Choose = value;
+            Route.Rechoose(_pose.S);
+            // Traffic and curve preview use this route again before the next steering tick.
+            Route.Extend(_pose.S, PreviewDistance(_speed));
+        }
     }
     private Func<Lane, Lane?>? _chooser;
     /// <summary>True while a lane change is under way.</summary>
@@ -96,13 +104,16 @@ public sealed class LaneKeeper(LaneMap map)
 
     // lane change: the truck is already assigned to the new lane, and the place it should be slides from where it
     // was (about one lane width off) to the new lane's center along a smooth S-shaped curve.
-    public float LaneChangeSeconds = 5.5f;
+    public const float DefaultLaneChangeSeconds = 5.5f;
+    public float LaneChangeSeconds = DefaultLaneChangeSeconds;
     private int _changeDirection, _completedChange;
     private bool _abortingChange;
-    private float _changeFrom, _changeTime, _changeDuration = 5.5f;
+    private float _changeFrom, _changeTime, _changeDuration = DefaultLaneChangeSeconds;
     private Lane? _changeOriginLane;
+    private LaneRoute? _changeOriginRoute;
     private RoutePose _pose;
     private float _error, _errorRate, _speed;
+    private static float PreviewDistance(float speed) => MathF.Max(360f, speed * speed * 1.15f + 60f);
 
     /// <summary>Can lane keeping be switched on right now?</summary>
     public static bool CanEngage(in LaneKeepOutput o) => o.HasLane && MathF.Abs(o.Offset) <= 1.8f && MathF.Abs(o.Angle) <= 0.2f && o.RouteAhead > 30f;
@@ -136,6 +147,7 @@ public sealed class LaneKeeper(LaneMap map)
         _completedChange = 0;
         _abortingChange = false;
         _changeOriginLane = null;
+        _changeOriginRoute = null;
         _xFiltered = _yFiltered = 0;
         _engageTime = 0;
     }
@@ -162,6 +174,9 @@ public sealed class LaneKeeper(LaneMap map)
     /// <summary>The lane next to the one the truck is in (-1 = left, +1 = right, as the driver sees it), if the road has one.</summary>
     public Lane? AdjacentLane(int direction) => Route != null && _pose.Lane != null ? map.AdjacentLane(_pose.Lane, direction) : null;
 
+    public int LaneChangeBlocker(TrafficPicture traffic, int direction, MotorwayChange? crossing) =>
+        crossing?.Direction == direction || AdjacentLane(direction) != null ? traffic.Blocker(direction) : -1;
+
     /// <summary>Lateral distance (m, positive = right) to the adjacent lane on the given side, or null if none.</summary>
     public float? AdjacentLaneOffset(int direction)
     {
@@ -176,7 +191,7 @@ public sealed class LaneKeeper(LaneMap map)
         if (!Engaged || _changeDirection == 0 || _abortingChange || _changeTime > _changeDuration * 0.45f) return false;
         Lane? back = AdjacentLane(-_changeDirection) ?? _changeOriginLane;
         if (back == null) return false;
-        var route = new LaneRoute(map, back) { Choose = _chooser };
+        var route = _changeOriginRoute ?? new LaneRoute(map, back) { Choose = _chooser };
         // Extend before Track when falling back to _changeOriginLane in case the truck already crossed onto the next lane piece.
         route.Extend(0f, MathF.Max(320f, _speed * _speed + 60f));
         if (route.Track(position, forward, 7f) is not RoutePose pose) return false;
@@ -185,6 +200,7 @@ public sealed class LaneKeeper(LaneMap map)
         Route = route;
         _pose = pose;
         _changeOriginLane = null;
+        _changeOriginRoute = null;
         _abortingChange = true;
         _changeDirection = -_changeDirection;
         _changeFrom = pose.Offset;
@@ -195,28 +211,49 @@ public sealed class LaneKeeper(LaneMap map)
     }
 
     /// <summary>Starts a change into the next lane. <paramref name="direction"/>: -1 = left, +1 = right.</summary>
-    public LaneChangeResult RequestLaneChange(int direction, Vector2 position, Vector2 forward)
+    public LaneChangeResult RequestLaneChange(int direction, Vector2 position, Vector2 forward, MotorwayChange? crossing = null)
     {
         if (!Engaged || Route == null) return LaneChangeResult.NotEngaged;
         if (_changeDirection != 0) return LaneChangeResult.Busy;
         if (_speed < 8f) return LaneChangeResult.TooSlow;
-        if (_pose.Lane?.Road == null) return LaneChangeResult.InJunction;
-        if (AdjacentLane(direction) is not Lane target) return LaneChangeResult.NoLaneThere;
-        var route = new LaneRoute(map, target) { Choose = _chooser };
+        if (crossing is { } pending && (pending.Direction != direction || pending.OpensIn > 0)) return LaneChangeResult.InJunction;
+        LaneRoute route;
+        if (crossing is { Merge: false } exit)
+            route = Route.IntoOpening(exit, _pose.S);
+        else
+        {
+            if (_pose.Lane?.Road == null) return LaneChangeResult.InJunction;
+            if (AdjacentLane(direction) is not Lane target) return LaneChangeResult.NoLaneThere;
+            if (crossing is { } merge && target != merge.Target) return LaneChangeResult.InJunction;
+            route = new LaneRoute(map, target) { Choose = _chooser };
+        }
         if (route.Track(position, forward, 7f) is not RoutePose pose) return LaneChangeResult.NoLaneThere;
-        float needed = _speed * LaneChangeSeconds + 60f;
+        float duration = LaneChangeSeconds;
+        if (crossing is { } change)
+        {
+            if (-direction * pose.Offset < 2f) return LaneChangeResult.NoLaneThere;
+            duration = MathF.Min(duration, (change.EndsIn - 4f) / _speed);
+            if (duration < 3f) return LaneChangeResult.LaneEndsSoon;
+        }
+        float needed = _speed * duration + 60f;
         route.Extend(pose.S, Math.Max(needed, MathF.Max(320f, _speed * _speed + 60f)));
         if (route.Length - pose.S < needed) return LaneChangeResult.LaneEndsSoon;
         // Not into a sharp bend (a junction right behind the end of the road): the change would still be under way there.
-        for (float d = 0; d <= needed; d += 5f)
-            if (MathF.Abs(route.CurvatureAt(pose.S + d, 8f)) * _speed * _speed > 2.0f) return LaneChangeResult.BendAhead;
+        for (float d = 0; d <= (crossing == null ? needed : _speed * duration); d += 5f)
+        {
+            if (MathF.Abs(route.CurvatureAt(pose.S + d, 8f)) * _speed * _speed <= 2.0f) continue;
+            if (crossing == null || (d - 4f) / _speed < 3f) return LaneChangeResult.BendAhead;
+            duration = (d - 4f) / _speed;
+            break;
+        }
         _changeOriginLane = _pose.Lane;
+        _changeOriginRoute = crossing != null ? Route : null;
         _abortingChange = false;
         Route = route;
         _pose = pose;
         _changeDirection = direction;
         _changeFrom = pose.Offset;
-        _changeDuration = LaneChangeSeconds;
+        _changeDuration = duration;
         _changeTime = 0;
         _integral = 0;
         return LaneChangeResult.Started;
@@ -273,8 +310,8 @@ public sealed class LaneKeeper(LaneMap map)
 
         float v = MathF.Abs(speed);
         _speed = v;
-        Route.Extend(p.S, MathF.Max(360f, v * v * 1.15f + 60f));  // far enough for SpeedKeeper's coasting curve horizon and the driving view
-        Route.TrimBefore(p.S);
+        Route.Extend(p.S, PreviewDistance(v));
+        Route.TrimBefore(p.S, TrafficLogic.RearHistory(trailerLength, LaneChangeSeconds));
         float ahead = Route.Length - p.S;
         float curvWindow = Math.Clamp(v * 0.35f, 3.5f, 8f);
         float curvature = Route.CurvatureAt(p.S + v * PreviewSeconds, curvWindow);
@@ -285,7 +322,7 @@ public sealed class LaneKeeper(LaneMap map)
         var changeRef = ChangeReference(_changeTime);
         int changing = _changeDirection;
         float progress = changing != 0 ? Math.Clamp(_changeTime / MathF.Max(0.5f, _changeDuration), 0, 1) : 0;
-        if (changing != 0 && progress >= 1) { if (!_abortingChange) _completedChange = changing; _changeDirection = 0; _abortingChange = false; _changeOriginLane = null; }
+        if (changing != 0 && progress >= 1) { if (!_abortingChange) _completedChange = changing; _changeDirection = 0; _abortingChange = false; _changeOriginLane = null; _changeOriginRoute = null; }
 
         // Human-like curve positioning: hug the inside of bends slightly unless there is a lane on the curb side
         // (right in RHT, left in LHT — where a driver sticks to the middle) or a lane change is active.

@@ -108,7 +108,6 @@ internal sealed class Autopilot : IDisposable
     private const float NagTorqueForce = 0.065f;     // light one-hand pressure against the motor (~2 deg+ twist at Stiffness = 10)
     private const float NagTorqueError = 0.0040f;
     private const int NagTorqueTicks = 6;            // held for 60 ms
-    private const float PedalThreshold = 0.05f;
     private const float SpeedStep = 5f / 3.6f;       // F6 / F7
 
     private readonly LaneKeeper _keeper;
@@ -138,9 +137,8 @@ internal sealed class Autopilot : IDisposable
     private Vector2[] _routePoints = [];
     private float[] _routeHeights = [];
     private int _routeVersion;
-    private int _overrideCount, _throttleTakeoverCount;
-    private bool _takeOverThrottleArmed;
-    private float _takeOverThrottleHoldSeconds;
+    private int _overrideCount;
+    private readonly AcceleratorTakeover _acceleratorTakeover = new();
     private LaneKeepOutput _out;
     private string _message = "";
     private bool _warning;
@@ -149,6 +147,7 @@ internal sealed class Autopilot : IDisposable
     // The alert brings the truck to a stop in its lane and holds it there until the driver takes over.
     private bool _takeOverStopping;
     private bool _takeOverAtIntersection;        // stopped for a turn, not for a problem: no hazard lights
+    private float? _mergeStopS;
     private bool _takeOverStopped;
     private readonly HazardSwitch _hazards = new();
     private string _takeOverReason = "";
@@ -161,8 +160,7 @@ internal sealed class Autopilot : IDisposable
     private bool _toggleRequested, _killRequested;
     private int _signal, _signalHandled;         // blinker lever now, and the direction already dealt with while it stays on
     private bool _signalWaiting;
-    private int _cancelBlinker;                  // blinker to switch off after a finished lane change
-    private double _cancelBlinkerUntil;
+    private readonly BlinkerCancel _cancelBlinker = new();
 
     // speed control
     private readonly SpeedKeeper _cruise = new();
@@ -441,6 +439,7 @@ internal sealed class Autopilot : IDisposable
     /// </summary>
     private void BeginTakeOverStop(double now, string reason, bool atIntersection, bool throttlePressed)
     {
+        _mergeStopS = null;
         _takeOverStopping = true;
         _takeOverAtIntersection = atIntersection;
         _takeOverStopped = false;
@@ -449,11 +448,7 @@ internal sealed class Autopilot : IDisposable
         _takeOverUntil = 0;
         _takeOverReason = char.ToUpperInvariant(reason[0]) + reason[1..];
         _wheelAtTakeOver = _wheelFiltered;
-        // If the driver already had the accelerator pressed when the alert started, require a release+press
-        // or a continuous 1.5 s hold before the accelerator alone can end the stop.
-        _takeOverThrottleArmed = !throttlePressed;
-        _takeOverThrottleHoldSeconds = 0f;
-        _throttleTakeoverCount = 0;
+        _acceleratorTakeover.Begin(throttlePressed);
         _noaActive = false;
         _log.Event($"take over: {reason}");
         QueueChime(Chime.TakeOver);
@@ -465,9 +460,6 @@ internal sealed class Autopilot : IDisposable
         _takeOverStopping = false;
         _takeOverUntil = 0;
         _takeOverReason = "";
-        _takeOverThrottleArmed = false;
-        _takeOverThrottleHoldSeconds = 0f;
-        _throttleTakeoverCount = 0;
         if (hadAlert)
         {
             _stopTakeOverAudio = true;
@@ -482,8 +474,7 @@ internal sealed class Autopilot : IDisposable
         _noaSignal = 0;
         _noaPress = 0;
         _noaPressUntil = 0;
-        _cancelBlinker = 0;
-        _cancelBlinkerUntil = 0;
+        _cancelBlinker.Reset();
         _cancelCruiseUntil = 0;
         _nextCancelCruiseAt = 0;
         _cancelCruiseAttempts = 0;
@@ -636,7 +627,7 @@ internal sealed class Autopilot : IDisposable
 
     private TpControl Tick(double now, float dt)
     {
-        bool readOk = _link.TryReadTelemetry(out var t) && (t.PosX != 0 || t.PosZ != 0);
+        bool readOk = _link.TryReadTelemetry(out var t) && t.HasDrivingData;
         FrameStep frame = default;
         if (readOk)
         {
@@ -665,13 +656,24 @@ internal sealed class Autopilot : IDisposable
             _valid = false;
             _hasGoodTelemetry = false;
         }
-        bool live = _valid && t.Paused == 0 && now - _lastFrameChange < 0.5;
+        // The mapping survives a game crash while we hold it open. An unchanged, unpaused
+        // frame means lost contact, even when every seqlock read still succeeds.
+        if (_valid && t.Paused == 0 && now - _lastFrameChange >= 0.5) _valid = false;
+        bool live = _valid && t.Paused == 0;
         bool toggle = _toggleRequested, kill = _killRequested;
         _toggleRequested = _killRequested = false;
 
         if (!_valid)
         {
-            if (_keeper.Engaged || _takeOverStopping) { _takeOverStopping = false; _keeper.Disengage("lost the game"); TriggerTakeOver(now, "Lost contact with the game"); }
+            if (_keeper.Engaged || _takeOverStopping)
+            {
+                _takeOverStopping = false;
+                _keeper.Disengage("lost the game");
+                ClearEngagedAuxState();
+                TriggerTakeOver(now, "Lost contact with the game");
+            }
+            if ((toggle || kill) && now < _takeOverUntil) DismissTakeOver();
+            _speedSteps = 0;
             _out = default;
             _latestTrailers = [];
             _command = _throttleCommand = _brakeCommand = 0;
@@ -743,36 +745,9 @@ internal sealed class Autopilot : IDisposable
         _brakeCount = brakePressed ? _brakeCount + 1 : 0;
         bool braking = _brakeCount >= 3;                                        // 30 ms
         float throttleMargin = MathF.Min(0.15f, 0.8f * MathF.Abs(_throttleCommand - _throttleBaseline));
-        if (playerThrottle > PedalThreshold + throttleMargin) _throttleOverrideUntil = now + 0.3;
-        bool throttleTakeover = false;
-        if (_takeOverStopping)
-        {
-            if (playerThrottle <= PedalThreshold + throttleMargin)
-            {
-                _takeOverThrottleArmed = true;
-                _takeOverThrottleHoldSeconds = 0f;
-                _throttleTakeoverCount = 0;
-            }
-            else if (playerThrottle > 0.16f + throttleMargin)
-            {
-                if (_takeOverThrottleArmed)
-                {
-                    _throttleTakeoverCount++;
-                    throttleTakeover = _throttleTakeoverCount >= 3;
-                }
-                else
-                {
-                    _takeOverThrottleHoldSeconds += dt;
-                    throttleTakeover = _takeOverThrottleHoldSeconds >= 1.5f;
-                }
-            }
-            else
-            {
-                _takeOverThrottleHoldSeconds = 0f;
-                _throttleTakeoverCount = 0;
-            }
-        }
-        else { _throttleTakeoverCount = 0; _takeOverThrottleHoldSeconds = 0f; _takeOverThrottleArmed = false; }
+        bool throttlePressed = playerThrottle > AcceleratorTakeover.PressThreshold + throttleMargin;
+        if (throttlePressed) _throttleOverrideUntil = now + 0.3;
+        bool throttleTakeover = _takeOverStopping && _acceleratorTakeover.Update(frame.NewFrame, now, playerThrottle, throttleMargin);
 
         bool wasEngaged = _keeper.Engaged;
         bool wasActive = wasEngaged || _takeOverStopping;
@@ -878,7 +853,6 @@ internal sealed class Autopilot : IDisposable
         // Advance lane keeping by elapsed game time on new frames only, freezing across duplicate frames and hitches.
         float trailerLen = _latestTrailers.Length > 0 ? MathF.Max(0f, _rigRear - 3f) : 0f;
         _out = _keeper.Update(position, (float)t.PosY, forward, t.Speed, frame.ControllerDt, _yawRate, t.EffectiveSteering, learnDt: frame.ControllerDt, slipAngle: _slipAngle, trailerLength: trailerLen);
-        bool throttlePressed = playerThrottle > PedalThreshold + throttleMargin;
         if (_keeper.TakeStopReason() is string trouble && wasEngaged && !_takeOverStopping)
         {
             bool junction = _out.Lane?.Prefab != null && !(_keeper.Route is LaneRoute at && at.IsHighwayAt(_out.S));
@@ -941,7 +915,7 @@ internal sealed class Autopilot : IDisposable
         if (!ReferenceEquals(steeringPlan, _steeringPlan))
         {
             _steeringPlan = steeringPlan;
-            _keeper.RouteChooser = steeringPlan == null ? null : steeringPlan.MotorwaySuccessor;
+            _keeper.RouteChooser = steeringPlan == null ? null : steeringPlan.MotorwayContinuation;
         }
 
         void SyncRouteCache()
@@ -971,7 +945,8 @@ internal sealed class Autopilot : IDisposable
             float laneW = _out.Lane?.Width ?? LaneLayout.LaneWidth;
             _picture = trafficKnown && _out.HasLane && _keeper.Route is LaneRoute lanes
                 ? TrafficLogic.Assess(lanes, _out.S, _out.Offset, t.Speed, _feed.Users, laneWidth: laneW, rearOverhang: _rigRear + 1.5f,
-                    leftOffset: _keeper.AdjacentLaneOffset(-1), rightOffset: _keeper.AdjacentLaneOffset(1))
+                    leftOffset: _keeper.AdjacentLaneOffset(-1), rightOffset: _keeper.AdjacentLaneOffset(1),
+                    laneChangeSeconds: _keeper.LaneChangeSeconds)
                 : TrafficPicture.Empty;
         }
         AssessTraffic();
@@ -979,6 +954,11 @@ internal sealed class Autopilot : IDisposable
 
         // Blinker state now (read before abort check so an abort can cancel the active blinker cleanly).
         _signal = t.LBlinker != 0 && t.RBlinker == 0 ? -1 : t.RBlinker != 0 && t.LBlinker == 0 ? 1 : 0;
+        void CancelBlinker()
+        {
+            _noaPress = 0;
+            _cancelBlinker.Request(_signal, t.FrameCounter);
+        }
 
         // Abort an early lane change if a vehicle cuts closely into the target lane before we've crossed the line.
         if (_keeper.Engaged && _keeper.ChangingLanes && !_keeper.AbortingLaneChange && _out.LaneChangeProgress < 0.45f && trafficKnown && _keeper.Route is LaneRoute activeRoute)
@@ -1000,7 +980,7 @@ internal sealed class Autopilot : IDisposable
                     RouteAhead = (_keeper.Route?.Length ?? 0) - _keeper.CurrentS,
                     LaneChange = _keeper.LaneChangeDirection, LaneChangeProgress = 0,
                 };
-                if (_signal != 0) { _cancelBlinker = _signal; _cancelBlinkerUntil = now + 0.15; }
+                if (_signal != 0) CancelBlinker();
                 _noaSignal = 0;
                 SyncRouteCache();
                 AssessTraffic();
@@ -1015,6 +995,29 @@ internal sealed class Autopilot : IDisposable
         if (_signal == 0) _log.Note("");
         bool waitingForTraffic = false;
         bool mayChangeLanes = _keeper.Engaged && !_takeOverStopping;
+        // A navigation blinker may have waited for a gap. Recheck the route and the
+        // driver's settings before treating that blinker as a lane-change request.
+        bool routeAvailable = mayChangeLanes && onHighway && _planUsed != null && _advice.OnRoute;
+        var upcoming = routeAvailable && !_keeper.ChangingLanes && _keeper.Route is LaneRoute path
+            ? path.NextMotorwayChange(_planUsed!, _out.S) : null;
+        var crossing = upcoming is { } move && move.CanRequest(_noaActive, t.Speed, _keeper.LaneChangeSeconds) ? upcoming : null;
+        int want = trafficKnown && routeAvailable ? crossing?.Direction ?? (_noaActive ? Math.Sign(_advice.LaneChange) : 0) : 0;
+        float lead = Math.Clamp(t.Speed * 45f, 250f, 1500f) * Math.Max(1, Math.Abs(_advice.LaneChange));
+        bool due = want != 0 && (crossing != null || (_advice.ChangeHere && _advice.Deadline < lead
+            && _advice.Deadline > t.Speed * _keeper.LaneChangeSeconds));
+        bool automatic = due && (crossing != null || (_out.Lane is Lane cur && RoutePlan.IsHighway(cur))) && Settings.Current.RouteLaneChanges;
+        if (_noaSignal != 0 && !_keeper.ChangingLanes && (!automatic || want != _noaSignal))
+        {
+            _noaPress = 0;
+            if (_signal == _noaSignal)
+            {
+                _signalHandled = _signal;
+                CancelBlinker();
+                _noaSignal = 0;
+            }
+            else if (now >= _noaHoldUntil) _noaSignal = 0;
+        }
+        var requested = crossing?.Direction == _signal ? crossing : null;
         if (mayChangeLanes && _signal != 0 && _signal != _signalHandled && !trafficKnown)
         {
             // An empty picture during an outage isn't clearance. Require a new
@@ -1022,7 +1025,8 @@ internal sealed class Autopilot : IDisposable
             _signalHandled = _signal;
             Say("Traffic offline. Change lanes manually.", true, Chime.None);
         }
-        else if (mayChangeLanes && _signal != 0 && _signal != _signalHandled && _picture.Blocker(_signal) is int blocker and >= 0 && _keeper.AdjacentLane(_signal) != null)
+        else if (mayChangeLanes && _signal != 0 && _signal != _signalHandled
+            && _keeper.LaneChangeBlocker(_picture, _signal, requested) is int blocker and >= 0)
         {
             // Someone is there, or coming up fast: wait with the blinker on, and show that vehicle in red.
             _signalWaiting = waitingForTraffic = true;
@@ -1032,7 +1036,7 @@ internal sealed class Autopilot : IDisposable
         }
         else if (mayChangeLanes && _signal != 0 && _signal != _signalHandled)
         {
-            var answer = _keeper.RequestLaneChange(_signal, position, forward);
+            var answer = _keeper.RequestLaneChange(_signal, position, forward, requested);
             if (answer == LaneChangeResult.Started)
             {
                 _signalHandled = _signal;
@@ -1054,35 +1058,30 @@ internal sealed class Autopilot : IDisposable
         int finished = _keeper.TakeCompletedLaneChange();
         if (finished != 0)
         {
-            if (_signal == finished) { _cancelBlinker = finished; _cancelBlinkerUntil = now + 0.15; }
+            if (_signal == finished) CancelBlinker();
             if (_noaSignal == finished) _noaSignal = 0; // clear so our own auto-cancel is not mistaken for a manual cancel
         }
 
         // Navigate on Autopilot (highway-only): a lane change the route needs is done like the driver's own, by switching
         // the blinker on (so the same traffic checks apply and the game shows it). Active only once transitioned to NoA on a highway.
         {
-            int want = trafficKnown && _keeper.Engaged && _noaActive && _planUsed != null && _advice.OnRoute ? Math.Sign(_advice.LaneChange) : 0;
-            float lead = Math.Clamp(t.Speed * 45f, 250f, 1500f) * Math.Max(1, Math.Abs(_advice.LaneChange));
-            bool due = want != 0 && _advice.ChangeHere && _advice.Deadline < lead;
-            if (due && _out.Lane is Lane cur && (!RoutePlan.IsHighway(cur) || !Settings.Current.RouteLaneChanges))
+            if (due && !automatic)
             {
                 if (_cityLaneHint != want) { _cityLaneHint = want; Say($"Route: change to the {(want < 0 ? "left" : "right")} lane (blinker)", false, Chime.None); }
-                due = false;
             }
             else if (want == 0) _cityLaneHint = 0;
-            if (_keeper.Engaged && now >= _noaHoldUntil && now > _cancelBlinkerUntil + 0.4 && !_keeper.ChangingLanes)
+            if (_keeper.Engaged && now >= _noaHoldUntil && _cancelBlinker.CanSignalAgain(now) && !_keeper.ChangingLanes)
             {
-                if (_noaSignal == 0 && due && _signal == 0 && t.HazardWarning == 0 && now >= _noaSuppressedUntil)
+                if (_noaSignal == 0 && automatic && _signal == 0 && t.HazardWarning == 0 && now >= _noaSuppressedUntil)
                 {
                     _noaSignal = want; NoaPress(want, now);
                     Say($"Moving {(want < 0 ? "left" : "right")} for the route", false, Chime.None);
-                    _log.Note($"route: lane change {(want < 0 ? "left" : "right")}, {_advice.Deadline:0} m left");
+                    _log.Note($"route: lane change {(want < 0 ? "left" : "right")}, {crossing?.EndsIn ?? _advice.Deadline:0} m left");
                 }
-                else if (_noaSignal != 0 && _signal == _noaSignal && want != _noaSignal) { NoaPress(_noaSignal, now); _noaSignal = 0; }    // no longer needed
                 else if (_noaSignal != 0 && _signal != _noaSignal)
                 {
                     // If the driver manually cancelled NoA's blinker before the lane change happened, respect it for 15 s.
-                    if (finished == 0 && _cancelBlinker == 0 && _signal == 0 && want == _noaSignal) _noaSuppressedUntil = now + 15.0;
+                    if (finished == 0 && _signal == 0 && want == _noaSignal) _noaSuppressedUntil = now + 15.0;
                     _noaSignal = 0;
                 }
             }
@@ -1111,7 +1110,7 @@ internal sealed class Autopilot : IDisposable
                     }
                     else
                     {
-                        // A lane change still waiting for this route is off. _noaSignal stays set: the block above then cancels its blinker.
+                        // Cancel the route blinker on the next tick.
                         if (_noaSignal != 0 && _signal == _noaSignal) _signalHandled = _signal;
                         Say("Destination reached: following the road", false, Chime.Arrived);
                     }
@@ -1129,15 +1128,28 @@ internal sealed class Autopilot : IDisposable
         {
             float approachHorizon = Math.Clamp(speedAbs * speedAbs / 2.6f + 22f, 40f, 115f);
             var upcomingTurn = UpcomingIntersectionTurnInfo(approachHorizon);
+            // A missed exit continues straight. On an entry the lane ends:
+            // leave room to stop if the gap never opens.
+            if (!_keeper.ChangingLanes && upcoming is { Merge: true } merge
+                && merge.StopBeforeMerge(!trafficKnown || _picture.Blocker(merge.Direction) >= 0) is float room)
+            {
+                if (room < approachHorizon) stopDistance = room;
+                if (room <= speedAbs * speedAbs / 5f + 4f)
+                {
+                    BeginTakeOverStop(now, "Unable to merge", atIntersection: false, throttlePressed);
+                    _mergeStopS = _out.S + room;
+                }
+            }
             if (!_takeOverStopping && _keeper.Engaged && upcomingTurn is var (turnReason, turnDist))
             {
-                stopDistance = MathF.Max(0f, turnDist - 5f);
+                stopDistance = MathF.Min(stopDistance ?? float.MaxValue, MathF.Max(0f, turnDist - 5f));
                 float triggerDist = Math.Clamp(speedAbs * 2.0f, 16f, 30f);
                 if (turnDist <= triggerDist) BeginTakeOverStop(now, turnReason, atIntersection: true, throttlePressed);
             }
             else if (_takeOverStopping)
             {
                 if (_takeOverAtIntersection) stopDistance = upcomingTurn is { } ut ? MathF.Max(0f, ut.Distance - 4f) : 0f;
+                else if (_mergeStopS is float stopS) stopDistance = MathF.Max(0, stopS - _out.S);
                 else if (!_keeper.Engaged) stopDistance = speedAbs * speedAbs / 5f;         // no lane to follow: firmly
                 else
                 {
@@ -1318,7 +1330,8 @@ internal sealed class Autopilot : IDisposable
             }
             _cruise.TimeGap = Settings.Current.TimeGap;
             _speedOut = _cruise.Update(t.Speed, frame.ControllerDt, _keeper.Route, _out.S, _picture.Lead, _throttleOverride,
-                speedDt: frame.SpeedDt, stopDistance: stopDistance, forceStop: _takeOverStopping, gameCruiseControl: gameCruise);
+                speedDt: frame.SpeedDt, stopDistance: stopDistance, forceStop: _takeOverStopping, gameCruiseControl: gameCruise, trafficKnown: trafficKnown,
+                crossing: upcoming);
             _throttleCommand = _speedOut.Throttle; _brakeCommand = _speedOut.Brake;
         }
         else { _throttleCommand = _brakeCommand = 0; _throttleOverride = false; _speedOut = default; }
@@ -1346,17 +1359,18 @@ internal sealed class Autopilot : IDisposable
             _command *= MathF.Exp(-dt / tau);
             if (MathF.Abs(_command) < 0.0005f) _command = 0;
         }
-        _log.Add(now, t, _keeper, _out, _command, playerWheel, _yawRate);
-        _log.AddExtra(_cruise.SetSpeed, _speedOut, _throttleCommand, _brakeCommand, playerThrottle, playerBrake, _wheel, _picture, trafficKnown ? _feed.Users.Length : -1, t.NavigationDistance, _planUsed != null ? _advice : null);
+        if (!_observeOnly)
+        {
+            _log.Add(now, t, _keeper, _out, _command, playerWheel, _yawRate);
+            _log.AddExtra(_cruise.SetSpeed, _speedOut, _throttleCommand, _brakeCommand, playerThrottle, playerBrake, _wheel, _picture, trafficKnown ? _feed.Users.Length : -1, t.NavigationDistance, _planUsed != null ? _advice : null);
+        }
 
         // After a finished lane change the blinker is switched off again with a short press of its key,
         // stopping immediately if ETS2's own auto-cancel already turned it off (so we never toggle it back on).
         var buttons = TpButtons.None;
-        if (_cancelBlinker != 0)
-        {
-            if (now < _cancelBlinkerUntil && _keeper.Engaged && _signal == _cancelBlinker) buttons = _cancelBlinker < 0 ? TpButtons.LBlinker : TpButtons.RBlinker;
-            else _cancelBlinker = 0;
-        }
+        bool blinkerDown = ((TpButtons)t.SentButtons & (TpButtons.LBlinker | TpButtons.RBlinker)) != 0;
+        int cancel = _cancelBlinker.Update(now, t.FrameCounter, _keeper.Engaged ? _signal : 0, blinkerDown);
+        if (cancel != 0) buttons = cancel < 0 ? TpButtons.LBlinker : TpButtons.RBlinker;
         if (_noaPress != 0)
         {
             if (now < _noaPressUntil && _keeper.Engaged) buttons |= _noaPress < 0 ? TpButtons.LBlinker : TpButtons.RBlinker;

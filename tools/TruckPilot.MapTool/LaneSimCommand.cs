@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Numerics;
 using TruckPilot.Core;
+using TruckPilot.Ipc;
 using TruckPilot.Map;
 
 namespace TruckPilot.MapTool;
@@ -39,6 +40,15 @@ internal static class LaneSimCommand
             && crossing.Project(car.Position, 85, 95, 3, 0) == null;
         Console.WriteLine($"{(ok ? "PASS" : "FAIL")}  traffic on overlapping decks and projection limits");
         {
+            var sample = new TpTelemetry { PosZ = 10, Speed = 12 };
+            bool valid = sample.HasDrivingData && !default(TpTelemetry).HasDrivingData
+                && !(sample with { InputSteering = float.NaN }).HasDrivingData
+                && !(sample with { PosX = double.PositiveInfinity }).HasDrivingData
+                && !(sample with { Speed = float.NaN }).HasDrivingData;
+            ok &= valid;
+            Console.WriteLine($"{(valid ? "PASS" : "FAIL")}  invalid telemetry rejected before driver input filtering");
+        }
+        {
             // Recorded 2026-12-14. The ger31 city approach uses an expressway
             // lane template. GPS used to take the right turn through mod_ger_75.
             static Vector2 Dir(float h) => new(-MathF.Sin(h * MathF.Tau), -MathF.Cos(h * MathF.Tau));
@@ -46,6 +56,9 @@ internal static class LaneSimCommand
             var approach = At(18349.83f, 38.36f, 20173.57f, 0.6348f);
             var destLane = At(18310.87f, 49.76f, 20520f, 0.49465f);
             var graph = new LaneGraph(lanes);
+            bool cityOk = RoutePlan.FindCity(graph, "berlin") is { IsDepot: false };
+            ok &= cityOk;
+            Console.WriteLine($"{(cityOk ? "PASS" : "FAIL")}  city-only destinations keep lane keeping on arrival");
             var plan = new RoutePlan(graph, new Destination("", "", destLane.Points[0], [destLane.Index], false));
             var pos = new Vector2(18349.83f, 20173.57f);
             var advice = plan.Advise(approach, LaneGraph.Along(approach, pos));
@@ -68,6 +81,92 @@ internal static class LaneSimCommand
                 && plan.MotorwaySuccessor(split) is Lane ramp && ramp == plan.BestSuccessor(split);
             ok &= localOk && motorwayOk;
             Console.WriteLine($"{(localOk && motorwayOk ? "PASS" : "FAIL")}  NoA: motorway {exit.Maneuver} ({motorwayOk}), city {advice.Maneuver} in {advice.ManeuverIn:0.0} m ({localOk}), turn detected {raw.UpcomingIntersectionTurn(at, 50).Found}, straight {(!safe.UpcomingIntersectionTurn(at, 50).Found)}");
+
+            // The outside lane takes a parallel collector for 1.2 km, then
+            // rejoins the same motorway. A through trip should move left once.
+            var onward = At(11756.33f, 76.56f, 15357.43f, 0.26210f);
+            var main = new RoutePlan(graph, new Destination("", "", onward.Points[0], [onward.Index], false));
+            var outer = At(13010.82f, 73.62f, 14649.94f, 0.25436f);
+            var stay = main.Advise(outer, LaneGraph.Along(outer, new(13010.82f, 14649.94f)));
+            var viaMain = LaneKeepSim.Run(lanes, new(13010.82f, 14649.94f), 73.62f, 0.25436f, 16.1f, 40,
+                setSpeed: 85 / 3.6f, plan: main, chooser: main.MotorwayContinuation, gameFps: 60, settle: 1);
+            bool through = stay is { LaneChange: -1, ChangeHere: true } && viaMain.Ended == null
+                && viaMain.LaneChangeDurations is [> 5.4f and < 5.6f] && viaMain.MaxOffset < 0.6f;
+            ok &= through;
+            Console.WriteLine($"{(through ? "PASS" : "FAIL")}  move left to stay on the motorway instead of taking the parallel slip road");
+
+            // The separate ramp has no lane to change into until just before
+            // the merge. Its single-lane bends should never trigger a blinker.
+            var entryLane = At(12194.04f, 78.05f, 15030.52f, 0.35070f);
+            var entry = new LaneRoute(lanes, entryLane) { Choose = main.MotorwayContinuation };
+            entry.Extend(0, 360);
+            var join = entry.NextMotorwayChange(main, 0);
+            var viaRamp = LaneKeepSim.Run(lanes, new(12194.04f, 15030.52f), 78.05f, 0.35070f, 20, 18,
+                setSpeed: 85 / 3.6f, plan: main, chooser: main.MotorwayContinuation, gameFps: 60, settle: 1);
+            bool merging = join is { Direction: -1, Merge: true } m && !m.Due(20, 5.5f)
+                && entry.NextMotorwayChange(main, m.OpensIn - 15) is { } close && close.Due(20, 5.5f)
+                && viaRamp.Ended == null && viaRamp.LaneChangeDurations is [>= 3 and <= 5.6f] && viaRamp.MaxOffset < 0.6f;
+            ok &= merging;
+            Console.WriteLine($"{(merging ? "PASS" : "FAIL")}  wait for the merge lane, then complete one controlled change to the left");
+
+            var offRamp = At(14765.86f, 64.05f, 13531.82f, 0.76106f);
+            var leave = new RoutePlan(graph, new Destination("", "", offRamp.Points[0], [offRamp.Index], false));
+            var exitLane = At(14508.53f, 63.19f, 13557.53f, 0.755f);
+            var highway = new LaneRoute(lanes, exitLane) { Choose = leave.MotorwayContinuation };
+            highway.Extend(0, 360);
+            var open = highway.NextMotorwayChange(leave, 0);
+            var leaving = LaneKeepSim.Run(lanes, new(14508.53f, 13557.53f), 63.19f, 0.755f, 20, 16,
+                setSpeed: 85 / 3.6f, plan: leave, chooser: leave.MotorwayContinuation, gameFps: 60, settle: 1);
+            bool exitOk = open is { Direction: 1, Merge: false } && leaving.LaneChangeDurations is [>= 3 and <= 5.6f]
+                && leaving.MaxOffset < 0.6f && raw.NextMotorwayChange(plan, at) == null;
+            ok &= exitOk;
+            Console.WriteLine($"{(exitOk ? "PASS" : "FAIL")}  cross into an opening exit lane with a controlled lane change");
+
+            var keeper = new LaneKeeper(lanes) { RouteChooser = leave.MotorwayContinuation };
+            var o = keeper.Update(new(14508.53f, 13557.53f), 63.19f, Dir(0.755f), 20, 0.02f);
+            bool gaps = keeper.TryEngage(o);
+            var original = keeper.Route!;
+            var opening = original.NextMotorwayChange(leave, o.S)!.Value;
+            // Get to the opening without taking the exit spline. A car in the
+            // new lane blocks the request even though we are inside a prefab.
+            float startS = o.S;
+            for (float d = 0; d < opening.OpensIn + 2; d += 0.5f)
+            {
+                var (p, f, y) = original.Sample(startS + d);
+                o = keeper.Update(p, y, f, 20, 0.025f);
+            }
+            var (point, along, ground) = original.Sample(o.S);
+            var turn = original.NextMotorwayChange(leave, o.S);
+            var adjacent = car with { Position = point + 4.5f * new Vector2(-along.Y, along.X), Height = ground, Forward = along, Speed = 20 };
+            var traffic = TrafficLogic.Assess(original, o.S, 0, 20, [adjacent]);
+            gaps &= turn is { OpensIn: <= 0, Direction: 1 } && keeper.LaneChangeBlocker(traffic, 1, turn) == 0
+                && keeper.LaneChangeBlocker(TrafficPicture.Empty, 1, turn) == -1 && !keeper.ChangingLanes
+                && turn.Value.StopBeforeMerge(true) == null
+                && join!.Value.StopBeforeMerge(true) is > 0
+                && keeper.RequestLaneChange(1, point, along, turn) == LaneChangeResult.Started
+                && keeper.ChangingLanes && keeper.CurrentOffset < -3f
+                && TrafficLogic.OverlapsLaneChange(keeper.Route!, keeper.CurrentS, 15, adjacent)
+                && keeper.TryAbortLaneChange(point, along) && keeper.Route == original && keeper.AbortingLaneChange;
+            ok &= gaps;
+            Console.WriteLine($"{(gaps ? "PASS" : "FAIL")}  blocked exit waits on the through lane, cut-in aborts, blocked merge has stopping room");
+
+            // Recorded at 170.44 s and 171.68 s. Waiting for the 1.2 s NoA
+            // handoff left just 5 m to the taper and commanded a stop on a clear road.
+            var rejoin = At(6868.22f, 41.78f, 15480.31f, 0.06651f);
+            var beyond = At(6818.26f, 41.79f, 15378.89f, 0.06944f);
+            var resume = new RoutePlan(graph, new Destination("", "", beyond.Points[^1], [beyond.Index], false));
+            var approachRoute = new LaneRoute(lanes, rejoin);
+            approachRoute.Extend(0, 360);
+            var atEngage = approachRoute.NextMotorwayChange(resume, LaneGraph.Along(rejoin, new(6868.22f, 15480.31f)));
+            var late = approachRoute.NextMotorwayChange(resume, LaneGraph.Along(rejoin, new(6856.92f, 15454.88f)));
+            var replay = LaneKeepSim.Run(lanes, new(6868.22f, 15480.31f), 41.78f, 0.06651f, 23.15f, 8,
+                setSpeed: 85 / 3.6f, plan: resume, chooser: resume.MotorwayContinuation, gameFps: 60, settle: 0.5f);
+            bool clearMerge = atEngage is { Merge: true, Direction: -1 } early && early.CanRequest(false, 23.15f, 5.5f)
+                && early.StopBeforeMerge(false) == null && late is { TargetIn: > 4 and < 6 } nearEnd
+                && nearEnd.StopBeforeMerge(false) == null && nearEnd.StopBeforeMerge(true) != null
+                && replay.LaneChangeDurations is [>= 3 and < 4] && replay.MaxBrake < 0.05f && replay.MinSpeed > 22;
+            ok &= clearMerge;
+            Console.WriteLine($"{(clearMerge ? "PASS" : "FAIL")}  re-engage on clear acceleration lane without a takeover stop (peak brake {replay.MaxBrake:0.000})");
         }
         var target = new LaneRoute(lanes, new Lane { Points = [new(0, 0), new(50, 0)], Heights = [0, 0] });
         var rearCar = car with { Position = new(-6, 0) };
@@ -78,6 +177,25 @@ internal static class LaneSimCommand
             && !TrafficLogic.OverlapsLaneChange(target, 2, 15, car with { Position = new(18, 0) });
         ok &= overlap;
         Console.WriteLine($"{(overlap ? "PASS" : "FAIL")}  lane-change overlap at route start and long trailer clearance");
+        {
+            var straight = new LaneRoute(lanes, new Lane { Points = [new(0, 0), new(500, 0)], Heights = [0, 0] });
+            // Both closing cars reach the truck or trailer after the early-abort window, before completion.
+            int Blocker(float x, float speed) => TrafficLogic.Assess(straight, 200, 0, 20,
+                [car with { Position = new(x, -4.5f), Speed = speed }], rearOverhang: 25).BlockerLeft;
+            bool safe = Blocker(255, 10) == 0 && Blocker(68, 40) == 0
+                && Blocker(255, 20) == -1 && Blocker(68, 20) == -1
+                && Blocker(350, 10) == -1 && Blocker(150, float.NaN) == 0
+                && Blocker(300, float.NaN) == 0 && Blocker(300, 0) == 0;
+            // A car 201 m behind reaches the trailer in 4.35 s. Check both the
+            // approach before a freshly started route and an existing route.
+            int Rear(float s, float behind, float seconds) => TrafficLogic.Assess(straight, s, 0, 8,
+                [car with { Position = new(s - behind, -4.5f), Speed = 48 }], rearOverhang: 25, laneChangeSeconds: seconds).BlockerLeft;
+            foreach (float s in new[] { 100f, 300f })
+                safe &= Rear(s, 201, 5.5f) == 0 && Rear(s, 201, 3) == -1
+                    && Rear(s, 270, 5.5f) == -1 && Rear(s, 270, 7) == 0;
+            ok &= safe;
+            Console.WriteLine($"{(safe ? "PASS" : "FAIL")}  lane changes check closing traffic through completion");
+        }
         var caseStart = start;
         if (args.Length == 1)
         {
@@ -217,10 +335,13 @@ internal static class LaneSimCommand
             var sk = new SpeedKeeper { SetSpeed = 25 };
             var route = new LaneRoute(lanes, new Lane { Points = [new(0, 0), new(40, 0)], Heights = [0, 0] });
             var straight = sk.Curves(route, 0, 20);
+            route.Extend(0, 80);
+            bool wasDeadEnd = route.DeadEnd;
             route.Choose = _ => new Lane { Points = [new(40, 0), new(40, 50)], Heights = [0, 0] };
+            route.Rechoose(0);
             route.Extend(0, 80);
             var turn = sk.Curves(route, 0, 20);
-            bool updated = turn.Here < straight.Here && turn == new SpeedKeeper { SetSpeed = 25 }.Curves(route, 0, 20)
+            bool updated = wasDeadEnd && turn.Here < straight.Here && turn == new SpeedKeeper { SetSpeed = 25 }.Curves(route, 0, 20)
                 && sk.Curves(crossing, 0, 20) == new SpeedKeeper { SetSpeed = 25 }.Curves(crossing, 0, 20);
             ok &= updated;
             Console.WriteLine($"{(updated ? "PASS" : "FAIL")}  curve preview updates after route extension and replacement");
@@ -235,6 +356,11 @@ internal static class LaneSimCommand
                 smooth &= last.Brake >= 0.34f && last.Throttle == 0;
                 for (int i = 0; i < 100; i++)
                 {
+                    last = sk.Update(0, dt, null, 0, trafficKnown: false);
+                    smooth &= last.Brake >= 0.34f && last.Throttle == 0;
+                }
+                for (int i = 0; i < 100; i++)
+                {
                     var next = sk.Update(0, dt, null, 0, new LeadVehicle(10, 3));
                     smooth &= next.Throttle * next.Brake == 0 && last.Brake - next.Brake <= 1.5f * dt + 1e-5f
                         && next.Throttle - last.Throttle <= dt + 1e-5f;
@@ -243,7 +369,45 @@ internal static class LaneSimCommand
                 smooth &= last.Throttle > 0 && last.Brake == 0;
             }
             ok &= smooth;
-            Console.WriteLine($"{(smooth ? "PASS" : "FAIL")}  stop and go releases brake smoothly before applying throttle");
+            Console.WriteLine($"{(smooth ? "PASS" : "FAIL")}  standstill hold survives traffic outage and releases smoothly when the lead moves");
+        }
+        {
+            var sk = new SpeedKeeper { SetSpeed = 25 };
+            for (int i = 0; i < 100; i++) sk.Update(15, 0.01f, null, 0);
+            // The reminder can expire after the intersection scan, without a stop distance.
+            var stop = sk.Update(15, 0.01f, null, 0, forceStop: true);
+            bool stopping = stop.Throttle == 0 && stop.Brake > 0 && stop.Limiter == SpeedLimiter.Stop;
+            ok &= stopping;
+            Console.WriteLine($"{(stopping ? "PASS" : "FAIL")}  takeover immediately cuts power and brakes without a distance");
+        }
+        {
+            var pedal = new AcceleratorTakeover();
+            pedal.Begin(alreadyPressed: false);
+            // At 30 fps one frame of old throttle can be read three or four times.
+            bool deliberate = !pedal.Update(true, 0.03, 0.9f, 0.15f)
+                && !pedal.Update(false, 0.04, 0.9f, 0.15f) && !pedal.Update(false, 0.05, 0.9f, 0.15f)
+                && !pedal.Update(true, 0.07, 0, 0);
+            pedal.Begin(alreadyPressed: true);
+            deliberate &= !pedal.Update(true, 1, 0.5f, 0) && !pedal.Update(true, 2.49, 0.5f, 0)
+                && !pedal.Update(false, 2.5, 0.5f, 0) && pedal.Update(true, 2.51, 0.5f, 0);
+            pedal.Begin(alreadyPressed: true);
+            deliberate &= !pedal.Update(true, 3, 0, 0) && !pedal.Update(true, 3.03, 0.5f, 0)
+                && !pedal.Update(true, 3.07, 0.5f, 0) && pedal.Update(true, 3.10, 0.5f, 0);
+            ok &= deliberate;
+            Console.WriteLine($"{(deliberate ? "PASS" : "FAIL")}  accelerator takeover needs fresh frames and respects a held pedal");
+        }
+        {
+            // Traffic drops out while the game is still seeing the initial navigation press.
+            var cancel = new BlinkerCancel();
+            cancel.Request(-1, 10);
+            bool separate = cancel.Update(0, 10, -1, true) == 0 && cancel.Update(0.01, 10, -1, false) == 0
+                && cancel.Update(0.03, 11, -1, true) == 0 && cancel.Update(0.06, 12, -1, false) == -1
+                && cancel.Update(0.07, 12, -1, false) == -1 && cancel.Update(0.09, 13, 0, true) == 0 && !cancel.Pending;
+            cancel.Request(1, 14);
+            separate &= cancel.Update(0.12, 14, 1, true) == 0 && cancel.Update(0.15, 15, 0, false) == 0 && !cancel.Pending
+                && !cancel.CanSignalAgain(0.2) && cancel.CanSignalAgain(0.6);
+            ok &= separate;
+            Console.WriteLine($"{(separate ? "PASS" : "FAIL")}  blinker cancellation waits for release and respects game auto-cancel");
         }
         {
             // Regression test (B1): with game cruise control active, SpeedKeeper sends no throttle but still brakes for slower traffic.

@@ -60,7 +60,8 @@ internal sealed class TrafficFeed : IDisposable
             {
                 _latest = new Snapshot([], [], [], started, false, reader.Status, ++_seq, simTime);
                 // Wait on _stop (not _wake) so NotifyFrame never busy-spins this AboveNormal thread when traffic is unavailable.
-                if (_stop.Wait(1000)) break;
+                // Retry a torn read promptly. Missing games and unsupported versions back off.
+                if (_stop.Wait(reader.GameVersion.Length > 0 ? 50 : 1000)) break;
                 continue;
             }
             var users = new RoadUser[n]; var shown = new ShownVehicle[n]; var ids = new uint[n];

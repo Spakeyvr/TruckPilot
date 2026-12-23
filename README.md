@@ -10,7 +10,7 @@ A Tesla-style driver-assistance (ADAS) app and driving visualization for **Euro 
 
 - **Lane Keeping (`LaneKeeper`)** — Reads the road network directly from your installed ETS2 map archives (`base_map.scs`, `def.scs`, and `dlc_*.scs`), including prefab junction curves, smooth road-offset transitions at motorway tunnels, and unmarked/dirt road detection (disallows engaging on roads with no lane lines while continuing smoothly if already engaged).
 - **Adaptive Cruise & Curve Speed Control (`SpeedKeeper`)** — Follows road speed limits with a configurable offset, slows smoothly for curves and exit ramps, keeps a configurable time gap (`1.6 s`, `2.2 s`, or `3.0 s`) behind traffic down to a full stop, and lets the accelerator temporarily override speed without disengaging.
-- **Lane Changes** — Using the game's blinkers changes one lane smoothly when clear, checking adjacent traffic (including full trailer length) and aborting early if another vehicle cuts into the target lane. When traffic data is unavailable or at least half a second old, new assisted lane changes are disabled. Signal again after traffic returns. While offline, take over braking for traffic yourself.
+- **Lane Changes** — Use the game's blinkers to request a one-lane change. TruckPilot checks closing speeds over the full maneuver, allows room for the trailer and can abort early if another vehicle cuts in. When traffic data is unavailable or at least half a second old, new assisted lane changes are disabled. Signal again after traffic returns. If already stopped behind traffic, TruckPilot holds the brake during an outage. While moving, take over braking for traffic yourself.
 - **Highway-Only Navigate on Autopilot** — Follows any route set in the game's GPS (jobs, pickups, fuel/service stops, and custom map waypoints), falling back to the active job from the game plugin on other game versions. Plans a lane-level route across the map, takes motorway forks/exits, and performs automatic motorway lane changes when enabled. Always engages in normal Autopilot first and smoothly transitions into Navigate on Autopilot on highways.
 - **Driver-Assistance Display (`DriveView`)** — Clean dark/light 3D driving view featuring:
   - Smoothly animated merge/split transition between two blue lane lines (Autopilot) and the single centered blue path planner (Navigate on Autopilot)
@@ -72,7 +72,7 @@ powershell -ExecutionPolicy Bypass -File tools\drive.ps1
 ### Offline tests & verification
 
 ```powershell
-# Run the 10-case offline lane keeping, lane change, and speed control simulation on the real ETS2 map
+# Run offline steering, traffic, navigation, pedal and wheel checks on the installed ETS2 map
 dotnet run --project tools\TruckPilot.MapTool -c Release -- lane-sim
 
 # Verify map sector parsing and road-to-prefab lane alignment

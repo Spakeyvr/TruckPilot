@@ -292,9 +292,9 @@ internal sealed partial class DriveView(LaneMap map) : IDisposable
         }
         if (s.Connected && s.Engaged && s.Signal != 0 && (s.Lane.LaneChange == s.Signal || (s.Lane.LaneChange == 0 && s.SignalWaiting))) DrawSignal(g, s);
         if (s.Connected && s.Engaged && s.NagStage >= 2 && !s.TakeOverNow) DrawNagGlow(g, width, height, s);
-        DrawHud(g, width, height, s);
+        if (s.Connected || !s.TakeOverNow) DrawHud(g, width, height, s);
         if (s.Connected && s.Engaged && s.NagStage > 0 && !s.TakeOverNow) DrawNagCard(g, width, s);
-        if (s.Connected && s.TakeOverNow) DrawTakeOverOverlay(g, width, height, s);
+        if (s.TakeOverNow) DrawTakeOverOverlay(g, width, height, s);
     }
 
     private void DisposeHudFonts()

@@ -10,6 +10,7 @@ public sealed class RoadShape
     public required RoadItem Road;
     public RoadLook? Look;
     public RoadLaneSlot[] Slots = [];
+    internal int FirstLaneIndex; // LaneMap adds one lane per slot, in slot order.
     /// <summary>Per-slot lateral offset at Node0 (t = 0) when smoothly tapering from a connected road with a different
     /// median/lane offset (e.g. motorway tunnel portals); null when constant along the road item.</summary>
     public float[]? StartOffsets;
@@ -263,6 +264,7 @@ public sealed class LaneMap
             Roads.Add(shape);
             AddToGrid(_roadCells, shape, shape.Min - new Vector2(reach), shape.Max + new Vector2(reach));
 
+            shape.FirstLaneIndex = Lanes.Count;
             for (int si = 0; si < slots.Length; si++)
             {
                 var slot = slots[si];
@@ -762,11 +764,11 @@ public sealed class LaneMap
     {
         if (direction == 0 || lane.Road is not RoadShape road || lane.Points.Length == 0) return null;
         int side = Math.Sign(direction);
-        var mid = lane.Points[lane.Points.Length / 2];
         Lane? best = null;
         float bestGap = float.MaxValue;
-        foreach (var c in LanesNear(mid.X, mid.Y, 12f))
+        for (int i = 0; i < road.Slots.Length; i++)
         {
+            var c = Lanes[road.FirstLaneIndex + i];
             if (ReferenceEquals(c, lane) || !ReferenceEquals(c.Road, road) || !c.Drivable || c.Slot.WithItem != lane.Slot.WithItem) continue;
             float d = c.Slot.Offset - lane.Slot.Offset;
             if (!lane.Slot.WithItem) d = -d; // positive = c is to the right in lane's direction of travel

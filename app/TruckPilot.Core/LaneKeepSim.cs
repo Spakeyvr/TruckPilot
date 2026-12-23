@@ -90,7 +90,8 @@ public static class LaneKeepSim
         float pubSpeed = speed, pubYawRate = 0, pubApplied = 0, pubLeadS = float.NaN;
         float cmdSteer = 0, cmdThrottle = 0, cmdBrake = 0;
 
-        if (plan != null || chooser != null) keeper.RouteChooser = chooser ?? plan!.BestSuccessor;
+        if (chooser != null) keeper.RouteChooser = chooser;
+        else if (plan != null) keeper.RouteChooser = lane => plan.MotorwayContinuation(lane) ?? plan.BestSuccessor(lane);
         NavAdvice advice = default; float adviceAt = -1; int routeChange = 0; float routeChangeSince = 0; string lastManeuver = "", lastAdviceKey = "";
         frameClock?.Step(pubFrame, pubSimUs);
         var o = keeper.Update(pos, height, Forward(), speed, asyncFrames ? 0f : dt, trailerLength: trailerLength);
@@ -168,6 +169,7 @@ public static class LaneKeepSim
                 }
             }
             // With a route: the lane changes it needs, as Navigate on Autopilot does them (see Autopilot), and arriving.
+            var upcoming = plan != null && !keeper.ChangingLanes ? keeper.Route?.NextMotorwayChange(plan, o.S) : null;
             if (plan != null && t - adviceAt >= 0.2f && o.Lane is Lane here)
             {
                 adviceAt = t;
@@ -185,16 +187,18 @@ public static class LaneKeepSim
                     lastAdviceKey = key;
                     result.RouteEvents.Add(FormattableString.Invariant($"{t,6:0.0}s {result.Meters / 1000,6:0.00} km    on {Where(here)} #{here.Index} [{plan.How[here.Index]}->#{plan.Step[here.Index]} togo {plan.ToGo[here.Index]:0}s] change {advice.LaneChange} here {advice.ChangeHere} deadline {advice.Deadline:0} m, {advice.ToGoMeters:0} m to go"));
                 }
-                int want = advice.OnRoute ? Math.Sign(advice.LaneChange) : 0;
+                var crossing = upcoming is { } move && move.Due(readSpeed, keeper.LaneChangeSeconds) ? upcoming : null;
+                int want = advice.OnRoute ? crossing?.Direction ?? Math.Sign(advice.LaneChange) : 0;
                 float leadDistance = Math.Clamp(readSpeed * 45f, 250f, 1500f) * Math.Max(1, Math.Abs(advice.LaneChange));
-                if (want != 0 && advice.ChangeHere && advice.Deadline < leadDistance && !keeper.ChangingLanes && RoutePlan.IsHighway(here))
+                if (want != 0 && !keeper.ChangingLanes && (crossing != null || (advice.ChangeHere && advice.Deadline < leadDistance
+                    && advice.Deadline > readSpeed * keeper.LaneChangeSeconds && RoutePlan.IsHighway(here))))
                 {
                     if (routeChange != want) { routeChange = want; routeChangeSince = t; }
-                    var answer = keeper.RequestLaneChange(want, readPos, readForward);
+                    var answer = keeper.RequestLaneChange(want, readPos, readForward, crossing);
                     if (answer == LaneChangeResult.Started || t - routeChangeSince > 30f)
                     {
                         if (answer == LaneChangeResult.Started) changeStart = t;
-                        result.RouteEvents.Add(FormattableString.Invariant($"{t,6:0.0}s {result.Meters / 1000,6:0.00} km  route lane change {(want < 0 ? "left" : "right")}: {answer} ({advice.Deadline:0} m before the last place) from {Where(here)} #{here.Index} [{plan.How[here.Index]} -> #{plan.Step[here.Index]}]"));
+                        result.RouteEvents.Add(FormattableString.Invariant($"{t,6:0.0}s {result.Meters / 1000,6:0.00} km  route lane change {(want < 0 ? "left" : "right")}: {answer} ({crossing?.EndsIn ?? advice.Deadline:0} m before the last place) from {Where(here)} #{here.Index} [{plan.How[here.Index]} -> #{plan.Step[here.Index]}]"));
                         routeChange = 0;
                     }
                 }
@@ -222,7 +226,7 @@ public static class LaneKeepSim
                     if (ahead != null) result.SecondsFollowing += dt;
                 }
                 simGrade = gradeOverride != null ? gradeOverride(t) : (keeper.Route != null ? keeper.Route.GradeAt(o.S, 16f) : 0f);
-                var want = cruise.Update(readSpeed, ctrlDt, keeper.Route, o.S, ahead, speedDt: speedDt, stopDistance: result.StopReason != null ? MathF.Max(0f, o.RouteAhead - 5f) : null, forceStop: result.StopReason != null, grade: gradeOverride != null ? simGrade : null);
+                var want = cruise.Update(readSpeed, ctrlDt, keeper.Route, o.S, ahead, speedDt: speedDt, stopDistance: result.StopReason != null ? MathF.Max(0f, o.RouteAhead - 5f) : null, forceStop: result.StopReason != null, grade: gradeOverride != null ? simGrade : null, crossing: upcoming);
                 if (asyncFrames) { cmdThrottle = want.Throttle; cmdBrake = want.Brake; }
                 else
                 {

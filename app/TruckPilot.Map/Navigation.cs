@@ -38,36 +38,17 @@ public sealed class LaneGraph
             for (int k = 1; k < lane.Points.Length; k++) len += Vector2.Distance(lane.Points[k - 1], lane.Points[k]);
             Length[i] = len;
             Cost[i] = len / Speed(lane, len);
+            if (lane.Drivable && lane.Road != null)
+            {
+                Left[i] = map.AdjacentLane(lane, -1)?.Index ?? -1;
+                Right[i] = map.AdjacentLane(lane, 1)?.Index ?? -1;
+            }
             buffer.Clear();
             if (lane.Drivable && lane.Points.Length >= 2) foreach (var c in Successors(map, lane)) buffer.Add(c.Index);
             Next[i] = buffer.Count == 0 ? [] : buffer.ToArray();
             foreach (int s in Next[i]) (prev[s] ??= new List<int>(2)).Add(i);
         }
         for (int i = 0; i < n; i++) Prev[i] = prev[i]?.ToArray() ?? [];
-
-        // Lanes side by side on one road item.
-        var byRoad = new Dictionary<RoadShape, List<Lane>>(ReferenceEqualityComparer.Instance);
-        foreach (var lane in map.Lanes)
-            if (lane.Road != null && lane.Drivable)
-            {
-                if (!byRoad.TryGetValue(lane.Road, out var list)) byRoad[lane.Road] = list = new List<Lane>(4);
-                list.Add(lane);
-            }
-        foreach (var list in byRoad.Values)
-            foreach (var a in list)
-            {
-                float bestL = float.MaxValue, bestR = float.MaxValue;
-                foreach (var b in list)
-                {
-                    if (ReferenceEquals(a, b) || b.Slot.WithItem != a.Slot.WithItem) continue;
-                    float d = b.Slot.Offset - a.Slot.Offset;
-                    if (!a.Slot.WithItem) d = -d;                 // positive = b is to the right in a's direction of travel
-                    float ad = MathF.Abs(d);
-                    if (ad < LaneMap.MinAdjacentGap || ad > LaneMap.MaxAdjacentGap) continue;
-                    if (d > 0 && ad < bestR) { bestR = ad; Right[a.Index] = b.Index; }
-                    if (d < 0 && ad < bestL) { bestL = ad; Left[a.Index] = b.Index; }
-                }
-            }
     }
 
     /// <summary>The lanes that continue <paramref name="lane"/>: start where it ends, at the same height, pointing the same way.</summary>
@@ -229,6 +210,84 @@ public sealed class RoutePlan
         return next != null && AllowsNavigation(Graph.Map, next) ? next : null;
     }
 
+    // A widening can be encoded as two curves out of the same lane. Keep
+    // steering on the through curve until the lane keeper accepts the change.
+    public Lane? MotorwayContinuation(Lane lane)
+    {
+        var next = MotorwaySuccessor(lane);
+        return next != null && Crossing(lane, next, entering: false) is { } exit ? exit.Through : next;
+    }
+
+    // Only paths ending in adjacent lanes on the SAME road are a lane change.
+    // A curved slip road, a dedicated exit and a true fork are just lane keeping.
+    public (Lane Through, Lane Target, int Direction, float Length)? Crossing(Lane common, Lane branch, bool entering)
+    {
+        var options = entering ? Graph.Prev[common.Index] : Graph.Next[common.Index];
+        if (options.Length < 2 || branch.Prefab == null || !AllowsNavigation(Graph.Map, common)) return null;
+        var (road, length) = RoadBeyond(branch, entering);
+        if (road == null || !IsHighway(road)) return null;
+        var tangent = Vector2.Normalize(entering ? common.Points[1] - common.Points[0] : common.Points[^1] - common.Points[^2]);
+        float Shift(Lane lane)
+        {
+            var delta = lane.Points[^1] - lane.Points[0];
+            return MathF.Abs(tangent.X * delta.Y - tangent.Y * delta.X);
+        }
+        foreach (int i in options)
+        {
+            var other = Graph.Map.Lanes[i];
+            if (other == branch || other.Prefab != branch.Prefab || Shift(other) + road.Width * 0.5f >= Shift(branch)) continue;
+            var (neighbor, throughLength) = RoadBeyond(other, entering);
+            if (neighbor == null || neighbor.Road != road.Road || !IsHighway(neighbor)) continue;
+            var source = entering ? road : neighbor;
+            var target = entering ? neighbor : road;
+            int side = Graph.Left[source.Index] == target.Index ? -1 : Graph.Right[source.Index] == target.Index ? 1 : 0;
+            if (side != 0) return (other, target, side, entering ? length : throughLength);
+        }
+        return null;
+    }
+
+    private (Lane? Road, float Length) RoadBeyond(Lane lane, bool backwards)
+    {
+        float length = 0;
+        for (int i = 0; i < 32; i++)
+        {
+            if (lane.Road != null) return (lane, length);
+            if (!AllowsNavigation(Graph.Map, lane)) break;
+            length += Graph.Length[lane.Index];
+            var links = backwards ? Graph.Prev[lane.Index] : Graph.Next[lane.Index];
+            if (links.Length != 1) break;
+            lane = Graph.Map.Lanes[links[0]];
+        }
+        return (null, 0);
+    }
+
+    // A collector alongside the motorway can rejoin it for almost the same
+    // travel time. Don't leave the main carriageway just to merge back into it.
+    private int ThroughLane(Lane lane)
+    {
+        if (lane.Slot.Count < 2 || !IsHighway(lane) || Graph.Next[lane.Index].Length != 1) return 0;
+        var next = Graph.Map.Lanes[Graph.Next[lane.Index][0]];
+        if (next.Prefab == null || RoadBeyond(next, false).Road is not { Slot.Count: 1 } ramp || !IsHighway(ramp)) return 0;
+        int side = lane.Slot.Number == 1 ? 1 : -1;
+        int adjacent = side < 0 ? Graph.Left[lane.Index] : Graph.Right[lane.Index];
+        if (adjacent < 0 || !float.IsFinite(ToGo[adjacent]) || Graph.Next[adjacent].Length != 1) return 0;
+        var parallel = Graph.Map.Lanes[Graph.Next[adjacent][0]];
+        if (parallel.Prefab != next.Prefab || RoadBeyond(parallel, false).Road is not { Slot.Count: > 1 } main || !IsHighway(main)) return 0;
+        var visited = new HashSet<int>();
+        for (int i = ramp.Index; i >= 0 && visited.Count < 64 && How[i] == Via.Follow; i = Step[i])
+        {
+            if (!AllowsNavigation(Graph.Map, Graph.Map.Lanes[i]) || !visited.Add(i)) break;
+        }
+        int cur = main.Index;
+        for (int i = 0; i < 64 && cur >= 0; i++)
+        {
+            if (visited.Contains(cur)) return side;
+            if (How[cur] != Via.Follow || !AllowsNavigation(Graph.Map, Graph.Map.Lanes[cur])) break;
+            cur = Step[cur];
+        }
+        return 0;
+    }
+
     public bool IsTarget(Lane lane) => _target[lane.Index];
 
     /// <summary>The successor of a lane that is best for the route (no lane change), or null if none leads there.</summary>
@@ -254,6 +313,10 @@ public sealed class RoutePlan
     {
         if (!float.IsFinite(ToGo[lane.Index])) return new NavAdvice(false, 0, 0, 0, 0, null, 0);
         var w = Walk(lane.Index, along, horizon, stopAtChange: false);
+        float remaining = Graph.Length[lane.Index] - along;
+        int side = (w.Change == 0 || w.Deadline > remaining) && remaining > 0 && remaining < horizon ? ThroughLane(lane) : 0;
+        if (side != 0)
+            return new NavAdvice(true, side, remaining, MathF.Max(0, w.Dist), ToGo[lane.Index], w.Maneuver, w.ManeuverIn, true);
         // Changing now is right only if, from the lane next to this one, the route does not ask to come back (it may
         // need the change only further on, e.g. on an exit ramp after a fork, and both lanes lead there equally well).
         bool here = false;
@@ -529,6 +592,6 @@ public sealed class RoutePlan
             where += d.Position; found++;
             foreach (int ln in d.TargetLanes) targets.Add(ln);
         }
-        return found > 0 && targets.Count > 0 ? new Destination("", city, where / found, targets.ToArray()) : null;
+        return found > 0 && targets.Count > 0 ? new Destination("", city, where / found, targets.ToArray(), IsDepot: false) : null;
     }
 }

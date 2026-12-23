@@ -30,8 +30,18 @@ public static class TrafficLogic
     public const float FrontOverhang = 3.0f;
     /// <summary>... and back to the end of a trailer: the least that is assumed, trailer or not. A longer rig (doubles) passes its own length.</summary>
     public const float RearOverhang = 15.5f;
+    // Minimum search distance. Fast vehicles may need more room than this.
+    public const float RearLookback = 200f;
     /// <summary>Half the width of the strip the truck needs: half a truck plus some air.</summary>
     public const float Corridor = 1.6f;
+
+    private static float RearClearance(float speed, float otherSpeed, float seconds) =>
+        4f + 0.3f * MathF.Max(otherSpeed, 0) + MathF.Max(0, otherSpeed - speed) * seconds;
+
+    // The truck can slow down before the next assessment. Keep the road behind it
+    // for the fastest, largest actor accepted by TrafficReader (120 m/s, 40 x 8 m).
+    internal static float RearHistory(float trailerLength, float seconds) =>
+        MathF.Max(RearLookback, RearOverhang + trailerLength + (40f + 8f) / 2 + RearClearance(0, 120f, seconds));
 
     // The target route starts on the current road piece. Its first point can
     // be ahead of our trailer, so include the approach along its initial tangent.
@@ -55,7 +65,8 @@ public static class TrafficLogic
     /// <param name="rearOverhang">From the truck's reference point back to the end of its last trailer (at least <see cref="RearOverhang"/>).</param>
     /// <param name="leftOffset">Physical lateral offset to the left adjacent lane (negative), or null to use -laneWidth.</param>
     /// <param name="rightOffset">Physical lateral offset to the right adjacent lane (positive), or null to use +laneWidth.</param>
-    public static TrafficPicture Assess(LaneRoute route, float s, float offset, float speed, IReadOnlyList<RoadUser> users, float laneWidth = 4.5f, float rearOverhang = RearOverhang, float? leftOffset = null, float? rightOffset = null)
+    /// <param name="laneChangeSeconds">Time the truck needs to finish moving over.</param>
+    public static TrafficPicture Assess(LaneRoute route, float s, float offset, float speed, IReadOnlyList<RoadUser> users, float laneWidth = 4.5f, float rearOverhang = RearOverhang, float? leftOffset = null, float? rightOffset = null, float laneChangeSeconds = LaneKeeper.DefaultLaneChangeSeconds)
     {
         if (route.Points.Count < 2) return TrafficPicture.Empty;
         laneWidth = MathF.Max(laneWidth, 2.5f);
@@ -64,7 +75,6 @@ public static class TrafficLogic
         float rightCenter = rightOffset ?? laneWidth;
         float maxLat = MathF.Max(MathF.Abs(leftCenter), MathF.Abs(rightCenter)) + laneWidth * 1.2f;
         var (startPt, startDir, startHeight) = route.Sample(route.StartS);
-        bool nearRouteStart = s - route.StartS < 130f;
 
         LeadVehicle? lead = null;
         int leadIndex = -1;
@@ -73,19 +83,24 @@ public static class TrafficLogic
         for (int i = 0; i < users.Count; i++)
         {
             var u = users[i];
+            bool speedKnown = float.IsFinite(u.Speed);
+            float half = MathF.Max(u.Length, 2f) / 2, rawHalfWidth = MathF.Max(u.Width, 1f) / 2;
+            // Until projected, bound the closing speed and the body's extent along the lane.
+            float clearanceBehind = speedKnown ? RearClearance(speed, MathF.Abs(u.Speed), laneChangeSeconds) : 40f;
+            float from = s - MathF.Max(RearLookback, rearOverhang + half + rawHalfWidth + clearanceBehind);
             float us, lateral, height;
             Vector2 direction;
-            if (route.Project(u.Position, s - 130f, s + 280f, maxLat, u.Height) is var (ps, plat, pdir, ph))
+            if (route.Project(u.Position, from, s + 280f, maxLat, u.Height) is var (ps, plat, pdir, ph))
             {
                 us = ps; lateral = plat; direction = pdir; height = ph;
             }
-            else if (nearRouteStart)
+            else if (from <= route.StartS)
             {
                 // Fallback behind a freshly started route (e.g. just engaged or started a lane change near s = 0)
                 // so fast-approaching rear traffic is not dropped.
                 var rel = u.Position - startPt;
                 float back = Vector2.Dot(rel, startDir);
-                if (back > 0.5f || back < -130f) continue;
+                if (back > 0.5f || route.StartS + back < from) continue;
                 lateral = startDir.X * rel.Y - startDir.Y * rel.X;
                 if (MathF.Abs(lateral) > maxLat) continue;
                 us = route.StartS + back;
@@ -96,9 +111,7 @@ public static class TrafficLogic
 
             if (MathF.Abs(u.Height - height) > 4f) continue;                        // on a bridge above, or a road below
             float along = Vector2.Dot(u.Forward, direction);
-            bool speedKnown = float.IsFinite(u.Speed);
             float v = speedKnown ? u.Speed * along : 0f;                            // conservative 0 if speed could not be read
-            float half = MathF.Max(u.Length, 2f) / 2, rawHalfWidth = MathF.Max(u.Width, 1f) / 2;
             // Account for yaw swing when a vehicle/trailer is turning across the lane (never shrink below rawHalfWidth).
             float sinYaw = MathF.Sqrt(MathF.Max(0f, 1f - Math.Clamp(along, -1f, 1f) * Math.Clamp(along, -1f, 1f)));
             float halfWidth = MathF.Max(rawHalfWidth, MathF.Min(rawHalfWidth + half * sinYaw * 0.7f, MathF.Max(rawHalfWidth, half)));
@@ -135,15 +148,16 @@ public static class TrafficLogic
                 if (gapAhead >= 0)
                 {
                     distance = gapAhead;
-                    blocks = !speedKnown ? gapAhead < 60f
-                           : along > 0.3f ? gapAhead < 5f + 0.3f * speed + MathF.Max(0, speed - v) * 3f
-                           : gapAhead < 60f;
+                    // Treat an unreadable speed as stopped. Keep the extra clearance for
+                    // unknown or opposing traffic even when we're moving slowly.
+                    float clearance = 5f + 0.3f * speed + MathF.Max(0, speed - v) * laneChangeSeconds;
+                    if (!speedKnown || along <= 0.3f) clearance = MathF.Max(clearance, 60f);
+                    blocks = gapAhead < clearance;
                 }
                 else if (gapBehind >= 0)
                 {
                     distance = gapBehind;
-                    blocks = !speedKnown ? gapBehind < 40f
-                           : gapBehind < 4f + 0.3f * MathF.Max(v, 0) + MathF.Max(0, v - speed) * 4f;       // more room for one catching up
+                    blocks = gapBehind < (speedKnown ? RearClearance(speed, v, laneChangeSeconds) : 40f);
                 }
                 else { distance = 0; blocks = true; }                                                       // alongside
                 if (blocks && distance < blockerDistance[k]) { blockerDistance[k] = distance; blocker[k] = i; }

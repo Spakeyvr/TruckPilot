@@ -52,6 +52,14 @@ public struct TpTelemetry
 
     public readonly int GameVersionMajor => (int)(TelemetryGameVersion >> 16);
     public readonly int GameVersionMinor => (int)(TelemetryGameVersion & 0xFFFF);
+
+    // Keep bad samples out of persistent steering, pedal and driver-override filters.
+    public readonly bool HasDrivingData => (PosX != 0 || PosZ != 0)
+        && float.IsFinite((float)PosX) && float.IsFinite((float)PosY) && float.IsFinite((float)PosZ)
+        && float.IsFinite(Heading) && float.IsFinite(Speed) && float.IsFinite(EffectiveSteering)
+        && float.IsFinite(InputSteering) && float.IsFinite(InputBrake) && float.IsFinite(InputThrottle)
+        && float.IsFinite(SentSteering) && float.IsFinite(SentAforward) && float.IsFinite(SentAbackward)
+        && float.IsFinite(NavigationSpeedLimit) && float.IsFinite(CruiseControl);
 }
 
 public struct TpControl

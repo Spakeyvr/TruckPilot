@@ -278,7 +278,7 @@ public sealed class TrafficReader : IDisposable
             Detach(pm.IsAlive ? "cannot read the game's memory" : "game has exited");
             return;
         }
-        if (manager == 0) { Ok = true; Status = "no traffic manager (no map loaded)"; return; }
+        if (manager == 0) { Status = "no traffic manager (no map loaded)"; return; }
         if (!ProcessMemory.LooksLikePointer(manager)) { Status = "layout check failed: traffic manager pointer is not a pointer"; return; }
 
         Span<byte> head = stackalloc byte[0x20];
@@ -320,7 +320,7 @@ public sealed class TrafficReader : IDisposable
         }
 
         // A list where most entries fail the checks means the layout is not what we think it is.
-        if (rejected > 2 && rejected > vehicles)
+        if (vehicles == 0 || (rejected > 2 && rejected > vehicles))
         {
             into.Clear();
             Status = $"layout check failed: {rejected} of {count} vehicles do not look like vehicles";

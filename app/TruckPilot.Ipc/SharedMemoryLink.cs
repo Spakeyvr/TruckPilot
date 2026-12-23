@@ -12,6 +12,7 @@ public sealed class SharedMemoryLink : IDisposable
     private readonly MemoryMappedViewAccessor _control;
     private uint _heartbeat;
     private uint _controlSequence;
+    private bool _wroteControl;
 
     public SharedMemoryLink()
     {
@@ -44,6 +45,7 @@ public sealed class SharedMemoryLink : IDisposable
     /// <summary>Writes the control block and bumps the heartbeat. Call this every tick (well under 250 ms apart).</summary>
     public void WriteControl(in TpControl c)
     {
+        _wroteControl = true;
         _heartbeat++;
         _control.Write(8, _controlSequence + 1); // odd: writing
         Thread.MemoryBarrier();
@@ -64,7 +66,9 @@ public sealed class SharedMemoryLink : IDisposable
 
     public void Dispose()
     {
-        try { WriteControl(new TpControl { Enable = false }); } catch { /* best effort */ }
+        // A telemetry-only observer must never overwrite another instance's live commands on exit.
+        if (_wroteControl)
+            try { WriteControl(new TpControl { Enable = false }); } catch { /* best effort */ }
         _telemetry.Dispose();
         _control.Dispose();
         _controlFile.Dispose();

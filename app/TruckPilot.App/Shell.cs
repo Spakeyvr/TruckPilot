@@ -375,7 +375,9 @@ internal sealed class MainForm : Form
             }
             _autopilot.HotkeysPaused = KeyChip.IsCapturingOrCoolingDown;
             if (_autopilot.TakeStopAlerts()) Sounds.StopTakeOverAlerts();
-            Sounds.Play(_autopilot.TakeChime());
+            var chime = _autopilot.TakeChime();
+            if (chime == Chime.TakeOver && _setup == null && _sidebar.Selected != 0) ShowPage(0);
+            Sounds.Play(chime);
             _drive.RefreshFrame(_drive.Visible && WindowState != FormWindowState.Minimized);
         };
         _slow.Tick += (_, _) => SlowTick();

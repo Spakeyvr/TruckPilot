@@ -27,8 +27,10 @@ public sealed class HazardSwitch
         }
         if (want)
         {
+            // Only the first on transition can acknowledge our press. Once the driver
+            // switches the lights off, any later on transition is theirs.
+            if (_seenOn) { if (!on) _ours = false; return false; }
             if (on) { _ours |= _presses > 0; _seenOn = true; return false; }
-            if (_seenOn) { _ours = false; return false; }                       // the driver switched them off
         }
         else
         {
@@ -48,7 +50,7 @@ public sealed class HazardSwitch
     {
         var problems = new List<string>();
         // works: the game reacts to the key. Returns the light after the stop and after the hand-back, and the presses seen.
-        static (bool During, bool After, int Presses) Drive(bool works, bool onBefore, double driverKeyAt = -1, double stopFor = 8, double lag = 0.1)
+        static (bool During, bool After, int Presses) Drive(bool works, bool onBefore, double driverKeyAt = -1, double stopFor = 8, double lag = 0.1, double driverKeyAgainAt = -1)
         {
             var s = new HazardSwitch();
             bool light = onBefore, was = false, during = false;
@@ -61,7 +63,7 @@ public sealed class HazardSwitch
                 shown.Enqueue(light);
                 bool key = s.Update(t, t >= 1 && t < 1 + stopFor, shown.Dequeue());
                 if (key && !was) { presses++; if (works) light = !light; }
-                if (driverKeyAt >= 0 && i == (int)(driverKeyAt * 100)) light = !light;
+                if (i == (int)(driverKeyAt * 100) || i == (int)(driverKeyAgainAt * 100)) light = !light;
                 was = key;
                 if (t < 1 + stopFor) during = light;
             }
@@ -72,6 +74,7 @@ public sealed class HazardSwitch
         Check("already on", Drive(true, true), (true, true, 0));
         Check("key does nothing", Drive(false, false), (false, false, 3));
         Check("driver switches them off during the stop", Drive(true, false, driverKeyAt: 4), (false, false, 1));
+        Check("driver switches them off and back on", Drive(true, false, driverKeyAt: 4, driverKeyAgainAt: 5), (true, true, 1));
         Check("taken over right after the press", Drive(true, false, stopFor: 0.05), (true, false, 2));
         Check("slow game", Drive(true, false, lag: 0.5), (true, false, 2));
         return problems;

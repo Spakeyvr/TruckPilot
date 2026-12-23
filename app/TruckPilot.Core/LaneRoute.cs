@@ -9,6 +9,44 @@ namespace TruckPilot.Core;
 /// <param name="S">Distance along the route, meters from its first point.</param>
 public readonly record struct RoutePose(float Offset, float Angle, float S, Vector2 Closest, Vector2 Direction, Lane Lane);
 
+/// <summary>Distances to the opening, end of the parallel lanes and start of the target road (merge taper for entries).</summary>
+public readonly record struct MotorwayChange(int Direction, Lane Target, bool Merge, float OpensIn, float EndsIn, float TargetIn)
+{
+    public bool Due(float speed, float seconds) => OpensIn <= MathF.Max(5, speed * 1.2f)
+        && (Merge ? EndsIn <= MathF.Max(80, speed * (seconds + 1.5f)) : EndsIn >= speed * 3f + 4f);
+
+    // When engaging on an acceleration lane, the highway handoff delay can
+    // consume the entire remaining lane. The merge is already on our path.
+    public bool CanRequest(bool navigationActive, float speed, float seconds) =>
+        (navigationActive || (Merge && OpensIn <= 0 && TargetIn > 0)) && Due(speed, seconds);
+
+    // Passing the opening says nothing about traffic. A late engagement or a
+    // rejected request must never turn a clear taper into a mandatory stop.
+    public float? StopBeforeMerge(bool blocked) =>
+        Merge && blocked ? MathF.Max(0, TargetIn - 5f) : null;
+
+    // Leave time to cross on a short acceleration lane. Before an exit the
+    // steering route still goes straight, so also preview the new lane's bend.
+    public float ApproachSpeed(float deceleration)
+    {
+        float limit = MathF.Max(10f, (EndsIn - OpensIn - 4f) / 4f);
+        float length = 0;
+        var points = Target.Points;
+        for (int i = 1; i + 1 < points.Length && length < 110f; i++)
+        {
+            var u = points[i] - points[i - 1];
+            var v = points[i + 1] - points[i];
+            length += u.Length();
+            float scale = u.Length() * v.Length() * (u + v).Length();
+            if (scale < 0.001f) continue;
+            float curvature = 2 * MathF.Abs(u.X * v.Y - u.Y * v.X) / scale;
+            if (curvature > 0) limit = MathF.Min(limit, MathF.Sqrt(2f / curvature));
+        }
+        float room = MathF.Max(0, OpensIn - 25f);
+        return MathF.Sqrt(limit * limit + 2 * deceleration * room);
+    }
+}
+
 /// <summary>
 /// The lane centers the truck is going to follow: the lane it is in, then lane after lane as they connect
 /// (road lane, junction path, road lane, ...). Where a lane has several continuations, <see cref="Choose"/> picks
@@ -79,6 +117,58 @@ public sealed class LaneRoute
     public bool IsHighwayAt(float s)
     {
         return _laneOfPoint.Count > 0 && RoutePlan.AllowsNavigation(_map, _laneOfPoint[IndexAt(s)]);
+    }
+
+    /// <summary>Find where the planned path crosses into a parallel lane, in metres relative to the truck.</summary>
+    public MotorwayChange? NextMotorwayChange(RoutePlan plan, float s)
+    {
+        var g = plan.Graph;
+        for (int i = Math.Max(1, IndexAt(s - 100)); i < _points.Count && _s[i - 1] <= s + 300; i++)
+        {
+            var from = _laneOfPoint[i - 1];
+            var to = _laneOfPoint[i];
+            if (from == to) continue;
+            float distance = _s[i - 1] - s;
+            // A small travel-time difference between parallel branches isn't
+            // worth moving over. Taking the wrong lane costs a full change.
+            if (g.Next[from.Index].Length > 1 && plan.MotorwaySuccessor(from) is Lane picked && picked != to
+                && plan.ToGo[to.Index] - plan.ToGo[picked.Index] > LaneGraph.LaneChangeSeconds * 0.5f
+                && plan.Crossing(from, picked, entering: false) is { } exit && exit.Through == to)
+            {
+                float targetIn = distance + exit.Length;
+                if (targetIn > 0) return new(exit.Direction, exit.Target, false, distance, targetIn + g.Length[exit.Target.Index], targetIn);
+            }
+            if (distance > 0 && g.Prev[to.Index].Length > 1 && plan.Crossing(to, from, entering: true) is { } merge)
+            {
+                int source = merge.Direction < 0 ? g.Right[merge.Target.Index] : g.Left[merge.Target.Index];
+                if (source < 0) continue;
+                float taper = distance - merge.Length;
+                return new(merge.Direction, merge.Target, true, taper - g.Length[source], distance, taper);
+            }
+        }
+        return null;
+    }
+
+    // The map's exit spline crosses the lane line by itself. Instead, extend
+    // the new lane back alongside the through lane so ChangeReference drives
+    // the lateral movement, exactly as on an ordinary two-lane road.
+    internal LaneRoute IntoOpening(MotorwayChange change, float s)
+    {
+        var target = change.Target;
+        var route = new LaneRoute(_map, target) { Choose = Choose };
+        if (change.TargetIn <= 0) return route;
+        var joint = Sample(s + change.TargetIn);
+        var delta = target.Points[0] - joint.Point;
+        float offset = joint.Direction.X * delta.Y - joint.Direction.Y * delta.X;
+        var approach = Sample(s);
+        var start = approach.Point + new Vector2(-approach.Direction.Y, approach.Direction.X) * offset;
+        float length = Vector2.Distance(start, target.Points[0]);
+        for (int i = 0; i < route._s.Count; i++) route._s[i] += length;
+        route._points.Insert(0, start);
+        route._heights.Insert(0, approach.Height);
+        route._laneOfPoint.Insert(0, target);
+        route._s.Insert(0, 0);
+        return route;
     }
 
     private static Vector2 SafeNormalize(Vector2 v, Vector2 fallback)
@@ -289,11 +379,13 @@ public sealed class LaneRoute
         // and the next lane too: it may already be under the truck's nose
         if (keep + 1 < _points.Count) { var next = _laneOfPoint[keep + 1]; keep++; while (keep + 1 < _points.Count && ReferenceEquals(_laneOfPoint[keep + 1], next)) keep++; }
         int remove = _points.Count - keep - 1;
+        // A pending junction passage or dead end belongs to the old chooser even
+        // if there were no extra points beyond the two retained lanes.
+        _passage.Clear();
+        DeadEnd = false;
         if (remove <= 0) return;
         GeometryVersion++;
         _points.RemoveRange(keep + 1, remove); _s.RemoveRange(keep + 1, remove); _heights.RemoveRange(keep + 1, remove); _laneOfPoint.RemoveRange(keep + 1, remove);
-        _passage.Clear();
-        DeadEnd = false;
         _cursor = Math.Min(_cursor, Math.Max(0, _points.Count - 2));
     }
 

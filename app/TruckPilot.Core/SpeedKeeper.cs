@@ -159,7 +159,8 @@ public sealed class SpeedKeeper
     /// <param name="forceStop">True during active Take Over stopping: decelerates firmly to 0 m/s and holds the brake until the driver takes over.</param>
     /// <param name="gameCruiseControl">True while the game's own cruise control is active: keep braking normally, but send no throttle and pause throttle learning.</param>
     /// <param name="grade">Optional road slope override (rise / run, + = uphill); when null, read from <paramref name="route"/>.</param>
-    public SpeedOutput Update(float speed, float dt, LaneRoute? route, float s, LeadVehicle? lead = null, bool throttleOverride = false, float speedDt = -1f, float? stopDistance = null, bool forceStop = false, bool gameCruiseControl = false, float? grade = null)
+    /// <param name="trafficKnown">An unavailable traffic feed cannot clear a standstill hold behind a vehicle.</param>
+    public SpeedOutput Update(float speed, float dt, LaneRoute? route, float s, LeadVehicle? lead = null, bool throttleOverride = false, float speedDt = -1f, float? stopDistance = null, bool forceStop = false, bool gameCruiseControl = false, float? grade = null, bool trafficKnown = true, MotorwayChange? crossing = null)
     {
         float stepDt = float.IsFinite(dt) && dt > 0f ? Math.Clamp(dt, 0f, 0.1f) : 0f;
         // speedDt < 0 means caller didn't supply a separate game-frame delta (e.g. offline sim), so use dt;
@@ -211,6 +212,7 @@ public sealed class SpeedKeeper
             curveAhead = ahead;
             curveSlope = envSlope;
             float rawCurve = MathF.Min(SetSpeed, envelope);
+            if (crossing is { } change) rawCurve = MathF.Min(rawCurve, change.ApproachSpeed(CurveBraking));
             if (_curveTarget > SetSpeed) _curveTarget = SetSpeed;
             if (rawCurve < _curveTarget)
             {
@@ -273,9 +275,10 @@ public sealed class SpeedKeeper
         }
 
         // 3b. Planned stop (approaching an intersection turn, or bringing the truck to a full stop while waiting for driver takeover).
-        if (stopDistance is float sd)
+        if (forceStop || stopDistance.HasValue)
         {
-            float room = MathF.Max(0f, sd);
+            // A reminder can escalate between distance checks. Begin the gentle stop immediately.
+            float room = MathF.Max(0f, stopDistance ?? float.PositiveInfinity);
             float vPos = MathF.Max(0f, speed);
             if (forceStop)
             {
@@ -406,14 +409,15 @@ public sealed class SpeedKeeper
         }
         else { _coastTime = 0f; _powerTime = 0f; }
         // Standstill hold with hysteresis: stay braked behind stopped traffic or during a takeover stop until released.
+        bool clearToMove = trafficKnown && (lead == null ? wanted > 0.1f : leadGap > StandstillGap + 1.5f && leadSpeedActual > 0.5f);
         if (forceStop && speed < 0.5f)
             _standstillHold = true;
-        else if (throttleOverride || speed >= 0.6f || (lead == null && !forceStop && wanted > 0.1f) || (lead != null && !forceStop && leadGap > StandstillGap + 1.5f && leadSpeedActual > 0.5f))
+        else if (throttleOverride || speed >= 0.6f || (!forceStop && clearToMove))
             _standstillHold = false;
         else if (speed < 0.3f && (wanted <= 0 || (lead != null && leadGap <= StandstillGap + 0.5f && leadSpeedActual < 0.5f)))
             _standstillHold = true;
         if (_standstillHold) { brake = MathF.Max(brake, forceStop ? 0.48f : 0.35f); throttle = 0; }
-        if (gameCruiseControl) { throttle = 0; _throttle = 0; }
+        if (gameCruiseControl || forceStop) { throttle = 0; _throttle = 0; }
         if (throttleOverride && !forceStop) { brake = throttle = _brake = _throttle = 0; }
 
         float brakeUpRate = wanted < -3f ? 4.5f : wanted < -2f ? 2.5f : 0.8f;

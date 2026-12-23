@@ -117,7 +117,7 @@ internal sealed class WheelFeedback : IDisposable
     public void Observe(float gameWheel)
     {
         float x = Position;
-        if (float.IsNaN(x)) return;
+        if (!float.IsFinite(x) || !float.IsFinite(gameWheel)) return;
         lock (_gate)
         {
             const double keep = 0.9995;                     // adapts over ~14 s at 100 Hz if sensitivity or lock angle changes
@@ -481,10 +481,11 @@ internal sealed class WheelFeedback : IDisposable
                 if (p[0] == "slope") _slope = float.Parse(p[1], CultureInfo.InvariantCulture);
                 else if (p[0] == "offset") _offset = float.Parse(p[1], CultureInfo.InvariantCulture);
                 // Intentionally ignore any saved force_sign: motor direction is always re-tested on the first engage after startup.
-                else if (p[0] == "feel_strength") _feelStrength = Math.Clamp(float.Parse(p[1], CultureInfo.InvariantCulture), 0.2f, 2.5f);
+                else if (p[0] == "feel_strength" && float.TryParse(p[1], CultureInfo.InvariantCulture, out float strength) && float.IsFinite(strength))
+                    _feelStrength = Math.Clamp(strength, 0.2f, 2.5f);
                 else if (p[0] == "product_guid" && Guid.TryParse(p[1], out var guid)) _savedProductGuid = guid;
             }
-            _calibrated = MathF.Abs(_slope) is >= 0.2f and <= 5f;
+            _calibrated = MathF.Abs(_slope) is >= 0.2f and <= 5f && float.IsFinite(_offset) && MathF.Abs(_offset) <= MathF.Abs(_slope);
         }
         catch (Exception e) when (e is IOException or FormatException or UnauthorizedAccessException) { }
     }
